@@ -1,0 +1,197 @@
+package com.example.dalyoko.harness
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import com.example.dalyoko.data.DEEPSEEK_PROFILE_ID
+import com.example.dalyoko.data.local.*
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+internal fun newId() = UUID.randomUUID().toString()
+internal fun now() = System.currentTimeMillis()
+
+/** A frozen branch and attachment selection. Uploads must use this exact projection. */
+data class TurnPlan(
+    val conversationId: String,
+    val expectedLeaf: String?,
+    val isNew: Boolean,
+    val preferredModel: String,
+    val thinking: String,
+    val taskMode: Boolean,
+    val path: List<MessageEntity>,
+    val files: List<AttachmentEntity>,
+    val insertUser: Boolean,
+    val historyLimit: Int? = null,
+    val includeFiles: Boolean = true,
+    val permissionMode: AgentPermissionMode = AgentPermissionMode.ASK,
+    val providerProfileId: String = DEEPSEEK_PROFILE_ID,
+    val sendSnapshotId: String? = null,
+    val editMessageId: String? = null,
+) {
+    val user get() = path.last()
+    val selected: List<MessageEntity> = historyLimit?.let { limit ->
+        val tail = path.takeLast(limit)
+        tail.dropWhile { it.role != MessageRoles.USER }
+    } ?: path
+    val selectedFiles = if (includeFiles) {
+        val ids = selected.filter { it.role == MessageRoles.USER }.mapTo(hashSetOf()) { it.id }
+        files.filter { it.messageId in ids && !it.localPath.isNullOrEmpty() }
+    } else emptyList()
+    val actualModel = if (providerProfileId == DEEPSEEK_PROFILE_ID && selectedFiles.any { it.isImage }) "deepseek-flash" else preferredModel
+    val charCount = selected.sumOf { it.content.length.toLong() + if (taskMode && it.toolCallsJson != null) (it.reasoningContent?.length ?: 0) else 0 }
+    val tooLarge = charCount > 800_000 || selectedFiles.filter { it.isImage }.sumOf { it.sizeBytes } > MAX_IMAGES
+    val needsReview get() = files.isNotEmpty() || charCount > 100_000 || path.size > 100 || taskMode
+    companion object { const val MAX_IMAGES = 12L * 1024 * 1024 }
+}
+
+internal fun planTurn(
+    id: String, conversation: ConversationEntity?, all: List<MessageEntity>, attachments: List<AttachmentEntity>,
+    text: String, drafts: List<AttachmentEntity>, model: String, thinking: String, taskMode: Boolean,
+    editId: String? = null, retryId: String? = null, permissionMode: AgentPermissionMode = AgentPermissionMode.ASK,
+    providerProfileId: String = DEEPSEEK_PROFILE_ID,
+): TurnPlan {
+    require(model.isNotBlank()) { "请先选择模型" }
+    require(all.all { it.conversationId == id } && (conversation == null || conversation.id == id))
+    val target = retryId ?: editId ?: conversation?.currentLeafId
+    val path = reconstructPath(all, target)
+    require(target == null || path.lastOrNull()?.id == target) { "所选分支已变化，请重新选择。" }
+    val user: MessageEntity
+    val context: List<MessageEntity>
+    val added: List<AttachmentEntity>
+    if (retryId != null) {
+        val last = path.indexOfLast { it.role == MessageRoles.USER }
+        require(last >= 0) { "没有可重试的问题" }
+        user = path[last]
+        context = path.take(last)
+        added = emptyList()
+    } else {
+        if (editId != null) require(path.last().role == MessageRoles.USER) { "只能编辑自己的提问" }
+        context = if (editId != null) path.dropLast(1) else path
+        require(isContextReadyForUserTurn(context)) {
+            "该步骤没有完整回答。请重试原问题或选择其他分支。"
+        }
+        user = MessageEntity(newId(), id, context.lastOrNull()?.id, MessageRoles.USER, text.trim(), provider = providerProfileId, model = model, createdAt = now())
+        added = (drafts + attachments.filter { it.messageId == editId }).map {
+            it.copy(id = newId(), messageId = user.id, conversationId = id, createdAt = now())
+        }
+        require(user.content.isNotBlank() || added.isNotEmpty()) { "请输入消息或添加附件" }
+    }
+    val branch = context + user
+    val ids = branch.filter { it.role == MessageRoles.USER }.mapTo(hashSetOf()) { it.id }
+    return TurnPlan(id, conversation?.currentLeafId, conversation == null, model, thinking, taskMode,
+        branch, attachments.filter { it.messageId in ids } + added, retryId == null,
+        permissionMode = permissionMode, providerProfileId = providerProfileId, editMessageId = editId)
+}
+
+internal fun isContextReadyForUserTurn(context: List<MessageEntity>): Boolean {
+    val last = context.lastOrNull() ?: return true
+    if (last.role == MessageRoles.ASSISTANT && decodeToolCalls(last.toolCallsJson).isNotEmpty()) return false
+    if (last.role != MessageRoles.TOOL) return true
+    val trailingToolIds = HashSet<String>()
+    var index = context.lastIndex
+    while (index >= 0 && context[index].role == MessageRoles.TOOL) {
+        context[index].toolCallId?.let { trailingToolIds.add(it) }
+        index--
+    }
+    val anchor = context.getOrNull(index) ?: return false
+    if (anchor.role != MessageRoles.ASSISTANT) return false
+    val expected = decodeToolCalls(anchor.toolCallsJson).map { it.id }
+    return expected.isNotEmpty() && trailingToolIds.containsAll(expected)
+}
+
+internal fun siteOf(arguments: String): String? = runCatching {
+    val url = Json.parseToJsonElement(arguments).jsonObject["url"]?.jsonPrimitive?.content?.toHttpUrlOrNull() ?: return null
+    "${url.scheme}://${url.host}:${url.port}"
+}.getOrNull()
+
+internal fun imageMime(bytes: ByteArray): String? {
+    if (bytes.size < 12) return null
+    val prefix = String(bytes, 0, 12, Charsets.ISO_8859_1)
+    return when {
+        prefix.startsWith("\u00ff\u00d8\u00ff") -> "image/jpeg"
+        prefix.startsWith("\u0089PNG\r\n\u001a\n") -> "image/png"
+        prefix.startsWith("GIF87a") || prefix.startsWith("GIF89a") -> "image/gif"
+        prefix.startsWith("RIFF") && prefix.endsWith("WEBP") -> "image/webp"
+        else -> null
+    }
+}
+
+internal suspend fun stageAttachment(context: Context, uri: Uri): AttachmentEntity {
+    val resolver = context.contentResolver
+    val id = newId()
+    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        if (it.moveToFirst()) it.getString(0) else null
+    }?.substringAfterLast('/')?.replace(Regex("[\\p{Cntrl}\\\\\"]"), "_")?.take(180)?.ifBlank { null } ?: "附件"
+    val root = File(context.cacheDir, "drafts").apply { mkdirs() }
+    val file = File(root, id)
+    try {
+        requireNotNull(resolver.openInputStream(uri)) { "无法打开附件" }.use { input ->
+            file.outputStream().use { output ->
+                val buf = ByteArray(32 * 1024)
+                var total = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    require(total <= 32L * 1024 * 1024) { "单个附件最大 32 MiB" }
+                    output.write(buf, 0, n)
+                }
+                require(total > 0) { "附件为空" }
+            }
+        }
+        val header = ByteArray(12)
+        file.inputStream().use { it.read(header) }
+        val image = imageMime(header)
+        val mime = resolver.getType(uri)
+        require(image != null || mime?.startsWith("image/") != true) { "仅支持 JPEG、PNG、WebP 或 GIF 图片" }
+        return AttachmentEntity(id, "", "", id, name, image ?: mime, file.length(), file.absolutePath,
+            isImage = image != null, createdAt = now())
+    } catch (t: Throwable) {
+        file.delete()
+        throw t
+    }
+}
+
+internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntity, File) -> String): List<AgentMessage> {
+    require(!tooLarge) { "本次内容过长，请缩短发送范围" }
+    val byMessage = selectedFiles.groupBy { it.messageId }
+    val result = mutableListOf<AgentMessage>()
+    var bytesLeft = TurnPlan.MAX_IMAGES
+    for (entity in selected) {
+        currentCoroutineContext().ensureActive()
+        if (!taskMode && (entity.role == MessageRoles.TOOL || entity.toolCallsJson != null)) continue
+        val parts = byMessage[entity.id].orEmpty()
+        if (parts.isEmpty() && entity.content.isBlank() && entity.toolCallsJson == null && entity.role != MessageRoles.TOOL) continue
+        val blocks = if (parts.isEmpty()) null else buildJsonArray {
+            if (entity.content.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", entity.content) })
+            for (attachment in parts) {
+                val file = File(requireNotNull(attachment.localPath))
+                require(file.isFile && file.length() == attachment.sizeBytes) { "附件缺失或已改变：${attachment.fileName}" }
+                if (attachment.isImage) {
+                    bytesLeft -= file.length()
+                    require(bytesLeft >= 0) { "单次发送图片上限 12 MiB" }
+                    val bytes = file.readBytes()
+                    val mime = requireNotNull(imageMime(bytes)) { "无法识别图片格式" }
+                    val data = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    add(buildJsonObject {
+                        put("type", "image_url"); putJsonObject("image_url") { put("url", "data:$mime;base64,$data") }
+                    })
+                } else {
+                    val remote = attachment.remoteFileId ?: upload(attachment, file)
+                    add(buildJsonObject { put("type", "file"); put("file_id", remote) })
+                }
+            }
+        }
+        result += entity.toAgentMessage().copy(contentBlocks = blocks,
+            reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "")
+    }
+    require(result.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true)) { "当前问题没有可发送的文字或附件" }
+    return result
+}

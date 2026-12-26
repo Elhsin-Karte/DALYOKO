@@ -1,0 +1,327 @@
+package com.example.dalyoko.harness
+
+import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.ProviderBaseUrlValidator
+import com.example.dalyoko.data.local.MessageRoles
+import com.example.dalyoko.data.local.QueuedSendEntity
+import com.example.dalyoko.data.local.RunStatuses
+import com.example.dalyoko.data.local.SendSnapshotEntity
+import com.example.dalyoko.data.local.decodeToolCalls
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+object SendSnapshotStatuses {
+    const val PREPARED = "PREPARED"
+    const val QUEUED = "QUEUED"
+    const val PAUSED = "PAUSED"
+    const val ADMITTED = "ADMITTED"
+    const val CONSUMED = "CONSUMED"
+    const val CANCELLED = "CANCELLED"
+}
+
+data class AdmitResult(val ok: Boolean, val reason: String? = null)
+
+class SendSnapshotManager(private val container: AppContainer) {
+    private val db get() = container.database
+
+    suspend fun createFromPlan(plan: TurnPlan, status: String = SendSnapshotStatuses.PREPARED): SendSnapshotEntity =
+        withContext(Dispatchers.IO) {
+            val profile = container.profileForIdOrNull(plan.providerProfileId)
+                ?: throw IllegalArgumentException("所选服务商配置不存在或已删除，请重新选择服务商")
+            val policy = container.settingsStore.policySnapshot()
+            val demo = container.settingsStore.demoModeEnabled.first()
+            val baseUrl = normalizedBaseUrl(profile.baseUrl)
+            val stamps = plan.selectedFiles.map { it.toStamp() }
+            val nowMs = now()
+            val snap = SendSnapshotEntity(
+                id = newId(),
+                conversationId = plan.conversationId,
+                providerProfileId = profile.id,
+                providerLabel = profile.label,
+                baseUrl = baseUrl,
+                endpointHost = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
+                credentialVersion = container.apiKeyStore.credentialVersion(profile.id),
+                model = plan.preferredModel,
+                thinking = plan.thinking,
+                expectedLeaf = plan.expectedLeaf,
+                permissionMode = plan.permissionMode.storageKey,
+                taskMode = plan.taskMode,
+                policyRevision = policy.revision,
+                attachmentManifestJson = encodeAttachmentStamps(stamps),
+                demoMode = demo,
+                draftText = plan.user.content,
+                status = status,
+                createdAt = nowMs,
+                updatedAt = nowMs,
+                previousRunId = null,
+                resultLeafId = null,
+                estimatedInputTokens = estimateTokens(plan),
+                editMessageId = plan.editMessageId,
+                retryMessageId = if (!plan.insertUser) plan.user.id else null,
+                historyLimit = plan.historyLimit,
+                includeFiles = plan.includeFiles,
+            )
+            db.sendSnapshotDao().upsert(snap)
+            snap
+        }
+
+    suspend fun updateFromPlan(
+        id: String,
+        plan: TurnPlan,
+        clearPreviousRun: Boolean = false,
+    ): SendSnapshotEntity = withContext(Dispatchers.IO) {
+        val existing = db.sendSnapshotDao().get(id) ?: return@withContext createFromPlan(plan)
+        val fresh = createFromPlan(plan, SendSnapshotStatuses.PREPARED)
+        val merged = fresh.copy(
+            id = id,
+            createdAt = existing.createdAt,
+            previousRunId = if (clearPreviousRun) null else existing.previousRunId,
+            resultLeafId = if (clearPreviousRun) null else existing.resultLeafId,
+            pauseReason = null,
+            status = SendSnapshotStatuses.PREPARED,
+        )
+        db.sendSnapshotDao().upsert(merged)
+        merged
+    }
+
+    suspend fun createQueuedSnapshot(
+        conversationId: String,
+        draftText: String,
+        draftAttachments: List<com.example.dalyoko.data.local.AttachmentEntity>,
+        model: String,
+        thinking: String,
+        permissionMode: AgentPermissionMode,
+        profileId: String,
+        previousRunId: String?,
+        expectedLeaf: String?,
+    ): SendSnapshotEntity = withContext(Dispatchers.IO) {
+        val profile = container.profileForIdOrNull(profileId)
+            ?: throw IllegalArgumentException("所选服务商配置不存在或已删除，请重新选择服务商")
+        val policy = container.settingsStore.policySnapshot()
+        val demo = container.settingsStore.demoModeEnabled.first()
+        val baseUrl = normalizedBaseUrl(profile.baseUrl)
+        val stamps = draftAttachments.map { it.toStamp() }
+        val resultLeaf = previousRunId?.let { runId -> resultLeafOf(conversationId, runId) }
+        val nowMs = now()
+        val snap = SendSnapshotEntity(
+            id = newId(),
+            conversationId = conversationId,
+            providerProfileId = profile.id,
+            providerLabel = profile.label,
+            baseUrl = baseUrl,
+            endpointHost = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
+            credentialVersion = container.apiKeyStore.credentialVersion(profile.id),
+            model = model,
+            thinking = thinking,
+            expectedLeaf = expectedLeaf,
+            permissionMode = permissionMode.storageKey,
+            taskMode = permissionMode != AgentPermissionMode.CHAT,
+            policyRevision = policy.revision,
+            attachmentManifestJson = encodeAttachmentStamps(stamps),
+            demoMode = demo,
+            draftText = draftText.trim(),
+            status = SendSnapshotStatuses.QUEUED,
+            createdAt = nowMs,
+            updatedAt = nowMs,
+            previousRunId = previousRunId,
+            resultLeafId = resultLeaf,
+            estimatedInputTokens = (draftText.length / 3L) + 32L,
+        )
+        db.sendSnapshotDao().upsert(snap)
+        val position = (db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L
+        db.queuedSendDao().insert(
+            QueuedSendEntity(snap.id, snap.id, conversationId, position, nowMs, nowMs),
+        )
+        snap
+    }
+
+    suspend fun validate(
+        id: String,
+        checkBranchAnchor: Boolean = true,
+        checkActiveProfile: Boolean = true,
+    ): String? = withContext(Dispatchers.IO) {
+        val snap = db.sendSnapshotDao().get(id) ?: return@withContext "发送快照不存在或已清理"
+        val profile = container.profileForIdOrNull(snap.providerProfileId)
+            ?: return@withContext "服务商配置已删除或不可用，请重新选择服务商"
+        if (checkActiveProfile) {
+            val activeId = container.settingsStore.activeProviderId.first()
+            if (activeId != snap.providerProfileId) {
+                return@withContext "活动服务商已切换，已暂停旧请求，请重新确认服务商后发送"
+            }
+        }
+        if (normalizedBaseUrl(profile.baseUrl) != snap.baseUrl) {
+            return@withContext "服务商地址已变更，请重新确认发送目标"
+        }
+        val demoNow = container.settingsStore.demoModeEnabled.first()
+        if (demoNow != snap.demoMode) {
+            return@withContext "离线演示模式已切换，请重新确认发送环境"
+        }
+        val policy = container.settingsStore.policySnapshot()
+        if (policy.revision != snap.policyRevision) {
+            return@withContext "权限或工具授权版本已变化，请重新确认权限范围"
+        }
+        if (!demoNow) {
+            if (container.apiKeyStore.credentialVersion(snap.providerProfileId) != snap.credentialVersion ||
+                !container.apiKeyStore.hasKey(snap.providerProfileId)
+            ) {
+                return@withContext "服务商凭据已变更或未保存 API Key，请重新确认凭据"
+            }
+        }
+        if (checkBranchAnchor) {
+            val conv = db.conversationDao().get(snap.conversationId)
+            if (snap.previousRunId != null) {
+                if (conv == null) return@withContext "会话分支已删除或变化，请重新确认"
+            } else if (conv == null) {
+                if (snap.expectedLeaf != null) return@withContext "会话分支已删除或变化，请重新确认"
+            } else if (conv.currentLeafId != snap.expectedLeaf) {
+                return@withContext "分支锚点已变化，请重新确认分支位置"
+            }
+        }
+        if (snap.previousRunId != null) {
+            val prevRun = db.agentRunDao().get(snap.previousRunId)
+            if (prevRun == null || prevRun.conversationId != snap.conversationId || prevRun.status != RunStatuses.COMPLETED) {
+                return@withContext "前一轮未自然完成，队列已暂停，请确认后手动发送"
+            }
+            val conv = db.conversationDao().get(snap.conversationId)
+            val targetLeaf = resultLeafOf(snap.conversationId, snap.previousRunId) ?: snap.expectedLeaf
+            if (conv != null && targetLeaf != null && conv.currentLeafId != targetLeaf) {
+                return@withContext "分支锚点已变化（已离开前一轮结果节点），队列已暂停"
+            }
+            if (targetLeaf != null && targetLeaf != snap.resultLeafId) {
+                db.sendSnapshotDao().upsert(snap.copy(resultLeafId = targetLeaf, expectedLeaf = targetLeaf, updatedAt = now()))
+            }
+        }
+        val stamps = decodeAttachmentStamps(snap.attachmentManifestJson)
+        for (stamp in stamps) {
+            val path = stamp.localPath
+            if (path != null) {
+                val f = File(path)
+                if (!f.isFile || f.length() != stamp.sizeBytes) {
+                    return@withContext "附件缺失或大小已变化：${stamp.fileName}"
+                }
+                if (stamp.sha256 != null && runCatching { sha256Hex(f) }.getOrNull() != stamp.sha256) {
+                    return@withContext "附件内容已变化，请重新添加：${stamp.fileName}"
+                }
+            } else if (stamp.remoteFileId == null) {
+                return@withContext "附件不可用：${stamp.fileName}"
+            }
+        }
+        null
+    }
+
+    suspend fun admit(id: String): AdmitResult = withContext(Dispatchers.IO) {
+        val reason = validate(id)
+        if (reason != null) {
+            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
+            AdmitResult(false, reason)
+        } else {
+            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.ADMITTED, null, now())
+            AdmitResult(true, null)
+        }
+    }
+
+    suspend fun admitForExecution(id: String, plan: TurnPlan) = withContext(Dispatchers.IO) {
+        val snap = db.sendSnapshotDao().get(id)
+        if (snap == null || snap.status != SendSnapshotStatuses.ADMITTED) {
+            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "发送快照未处于已准入状态，已阻止绕过复核执行", now())
+            throw IllegalStateException("发送未通过准入复核，请回到确认卡重新确认发送")
+        }
+        if (plan.providerProfileId != snap.providerProfileId ||
+            plan.preferredModel != snap.model ||
+            plan.thinking != snap.thinking
+        ) {
+            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "执行参数与已确认快照不一致", now())
+            throw IllegalStateException("执行参数与已确认的发送快照不一致，已阻止发送")
+        }
+        val reason = validate(id)
+        if (reason != null) {
+            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
+            throw IllegalStateException(reason)
+        }
+    }
+
+    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity): TurnPlan = withContext(Dispatchers.IO) {
+        container.recovered.await()
+        val chat = db.conversationDao().get(snap.conversationId)
+        val allRows = db.messageDao().getByConversation(snap.conversationId)
+        val allFiles = db.attachmentDao().getByConversation(snap.conversationId)
+        val stamps = decodeAttachmentStamps(snap.attachmentManifestJson)
+        val drafts = stamps.map { it.toDraftAttachment(snap.conversationId) }
+            .filter { d -> allFiles.none { it.id == d.id } }
+        val permission = AgentPermissionMode.fromStorage(snap.permissionMode)
+        val base = planTurn(
+            id = snap.conversationId,
+            conversation = chat,
+            all = allRows,
+            attachments = allFiles,
+            text = snap.draftText,
+            drafts = drafts,
+            model = snap.model,
+            thinking = snap.thinking,
+            taskMode = snap.taskMode,
+            editId = snap.editMessageId,
+            retryId = snap.retryMessageId,
+            permissionMode = permission,
+            providerProfileId = snap.providerProfileId,
+        )
+        base.copy(
+            historyLimit = snap.historyLimit,
+            includeFiles = snap.includeFiles,
+            sendSnapshotId = snap.id,
+            editMessageId = snap.editMessageId,
+        )
+    }
+
+    suspend fun markConsumed(id: String) {
+        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.CONSUMED, null, now())
+    }
+
+    suspend fun markCancelled(id: String) {
+        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.CANCELLED, null, now())
+    }
+
+    suspend fun markPaused(id: String, reason: String) {
+        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
+    }
+
+    suspend fun requeue(id: String, reason: String? = null) {
+        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.QUEUED, reason, now())
+    }
+
+    suspend fun removeFromQueue(snapshotId: String) = withContext(Dispatchers.IO) {
+        db.queuedSendDao().deleteBySnapshot(snapshotId)
+        markCancelled(snapshotId)
+    }
+
+    suspend fun dequeueOnly(snapshotId: String) = withContext(Dispatchers.IO) {
+        db.queuedSendDao().deleteBySnapshot(snapshotId)
+    }
+
+    suspend fun pauseQueuedForConversation(conversationId: String, reason: String) = withContext(Dispatchers.IO) {
+        val rows = db.queuedSendDao().getByConversation(conversationId)
+        for (q in rows) {
+            val snap = db.sendSnapshotDao().get(q.snapshotId) ?: continue
+            if (snap.status == SendSnapshotStatuses.QUEUED || snap.status == SendSnapshotStatuses.PAUSED) {
+                db.sendSnapshotDao().updateStatus(snap.id, SendSnapshotStatuses.PAUSED, reason, now())
+            }
+        }
+    }
+
+    private suspend fun resultLeafOf(conversationId: String, runId: String): String? =
+        db.messageDao().getByConversation(conversationId)
+            .filter {
+                it.runId == runId && it.role == MessageRoles.ASSISTANT &&
+                    it.status == "COMPLETED" && decodeToolCalls(it.toolCallsJson).isEmpty()
+            }
+            .maxByOrNull { it.createdAt }
+            ?.id
+
+    private fun normalizedBaseUrl(raw: String): String =
+        runCatching { ProviderBaseUrlValidator.normalize(raw) }.getOrElse { raw.trim().trimEnd('/') + "/" }
+
+    private fun estimateTokens(plan: TurnPlan): Long =
+        (plan.selected.sumOf { it.content.length } / 3L) + plan.selectedFiles.size * 256L
+}

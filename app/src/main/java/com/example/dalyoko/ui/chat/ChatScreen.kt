@@ -1,0 +1,593 @@
+package com.example.dalyoko.ui.chat
+
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.export.ConversationExporter
+import com.example.dalyoko.data.local.*
+import com.example.dalyoko.harness.AgentPermissionMode
+import com.example.dalyoko.harness.unifiedModeTitle
+import com.example.dalyoko.harness.TodoPlanCodec
+import com.example.dalyoko.harness.TurnPlan
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val modes = linkedMapOf("auto" to "自动", "off" to "关闭", "low" to "低", "medium" to "中", "high" to "高")
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(
+    container: AppContainer, conversationId: String, fresh: Boolean,
+    onMenu: () -> Unit, onNew: () -> Unit, onNavigate: (String) -> Unit,
+) {
+    val vm: ChatViewModel = viewModel(key = conversationId, factory = ChatViewModel.factory(container, conversationId, fresh))
+    val chat by vm.conversation.collectAsStateWithLifecycle()
+    val messages by vm.path.collectAsStateWithLifecycle()
+    val all by vm.all.collectAsStateWithLifecycle()
+    val attachments by vm.attachments.collectAsStateWithLifecycle()
+    val approvals by vm.approvals.collectAsStateWithLifecycle()
+    val key by vm.hasKey.collectAsStateWithLifecycle()
+    val draft by vm.draft.collectAsStateWithLifecycle()
+    val task by vm.task.collectAsStateWithLifecycle()
+    val taskMode by vm.taskMode.collectAsStateWithLifecycle()
+    val loading by vm.busy.collectAsStateWithLifecycle()
+    val localError by vm.localError.collectAsStateWithLifecycle()
+    val thinking by vm.thinking.collectAsStateWithLifecycle()
+    val defaultModel by vm.defaultModel.collectAsStateWithLifecycle()
+    val model = chat?.modelId ?: defaultModel
+    val models by vm.models.collectAsStateWithLifecycle()
+    val staged by vm.staged.collectAsStateWithLifecycle()
+    val review by vm.review.collectAsStateWithLifecycle()
+    val demoMode by vm.demoMode.collectAsStateWithLifecycle()
+    val queued by vm.queued.collectAsStateWithLifecycle()
+    val permissionMode by vm.permissionMode.collectAsStateWithLifecycle()
+    val compacting by vm.compacting.collectAsStateWithLifecycle()
+    val skills by vm.skills.collectAsStateWithLifecycle()
+    val activeProfile by vm.activeProfile.collectAsStateWithLifecycle()
+    val contextRatio by vm.contextRatio.collectAsStateWithLifecycle()
+    val showContextBanner by vm.showContextBanner.collectAsStateWithLifecycle()
+    val todos = remember(messages) { TodoPlanCodec.latestFromPath(messages) }
+    val slashMatches = remember(draft, skills) { SlashCommandCatalog.matching(draft, skills) }
+    val running = task?.running == true
+    val idle = !running && !loading
+    val focus = remember { FocusRequester() }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.pick(it) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var exportMarkdown by remember { mutableStateOf("") }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        if (uri != null) {
+            val content = exportMarkdown
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        container.context.contentResolver.openOutputStream(uri, "wt")?.use { stream ->
+                            stream.write(content.toByteArray(Charsets.UTF_8))
+                        } ?: error("无法写入文件")
+                        true
+                    }.getOrDefault(false)
+                }
+                Toast.makeText(context, if (ok) "Markdown 已保存" else "导出失败，请重试", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    fun startExport(allBranches: Boolean) {
+        val snapshot = chat
+        exportMarkdown = if (allBranches) {
+            ConversationExporter.exportAllBranches(snapshot, all)
+        } else {
+            ConversationExporter.exportBranch(snapshot, all, snapshot?.currentLeafId)
+        }
+        val safeTitle = (snapshot?.title ?: "conversation").replace(Regex("[\\\\/:*?\"<>|\\s]+"), "-").take(28)
+        val suffix = if (allBranches) "-全部分支" else "-当前分支"
+        exporter.launch("dalyoko-$safeTitle$suffix.md")
+    }
+    var sheet by remember { mutableStateOf("") }
+    var edit by remember { mutableStateOf<MessageEntity?>(null) }
+    var value by remember { mutableStateOf("") }
+    val branches = remember(all) { val parents = all.mapNotNull { it.parentId }.toSet(); all.count { it.id !in parents && it.status != "STREAMING" } }
+    LifecycleResumeEffect(vm) { vm.refreshKey(); vm.refreshSkills(); onPauseOrDispose { } }
+    LaunchedEffect(draft.startsWith("/")) { if (draft.startsWith("/")) vm.refreshSkills() }
+    fun runSlash(cmd: SlashCommand, args: String) {
+        vm.draft.value = ""
+        cmd.skillName?.let { skill ->
+            vm.runSkillCommand(skill, args)
+            return
+        }
+        when (cmd.name) {
+            "compact" -> vm.compactContext(args)
+            "plan" -> vm.setPermissionMode(if (permissionMode == AgentPermissionMode.PLAN) AgentPermissionMode.ASK else AgentPermissionMode.PLAN)
+            "permission" -> when (args.trim().lowercase()) {
+                "ask", "default" -> vm.setPermissionMode(AgentPermissionMode.ASK)
+                "auto", "auto_edit", "acceptEdits".lowercase() -> vm.setPermissionMode(AgentPermissionMode.AUTO_EDIT)
+                "plan" -> vm.setPermissionMode(AgentPermissionMode.PLAN)
+                else -> sheet = "permission"
+            }
+            "todo" -> {
+                vm.draft.value = args.ifBlank { "请基于当前对话进展调用 todo_write 工具整理或更新剩余任务清单，并简要说明下一步。" }
+                vm.prepare()
+            }
+            "branch" -> sheet = "branches"
+            "compare" -> sheet = "branchCompare"
+            "export" -> startExport(false)
+            "demo" -> scope.launch { container.settingsStore.setDemoMode(!demoMode) }
+            "clear" -> onNew()
+            "help" -> sheet = "slashHelp"
+        }
+    }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.statusBars.add(WindowInsets.navigationBars),
+        topBar = {
+        TopAppBar(title = {
+            Column {
+                Text(chat?.title ?: "DALЁKO", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (demoMode) "离线演示模式 · 本地合成回复不联网" else "本机 · 默认工作区",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (demoMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }, navigationIcon = { IconButton(onMenu) { Icon(Icons.Outlined.Menu, "打开侧栏") } }, actions = {
+            IconButton(onNew) { Icon(Icons.Outlined.AddComment, "新对话") }
+            Box {
+                IconButton({ sheet = "menu" }) { Icon(Icons.Outlined.MoreVert, "更多操作") }
+                DropdownMenu(sheet == "menu", { sheet = "" }) {
+                    DropdownMenuItem({ Text("任务记录") }, { sheet = ""; onNavigate("tasks") })
+                    DropdownMenuItem({ Text("工作区文件") }, { sheet = ""; onNavigate("files") })
+                    if (all.isNotEmpty()) {
+                        DropdownMenuItem({ Text("分支对比") }, { sheet = "branchCompare" })
+                        DropdownMenuItem({ Text("压缩上下文（/compact）") }, { sheet = ""; vm.compactContext() }, enabled = idle && !compacting)
+                        DropdownMenuItem({ Text("导出当前分支 Markdown") }, { sheet = ""; startExport(false) })
+                        DropdownMenuItem({ Text("导出全部分支 Markdown") }, { sheet = ""; startExport(true) })
+                    }
+                    DropdownMenuItem(
+                        { Text(if (demoMode) "关闭离线演示模式" else "开启离线演示模式（免密钥）") },
+                        { scope.launch { container.settingsStore.setDemoMode(!demoMode) }; sheet = "" },
+                    )
+                    if (chat != null) {
+                        DropdownMenuItem({ Text("重命名") }, { value = chat?.title.orEmpty(); sheet = "rename" })
+                        DropdownMenuItem({ Text("撤销本对话的网站授权") }, { vm.revoke(); sheet = "" }, enabled = idle && approvals.any { it.scope.startsWith("SITE:") })
+                        DropdownMenuItem({ Text("删除对话", color = MaterialTheme.colorScheme.error) }, { sheet = "delete" }, enabled = idle)
+                    }
+                    DropdownMenuItem({ Text("设置") }, { sheet = ""; onNavigate("settings") })
+                }
+            }
+        })
+    }) { insets ->
+        Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                AssistChip(onClick = { sheet = "model"; vm.loadModels() }, label = { Text(if (activeProfile.id == "deepseek") model else "${activeProfile.label} · $model") }, enabled = idle,
+                    trailingIcon = { Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(16.dp)) })
+                FilterChip(selected = permissionMode != AgentPermissionMode.CHAT, onClick = { sheet = "permission" },
+                    label = { Text(unifiedModeTitle(permissionMode)) },
+                    leadingIcon = {
+                        Icon(
+                            when (permissionMode) {
+                                AgentPermissionMode.CHAT -> Icons.Outlined.ChatBubbleOutline
+                                AgentPermissionMode.PLAN -> Icons.Outlined.FactCheck
+                                AgentPermissionMode.AUTO_EDIT -> Icons.Outlined.EditNote
+                                AgentPermissionMode.ASK -> Icons.Outlined.Shield
+                            },
+                            contentDescription = null, modifier = Modifier.size(16.dp),
+                        )
+                    })
+                if (all.isNotEmpty()) AssistChip(onClick = { sheet = "branches" }, label = { Text("分支 $branches") }, enabled = idle,
+                    leadingIcon = { Icon(Icons.Outlined.AccountTree, null, Modifier.size(16.dp)) })
+                if (branches > 1) AssistChip(onClick = { sheet = "branchCompare" }, label = { Text("分支对比") },
+                    leadingIcon = { Icon(Icons.Outlined.CompareArrows, null, Modifier.size(16.dp)) })
+                if (demoMode) AssistChip(onClick = { sheet = "model" }, label = { Text("演示模式") },
+                    leadingIcon = { Icon(Icons.Outlined.Science, null, Modifier.size(16.dp)) })
+                if (running) TextButton({ onNavigate("tasks") }) { Text(task?.step.orEmpty()) }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (messages.isEmpty() && !running) {
+                    Column(Modifier.align(Alignment.Center).padding(horizontal = 30.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Surface(shape = RoundedCornerShape(23.dp), color = MaterialTheme.colorScheme.primary) {
+                            Icon(if (taskMode) Icons.Outlined.Build else Icons.Outlined.AutoAwesome, null, Modifier.padding(18.dp).size(32.dp))
+                        }
+                        Text(if (taskMode) "今天想完成什么？" else "从这里开始", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when {
+                                demoMode -> "离线演示模式已开启：直接发消息即可体验流式公式、表格、代码高亮和工具扫描，不消耗 token。"
+                                !key -> "还没有 API 密钥？可以先开启离线演示模式，或一键生成本地多分支档案体验完整功能。"
+                                taskMode -> "工具将在手机上运行，写入前会请你确认。"
+                                else -> "输入问题，或从过去的一段对话继续。"
+                            },
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!demoMode || !key) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (!demoMode) Button(onClick = { scope.launch { container.settingsStore.setDemoMode(true) } }) {
+                                Text("开启离线演示模式")
+                            }
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    val ids = container.demoArchiveSeeder.seed()
+                                    ids.firstOrNull()?.let { onNavigate("chat/${Uri.encode(it)}") }
+                                }
+                            }) { Text("生成演示档案") }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            TextButton({ onNavigate("import") }) { Text("导入对话") }
+                            TextButton({ onNavigate(if (taskMode) "files" else "history") }) { Text(if (taskMode) "工作区文件" else "查看历史") }
+                        }
+                    }
+                } else Timeline(messages, all, attachments, approvals, running, task?.streamingContent.orEmpty(),
+                    task?.streamingReasoning.orEmpty(), onSelect = vm::select,
+                    onEdit = { edit = it; value = it.content; sheet = "edit" }, onRetry = { vm.prepare(retry = it) },
+                    onContinue = { vm.select(it.id); focus.requestFocus() })
+            }
+            val issue = localError ?: task?.error
+            if (issue != null || !key) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(issue ?: "添加 DeepSeek API 密钥后即可发送。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis, color = if (issue != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!key) TextButton({ onNavigate("settings") }) { Text("设置密钥") }
+                else {
+                    if (messages.isNotEmpty() && task?.error != null) TextButton({ vm.prepare(retry = messages.last()) }, enabled = idle) { Text("重试") }
+                    TextButton(vm::clearError) { Text("关闭") }
+                }
+            }
+            if (queued.isNotEmpty()) {
+                Surface(
+                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "待发送队列 · ${queued.size} 条" + when {
+                                    queued.any { it.status == "QUEUED" } && running -> "（本轮自然完成后自动续发）"
+                                    queued.any { it.status == "QUEUED" } -> "（空闲时将复核后自动续发）"
+                                    else -> "（已暂停，需重新确认）"
+                                },
+                                Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(onClick = vm::clearQueue, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                                Text("清空", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        queued.forEach { item ->
+                            Column(Modifier.fillMaxWidth()) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        item.text.ifBlank { "[附件] ${item.attachments.size} 个文件" },
+                                        Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    TextButton(
+                                        onClick = { vm.sendQueuedNow(item.id) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) { Text(if (item.status == "QUEUED") "立即发送" else "复核发送", style = MaterialTheme.typography.labelMedium) }
+                                    IconButton(onClick = { vm.removeQueued(item.id) }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Outlined.Close, "移除该排队消息", Modifier.size(16.dp))
+                                    }
+                                }
+                                val meta = listOfNotNull(
+                                    item.providerLabel.takeIf { it.isNotBlank() }?.let { "服务商：$it" },
+                                    item.pauseReason,
+                                ).joinToString(" · ")
+                                if (meta.isNotBlank()) {
+                                    Text(meta, style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.pauseReason != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            LaunchedEffect(vm) {
+                vm.uiMessage.collect { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+            }
+            if (showContextBanner) {
+                Surface(
+                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.tertiaryContainer,
+                ) {
+                    Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("上下文已用约 ${(contextRatio * 100).toInt()}%，接近窗口上限", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                        TextButton(onClick = { vm.compactContext() }, enabled = idle && !compacting) { Text("立即压缩") }
+                        IconButton(onClick = { vm.dismissContextBanner() }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Outlined.Close, "关闭上下文提示", Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            if (compacting) {
+                Surface(
+                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("正在压缩上下文为新检查点分支…（原分支完整保留）", style = MaterialTheme.typography.labelMedium)
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+            }
+            if (todos.isNotEmpty() && slashMatches.isEmpty()) {
+                TodoPlanCard(items = todos, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp))
+            }
+            if (slashMatches.isNotEmpty() && !running) {
+                Surface(
+                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp), tonalElevation = 3.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Column(Modifier.heightIn(max = 232.dp).verticalScroll(rememberScrollState())) {
+                        slashMatches.forEach { cmd ->
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp).clickable { runSlash(cmd, "") }.padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(cmd.fullTrigger, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelLarge, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, modifier = Modifier.width(98.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(cmd.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    Text(cmd.description, style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Surface(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp).fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp), tonalElevation = 2.dp, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                Column(Modifier.padding(6.dp)) {
+                    if (staged.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        staged.forEach { a -> InputChip(selected = true, onClick = { vm.remove(a) }, enabled = idle,
+                            label = { Text(a.fileName, Modifier.widthIn(max = 160.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = { Icon(Icons.Outlined.Close, "移除附件", Modifier.size(16.dp)) }) }
+                    }
+                    TextField(value = draft, onValueChange = { vm.draft.value = it }, modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                        placeholder = { Text(if (running) "生成中可直接输入：↳=插话续本轮，⚡=打断，↑=排队…" else if (permissionMode == AgentPermissionMode.PLAN) "计划模式（只读）：输入 / 查看命令…" else if (taskMode) "描述任务或指定工作区文件…" else "发送消息…（输入 / 唤起命令）") }, maxLines = 5,
+                        readOnly = false, colors = TextFieldDefaults.colors(focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent, focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                            unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent))
+                    Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Icon(Icons.Outlined.AttachFile, "添加附件") }
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = taskMode, onClick = { sheet = "permission" },
+                                label = { Text(unifiedModeTitle(permissionMode)) }, leadingIcon = { Icon(if (taskMode) Icons.Outlined.Build else Icons.Outlined.ChatBubbleOutline, null, Modifier.size(16.dp)) })
+                            AssistChip(onClick = { sheet = "thinking" }, label = { Text("思考 · ${modes[thinking]}") })
+                        }
+                        if (running) {
+                            IconButton(onClick = vm::stop, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Outlined.Stop, "停止当前回复", Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            OutlinedIconButton(
+                                onClick = vm::steerDraft,
+                                enabled = draft.isNotBlank() && staged.isEmpty(),
+                                shape = CircleShape, modifier = Modifier.size(36.dp),
+                            ) { Icon(Icons.Outlined.SubdirectoryArrowRight, "插话并继续当前回合", Modifier.size(18.dp)) }
+                            Spacer(Modifier.width(4.dp))
+                            OutlinedIconButton(
+                                onClick = vm::interruptAndSendDraft,
+                                enabled = draft.isNotBlank() || staged.isNotEmpty(),
+                                shape = CircleShape, modifier = Modifier.size(36.dp),
+                            ) { Icon(Icons.Outlined.Bolt, "打断并立即发送", Modifier.size(18.dp)) }
+                            Spacer(Modifier.width(4.dp))
+                            FilledIconButton(
+                                onClick = vm::enqueueDraft,
+                                enabled = draft.isNotBlank() || staged.isNotEmpty(),
+                                shape = CircleShape, modifier = Modifier.size(36.dp),
+                            ) { Icon(Icons.AutoMirrored.Filled.Send, "排队发送", Modifier.size(18.dp)) }
+                        } else {
+                            FilledIconButton(onClick = {
+                                val slash = SlashCommandCatalog.parse(draft, skills)
+                                if (slash != null) runSlash(slash.first, slash.second)
+                                else if (!key) onNavigate("settings") else vm.prepare()
+                            }, enabled = idle && !compacting && (draft.isNotBlank() || staged.isNotEmpty()), shape = CircleShape) {
+                                if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                else Icon(Icons.AutoMirrored.Filled.Send, "发送", Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    when (sheet) {
+        "branches" -> BranchExplorer(all, chat?.currentLeafId, { vm.select(it); sheet = "" }, { sheet = "" })
+        "branchCompare" -> BranchCompareSheet(
+            allMessages = all,
+            currentLeafId = chat?.currentLeafId,
+            onSelectBranch = { target -> sheet = ""; vm.select(target) },
+            onDismiss = { sheet = "" },
+        )
+        "thinking", "model" -> ModalBottomSheet(onDismissRequest = { sheet = "" }) {
+            val isModel = sheet == "model"
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp)) {
+                Text(if (isModel) "选择模型" else "思考强度", style = MaterialTheme.typography.titleLarge)
+                if (isModel && loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
+                val options = if (isModel) (listOf(model) + models).distinct().associateWith { it } else modes
+                options.forEach { (id, label) ->
+                    Row(Modifier.fillMaxWidth().clickable(enabled = idle) {
+                        if (isModel) vm.chooseModel(id) else vm.thinking.value = id
+                        sheet = ""
+                    }.padding(vertical = 18.dp)) {
+                        Text(label, Modifier.weight(1f))
+                        if (id == (if (isModel) model else thinking)) Icon(Icons.Outlined.Check, "当前", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                if (isModel) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("离线演示模式（免 API Key）", style = MaterialTheme.typography.bodyLarge)
+                            Text("本地合成流式回复与只读演示工具，不发送任何网络请求。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = demoMode, onCheckedChange = { enabled -> scope.launch { container.settingsStore.setDemoMode(enabled) } })
+                    }
+                    TextButton(onClick = {
+                        scope.launch {
+                            val ids = container.demoArchiveSeeder.seed()
+                            sheet = ""
+                            ids.firstOrNull()?.let { onNavigate("chat/${Uri.encode(it)}") }
+                        }
+                    }) { Text("生成本地演示分支档案并进入") }
+                    TextButton({ sheet = ""; onNavigate("settings") }) { Text("配置模型和密钥") }
+                }
+            }
+        }
+        "permission" -> ModalBottomSheet(onDismissRequest = { sheet = "" }) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp)) {
+                Text("权限模式", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text("聊天零工具、零工作区注入；计划只读；执行可写入当前工作区，Shell 与设备操作始终逐次确认。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
+                val options = listOf(
+                    AgentPermissionMode.CHAT to AgentPermissionMode.CHAT.summary,
+                    AgentPermissionMode.PLAN to AgentPermissionMode.PLAN.summary,
+                    AgentPermissionMode.ASK to "执行模式：开放当前工作区工具。子代理默认关闭，可在设置中单独开启。",
+                )
+                options.forEach { (mode, summary) ->
+                    val selected = if (mode == AgentPermissionMode.ASK) {
+                        permissionMode == AgentPermissionMode.ASK || permissionMode == AgentPermissionMode.AUTO_EDIT
+                    } else permissionMode == mode
+                    Row(
+                        Modifier.fillMaxWidth().clickable(enabled = idle) { vm.setPermissionMode(mode); if (mode != AgentPermissionMode.ASK) sheet = "" }
+                            .padding(vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                when (mode) {
+                                    AgentPermissionMode.CHAT -> "聊天"
+                                    AgentPermissionMode.PLAN -> "计划"
+                                    else -> "执行"
+                                },
+                                style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (selected) Icon(Icons.Outlined.Check, "当前模式", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                if (permissionMode == AgentPermissionMode.ASK || permissionMode == AgentPermissionMode.AUTO_EDIT) {
+                    Text("执行子选项", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 4.dp, bottom = 4.dp))
+                    listOf(AgentPermissionMode.ASK, AgentPermissionMode.AUTO_EDIT).forEach { sub ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 16.dp).clickable(enabled = idle) {
+                                vm.setPermissionMode(sub); sheet = ""
+                            }.padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(if (sub == AgentPermissionMode.ASK) "逐次确认" else "自动改工作区文件",
+                                    style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (sub == AgentPermissionMode.ASK) "写入文件、联网、Shell 与设备操作前都单独确认"
+                                    else "仅自动写入工作区文件（不逐次确认写入）；Shell 与设备操作仍需逐次确认",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (permissionMode == sub) Icon(Icons.Outlined.Check, "当前子选项", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+                Spacer(Modifier.size(24.dp))
+            }
+        }
+        "slashHelp" -> ModalBottomSheet(onDismissRequest = { sheet = "" }) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp)) {
+                Text("Slash 命令速查", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text("输入框输入 / 即可实时筛选；带参数命令（如 /compact 保留化学数据）直接回车发送。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
+                SlashCommandCatalog.all.forEach { cmd ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        Text(cmd.fullTrigger, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.widthIn(min = 92.dp))
+                        Text(cmd.description, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    }
+                }
+                Spacer(Modifier.size(24.dp))
+            }
+        }
+        "edit", "rename", "delete" -> AlertDialog(onDismissRequest = { sheet = "" }, title = {
+            Text(when (sheet) { "edit" -> "编辑并新建分支"; "rename" -> "重命名对话"; else -> "删除这段对话？" })
+        }, text = {
+            if (sheet == "delete") Text("本机的全部分支、审批和任务记录会一起删除。")
+            else Column {
+                OutlinedTextField(value, { value = it }, maxLines = 8, modifier = Modifier.fillMaxWidth())
+                if (sheet == "edit") Text("原消息和分支保留。原附件会随新提问保留。", style = MaterialTheme.typography.bodySmall)
+            }
+        }, confirmButton = { TextButton({
+            when (sheet) { "edit" -> vm.prepare(edit = edit, edited = value); "rename" -> vm.rename(value); else -> vm.delete(onNew) }
+            sheet = ""
+        }, enabled = idle && (sheet == "delete" || value.isNotBlank())) { Text(when (sheet) { "delete" -> "删除"; "edit" -> "继续发送"; else -> "保存" }) } },
+            dismissButton = { TextButton({ sheet = "" }) { Text("取消") } })
+    }
+    review?.let { ReviewDialog(it, { vm.dismissReview() }, vm::submit) }
+}
+
+@Composable
+private fun ReviewDialog(review: SendReviewState, dismiss: () -> Unit, submit: (TurnPlan) -> Unit) {
+    val initial = review.plan
+    var plan by remember(initial) { mutableStateOf(initial) }
+    val snap = review.snapshot
+    val mode = AgentPermissionMode.fromStorage(snap.permissionMode)
+    val permissionText = when (mode) {
+        AgentPermissionMode.CHAT -> "聊天模式：不开放任何工具，不注入工作区提示。"
+        AgentPermissionMode.PLAN -> "计划模式：仅开放只读工具，禁止修改文件。"
+        AgentPermissionMode.ASK -> "执行 · 逐次确认：写入文件、联网、Shell 与设备操作前都会逐次弹窗确认。"
+        AgentPermissionMode.AUTO_EDIT -> "执行 · 自动改工作区文件：模型可直接写入/编辑当前工作区文件（自动写入，不逐次确认写入，且记入审批审计）；Shell、联网与设备操作仍需确认。"
+    }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("确认发送内容") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${snap.providerLabel} · ${snap.endpointHost}", color = MaterialTheme.colorScheme.primary)
+            Text("模型：${plan.actualModel} · 思考：${plan.thinking}", style = MaterialTheme.typography.bodySmall)
+            Text("权限：${unifiedModeTitle(mode)}", style = MaterialTheme.typography.bodySmall)
+            Text(permissionText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (plan.path.size > 10) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(null, 80, 10, 1).forEach { n ->
+                    FilterChip(plan.historyLimit == n, { plan = plan.copy(historyLimit = n) }, { Text(if (n == null) "完整分支" else "最近 $n 条") })
+                }
+            }
+            if (snap.demoMode) Text("离线演示模式：文档上传、联网与设备工具已在本地拦截，文件写入使用独立演示沙盒。", style = MaterialTheme.typography.bodySmall)
+            val anchor = plan.path.dropLast(if (plan.insertUser) 1 else 0).lastOrNull()
+            Text("分支位置：${anchor?.sourceMessageId ?: anchor?.id?.take(8) ?: "起点"} · ${plan.selected.size} 条记录 · 约 ${plan.charCount} 字符")
+            Text("预计输入 Token：约 ${snap.estimatedInputTokens}（费用按服务商价格表结算）", style = MaterialTheme.typography.bodySmall)
+            if (plan.files.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(plan.includeFiles, { plan = plan.copy(includeFiles = it) })
+                    Text("发送所选范围内的图片和文档（${plan.selectedFiles.size}/${plan.files.size}）")
+                }
+                plan.selectedFiles.forEach { Text("• ${it.fileName} · ${it.sizeBytes / 1024} KiB", style = MaterialTheme.typography.bodySmall) }
+                if (plan.files.any { it.localPath == null }) Text("部分历史附件缺失，将跳过这些附件。")
+            }
+            if (plan.tooLarge) Text("内容超出本机单次请求预算，请缩短历史范围或取消附件。原记录不会改变。", color = MaterialTheme.colorScheme.error)
+        }
+    }, confirmButton = { TextButton({ submit(plan) }, enabled = !plan.tooLarge && (plan.user.content.isNotBlank() || plan.selectedFiles.any { it.messageId == plan.user.id })) { Text("确认发送") } },
+        dismissButton = { TextButton(dismiss) { Text("返回编辑") } })
+}

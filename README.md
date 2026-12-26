@@ -1,0 +1,77 @@
+# DALЁKO（DALYOKO）
+
+DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
+
+当前源码基线：**V5.0**（2026-12-26）。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，后续开发方案见 [KIMI-DALYOKO-V5-V7.md](KIMI-DALYOKO-V5-V7.md)。
+
+## 已有能力
+
+- DeepSeek 官方、OpenAI 兼容和 Anthropic Messages API 接入，可添加多套服务商配置，API key 独立加密保存。
+- SSE 流式回复、思考过程、Token 用量、插话、停止、排队发送和打断后立即发送。
+- 非破坏性消息树：编辑提问、重新生成、从历史节点继续、分支图、同级切换和分支差异对比。
+- DeepSeek 官方导出 v3 ZIP 导入：索引预览、搜索、选择性导入、重复副本、缺失附件 REPAIR。
+- Markdown、代码高亮、离线 KaTeX 公式、图片预览、导出 Markdown 和全局历史搜索。
+- 原生文件工作区：`files_list`、`files_read`、`files_write`、`files_edit`、终端、网页抓取、打开链接和分享文本。
+- 聊天、计划、执行三种权限模式；工具审批、结构化提问、计划退出审批和按站点网络授权。
+- 文件写入前快照、哈希校验、冲突保护回滚、按轮回滚和恢复为副本。
+- 任务记录、步骤、等待审批、停止、分类筛选和只读子代理。
+- 离线演示 Provider，无需 API key 或网络即可体验流式、Markdown 和工具审批。
+
+## 构建
+
+前置条件：
+
+- JDK 25（Android Studio 自带的 JBR 可以使用）
+- Android SDK，compileSdk/targetSdk 37
+- Android 8.0（minSdk 26）或更高版本的设备/模拟器
+
+Windows PowerShell：
+
+```powershell
+$env:JAVA_HOME = 'D:\Program Files\Android\jbr'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+.\gradlew.bat :app:assembleDebug
+```
+
+产物位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+常用验证：
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest
+.\gradlew.bat :app:connectedDebugAndroidTest -PisolatedTest=true
+.\gradlew.bat :app:lintDebug
+```
+
+`-PisolatedTest=true` 会使用独立的 `com.example.dalyoko.validation` 包名，避免覆盖已经安装的个人应用和数据。离线环境需要预先缓存依赖；不要提交 `local.properties` 或构建缓存。
+
+## 数据与安全
+
+- API key 由 Android Keystore 加密，按服务商独立存储，不写入源码、Git 或日志。
+- 工作区位于应用私有目录 `filesDir/workspace`，文件工具只接受工作区内的相对路径。
+- 聊天记录、审批记录、任务步骤、文件快照和发送快照保存在本地 Room 数据库。
+- 默认使用最小权限：普通聊天不下发工具；终端默认关闭；文件写入、Shell 和设备操作需要审批。
+- 测试使用 MockWebServer、合成 Provider、合成对话 ZIP 和离线演示模式，不依赖真实私聊或付费 API。
+
+## 仓库范围
+
+本仓库保存 DALYOKO 应用源码、构建脚本、测试和项目文档。以下内容有意不纳入版本控制：
+
+- `build/`、`app/build/`、Gradle/IDE 缓存和 APK；
+- `phone-engine/` 中的本机 DSH 试验材料（约 1.8 GB，包含临时下载的 Node/DSH 依赖）；
+- 真实聊天导出包、截图、工作区文件、日志和任何 API key。
+
+`phone-engine/` 中的实验只属于本机上机验证记录，不能代表当前基础 APK 已经集成 Node/Linux/DSH。
+
+## 已知边界
+
+- 当前验证主要在 x86_64 Android 模拟器上完成；真实付费 API 和 arm64 真机验证需要另行授权和测试。
+- 基础 APK 保持轻量，不捆绑完整 Ubuntu、Node.js 或 DSH 引擎。
+- 回滚覆盖 `files_write` / `files_edit`；终端、外部进程或用户手动编辑造成的改动不在快照范围内。
+- 手机端真实 DSH、MCP 客户端、插件市场和人民币预算门仍属于后续版本范围，详见开发方案。
+
+## 第三方资源与许可证
+
+- `app/src/main/assets/katex/` 包含 KaTeX 0.16.22 的本地资源，遵循其 MIT 许可证，见该目录中的 `LICENSE`、`provenance.json` 和 `assets-sha256.txt`。
+- 其余依赖由 Gradle 声明并遵循各自许可证。
+- 本仓库项目自身的开源许可证尚未选择；公开或再分发前请先补充 LICENSE。

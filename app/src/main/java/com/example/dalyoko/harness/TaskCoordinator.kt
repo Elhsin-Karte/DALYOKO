@@ -1,0 +1,722 @@
+package com.example.dalyoko.harness
+
+import androidx.room.withTransaction
+import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.AnthropicApi
+import com.example.dalyoko.data.AnthropicModelProvider
+import com.example.dalyoko.data.DEEPSEEK_PROFILE_ID
+import com.example.dalyoko.data.DeepSeekApi
+import com.example.dalyoko.data.DeepSeekModelProvider
+import com.example.dalyoko.data.ProviderProfile
+import com.example.dalyoko.data.ProviderType
+import com.example.dalyoko.data.WireDialect
+import com.example.dalyoko.data.local.*
+import com.example.dalyoko.data.redactSecrets
+import java.io.File
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+interface SessionBackend {
+    val tasks: StateFlow<Map<String, TaskState>>
+    val pendingApprovals: StateFlow<List<TaskApproval>>
+    fun start(plan: TurnPlan): Boolean
+    fun stop(conversationId: String)
+    fun steer(conversationId: String, text: String): Boolean
+    fun resolveApproval(approvalId: String, decision: ApprovalDecision)
+}
+
+data class TaskApproval(
+    val id: String, val conversationId: String, val runId: String, val messageId: String,
+    val call: ToolCall, val spec: ToolSpec, val site: String?, val overwrites: Boolean,
+    val exitPlanContent: String? = null, val permissionRevision: Long? = null,
+    internal val decision: CompletableDeferred<ApprovalDecision> = CompletableDeferred(),
+    internal val questionAnswers: CompletableDeferred<String> = CompletableDeferred(),
+    val policyRevisionAtPrompt: Long = -1L,
+    val workspaceKeyAtPrompt: String? = null,
+    val offlineDemo: Boolean = false,
+)
+
+data class TaskState(
+    val conversationId: String, val runId: String, val taskMode: Boolean, val running: Boolean = true,
+    val streamingContent: String = "", val streamingReasoning: String = "", val error: String? = null,
+    val outcome: String? = null, val step: String = "准备消息", val saved: Boolean = false,
+)
+
+/** One job per conversation. Screens observe it, but never own or replay it. */
+class TaskCoordinator(
+    private val container: AppContainer,
+    private val scope: CoroutineScope,
+    private val provider: (String, TurnPlan) -> ModelProvider = { key, plan ->
+        if (container.isDemoModeActive()) {
+            DemoChatModelProvider()
+        } else {
+            val profile = container.profileForIdOrNull(plan.providerProfileId)
+                ?: throw IllegalStateException("所选服务商配置不存在，已阻止发送")
+            container.buildModelProvider(profile, key, plan.actualModel, plan.thinking)
+        }
+    },
+    private val loadKey: () -> String? = { container.apiKeyStore.load() },
+    private val tools: () -> List<Tool> = { ToolCatalog.tools },
+    private val loadKeyForProfile: ((String) -> String?)? = null,
+    private val profileProvider: ((String) -> ProviderProfile?)? = null,
+) : SessionBackend {
+    private val db = container.database
+    private val repo = container.repository
+    private val state = MutableStateFlow<Map<String, TaskState>>(emptyMap())
+    override val tasks = state.asStateFlow()
+    private val pending = MutableStateFlow<List<TaskApproval>>(emptyList())
+    override val pendingApprovals = pending.asStateFlow()
+    private val jobs = ConcurrentHashMap<String, Job>()
+    private val steerInboxes = ConcurrentHashMap<String, SteerInbox>()
+    fun busy(id: String) = jobs.containsKey(id)
+    private fun update(id: String, transform: (TaskState) -> TaskState) {
+        state.update { map -> map[id]?.let { map + (id to transform(it)) } ?: map }
+    }
+    fun clearError(id: String) = update(id) { it.copy(error = null) }
+    override fun stop(conversationId: String) { jobs[conversationId]?.cancel() }
+    override fun steer(conversationId: String, text: String): Boolean =
+        steerInboxes[conversationId]?.offer(text) ?: false
+    override fun resolveApproval(approvalId: String, decision: ApprovalDecision) {
+        pending.value.firstOrNull { it.id == approvalId }?.decision?.complete(decision)
+    }
+
+    fun resolveQuestionAnswers(approvalId: String, answersJson: String) {
+        pending.value.firstOrNull { it.id == approvalId }?.let { prompt ->
+            prompt.questionAnswers.complete(answersJson)
+            prompt.decision.complete(ApprovalDecision.ALLOW_ONCE)
+        }
+    }
+
+    override fun start(plan: TurnPlan): Boolean {
+        if (plan.tooLarge) return false
+        val id = plan.conversationId
+        val run = newId()
+        val inbox = SteerInbox()
+        val job = scope.launch(start = CoroutineStart.LAZY) { execute(plan, run, inbox) }
+        if (jobs.putIfAbsent(id, job) != null) { job.cancel(); return false }
+        steerInboxes[id] = inbox
+        state.update { it + (id to TaskState(id, run, plan.taskMode)) }
+        job.invokeOnCompletion {
+            steerInboxes.remove(id, inbox)
+            inbox.close()
+            pending.update { list -> list.filterNot { it.runId == run } }
+            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
+            jobs.remove(id, job)
+        }
+        return job.start()
+    }
+
+    private suspend fun step(id: String, run: String, kind: String, title: String, detail: String = "") {
+        db.agentRunDao().addStep(RunStepEntity(newId(), run, kind, title, detail.take(400), now()))
+        update(id) { it.copy(step = title) }
+    }
+
+    private suspend fun execute(original: TurnPlan, run: String, steerInbox: SteerInbox) {
+        val id = original.conversationId
+        var status = RunStatuses.FAILED
+        var error: String? = null
+        var saved = false
+        var partial: MessageEntity? = null
+        var lastSave = 0L
+        val text = StringBuilder()
+        val thinking = StringBuilder()
+        try {
+            container.recovered.await()
+            val initialSnap = container.settingsStore.policySnapshot()
+            val initialDemo = container.isDemoModeActive()
+            val startMode = ExecutionPolicy.resolveEffectiveMode(original.permissionMode, original.taskMode)
+            val normalized = original.copy(taskMode = startMode != AgentPermissionMode.CHAT, permissionMode = startMode)
+            if (normalized.sendSnapshotId != null) {
+                container.sendSnapshotManager.admitForExecution(normalized.sendSnapshotId, normalized)
+            }
+            val profileId = normalized.providerProfileId
+            val profile = container.profileForIdOrNull(profileId)
+                ?: throw IllegalStateException("所选服务商配置不存在或已删除，已阻止发送")
+            if (!initialDemo && profile.type != ProviderType.DEEPSEEK && normalized.selectedFiles.any { !it.isImage }) {
+                throw IllegalArgumentException("当前服务商仅支持图片附件，请移除文档附件或切换到 DeepSeek")
+            }
+            val key = resolveKey(profileId, isOneShot = false, allowDemoFallback = initialDemo)
+            val plan = commit(normalized, run)
+            saved = true
+            if (plan.sendSnapshotId != null) {
+                container.sendSnapshotManager.markConsumed(plan.sendSnapshotId)
+            }
+            update(id) { it.copy(saved = true) }
+            step(id, run, "START", if (plan.taskMode) "开始执行任务" else "开始聊天", "${plan.actualModel} · ${plan.selected.size} 条消息")
+            val request = plan.toRequestMessages { attachment, file ->
+                if (initialDemo) {
+                    "demo-offline-file-${attachment.id}"
+                } else {
+                    require(profileId == DEEPSEEK_PROFILE_ID) { "当前服务商不支持文档上传，请切换到 DeepSeek" }
+                    step(id, run, "UPLOAD", "上传文档", attachment.fileName)
+                    container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also {
+                        db.attachmentDao().update(attachment.copy(remoteFileId = it))
+                    }
+                }
+            }
+            val livePolicy = AtomicReference(
+                ExecutionPolicy(
+                    requestedMode = plan.permissionMode,
+                    taskMode = plan.taskMode,
+                    disabledTools = initialSnap.disabledTools,
+                    subagentEnabled = initialSnap.subagentEnabled,
+                    workspaceKey = workspaceKeyOf(initialSnap),
+                    revision = initialSnap.revision,
+                    offlineDemo = initialDemo,
+                ),
+            )
+            val lastSettingsMode = AtomicReference(initialSnap.mode)
+            val askTool = AskUserQuestionTool()
+            val approvedWriteHashes = ApprovedWriteHashRegistry()
+            val baseTools = tools().filterNot { it.spec.name == "demo_echo" }.map { tool ->
+                if (!initialDemo) tool else when (tool.spec.name) {
+                    "files_list" -> FileListTool { WorkspaceFiles.demoWorkspace() }
+                    "files_read" -> FileReadTool { WorkspaceFiles.demoWorkspace() }
+                    "files_write" -> FileWriteTool { WorkspaceFiles.demoWorkspace() }
+                    FileEditTool.TOOL_NAME -> FileEditTool { WorkspaceFiles.demoWorkspace() }
+                    SkillReadTool.TOOL_NAME -> SkillReadTool(WorkspaceSkills { WorkspaceFiles.demoWorkspace() })
+                    else -> tool
+                }
+            }
+            val childFileTools = listOf("files_list", "files_read").mapNotNull { toolName ->
+                baseTools.firstOrNull { it.spec.name == toolName }
+            }
+            val taskTool = SubagentTaskTool(
+                providerFactory = { provider(key, plan) },
+                childTools = childFileTools,
+                onAudit = { kind, title, detail -> step(id, run, kind, title, detail) },
+                allowedChildToolNames = { livePolicy.get().childToolNames() },
+            )
+            val candidates = (listOf(askTool, taskTool) + baseTools)
+                .distinctBy { it.spec.name }
+                .map { tool ->
+                    if (tool.spec.name == "files_write" || tool.spec.name == FileEditTool.TOOL_NAME) {
+                        SnapshottingTool(
+                            tool, run, db.fileSnapshotDao(),
+                            operations = db.fileOperationDao(),
+                            conversationId = id,
+                            approvedHashes = approvedWriteHashes,
+                        )
+                    } else tool
+                }
+            val startPolicy = livePolicy.get()
+            val allowed = candidates.filter { startPolicy.isToolExposed(it.spec.name, it.spec.risk) }
+            var parent = plan.user.id
+            var calls = emptyMap<String, ToolCall>()
+            val engine = AgentEngine(provider(key, plan), ToolRegistry(candidates), ApprovalHandler { call, spec ->
+                approve(id, run, parent, call, spec, livePolicy, lastSettingsMode, askTool, approvedWriteHashes)
+            })
+            val skillContextSection = if (startPolicy.systemPromptAllowed()) {
+                val skills = if (initialDemo) WorkspaceSkills { WorkspaceFiles.demoWorkspace() } else WorkspaceSkills()
+                runCatching { skills.buildTaskContextSection() }.getOrDefault("")
+            } else ""
+            val systemPrompt = buildString {
+                if (startPolicy.systemPromptAllowed()) append(AgentSystemPrompts.BASE_TASK)
+                when (plan.permissionMode) {
+                    AgentPermissionMode.PLAN -> {
+                        if (isNotEmpty()) append("\n\n")
+                        append(AgentSystemPrompts.PLAN)
+                    }
+                    AgentPermissionMode.AUTO_EDIT -> {
+                        if (isNotEmpty()) append("\n\n")
+                        append(AgentSystemPrompts.AUTO_EDIT_NOTE)
+                    }
+                    AgentPermissionMode.ASK -> if (allowed.any { it.spec.name == TodoWriteTool.TOOL_NAME }) {
+                        if (isNotEmpty()) append("\n\n")
+                        append(AgentSystemPrompts.ASK_TODO_NOTE)
+                    }
+                    AgentPermissionMode.CHAT -> Unit
+                }
+                if (skillContextSection.isNotBlank()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(skillContextSection)
+                }
+            }
+            val initial = if (systemPrompt.isNotBlank()) listOf(AgentMessage(AgentRole.SYSTEM, systemPrompt)) + request else request
+            step(id, run, "MODEL", "等待模型回复")
+            fun assistant() = MessageEntity(newId(), id, parent, MessageRoles.ASSISTANT, "", runId = run,
+                provider = plan.providerProfileId, model = plan.actualModel, createdAt = now(), status = "STREAMING")
+            val result = coroutineScope {
+                val policyWatcher = launch {
+                    container.settingsStore.policyState.collect { snap ->
+                        synchronized(livePolicy) {
+                            val previousMode = lastSettingsMode.getAndSet(snap.mode)
+                            val old = livePolicy.get()
+                            val nextMode = if (snap.mode != previousMode) {
+                                ExecutionPolicy.resolveEffectiveMode(snap.mode, snap.mode != AgentPermissionMode.CHAT)
+                            } else old.effectiveMode
+                            livePolicy.set(
+                                ExecutionPolicy(
+                                    requestedMode = nextMode,
+                                    taskMode = nextMode != AgentPermissionMode.CHAT,
+                                    disabledTools = snap.disabledTools,
+                                    subagentEnabled = snap.subagentEnabled,
+                                    workspaceKey = workspaceKeyOf(snap),
+                                    revision = snap.revision,
+                                    offlineDemo = old.offlineDemo,
+                                ),
+                            )
+                        }
+                    }
+                }
+                try {
+                    val budgetMeta = com.example.dalyoko.data.budget.AttemptMeta(
+                        poolKey = "run:$run", runId = run, conversationId = id,
+                        workspaceKey = livePolicy.get().workspaceKey, kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
+                        providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
+                        logicalRequestId = newId(),
+                    )
+                    withContext(com.example.dalyoko.data.budget.AttemptContextElement(budgetMeta)) {
+                    engine.run(initial, onMessage = msgHandler@{ msg ->
+                if (msg.role == AgentRole.USER) {
+                    // Steer user message: keep partial streamed text as its own node, then hang steer underneath.
+                    partial?.let { p ->
+                        val flushed = p.copy(status = "COMPLETED", content = text.toString(), reasoningContent = thinking.toString().ifBlank { null })
+                        db.messageDao().update(flushed)
+                        parent = flushed.id
+                    }
+                    partial = null; lastSave = 0; text.clear(); thinking.clear()
+                    val steerRow = MessageEntity(newId(), id, parent, MessageRoles.USER, msg.content, runId = run,
+                        model = plan.actualModel, createdAt = now(), status = "COMPLETED")
+                    repo.appendMessage(steerRow)
+                    parent = steerRow.id
+                    step(id, run, "STEER", "已插入用户插话", msg.content.take(80))
+                    update(id) { it.copy(streamingContent = "", streamingReasoning = "") }
+                    return@msgHandler
+                }
+                currentCoroutineContext().ensureActive()
+                val row = (partial ?: assistant()).copy(
+                    role = if (msg.role == AgentRole.TOOL) MessageRoles.TOOL else MessageRoles.ASSISTANT,
+                    status = "COMPLETED", content = msg.content, reasoningContent = msg.reasoningContent.ifBlank { null },
+                    toolCallsJson = encodeToolCalls(msg.toolCalls), toolCallId = msg.toolCallId, usageJson = msg.usageJson,
+                )
+                if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
+                parent = row.id
+                partial = null; lastSave = 0; text.clear(); thinking.clear()
+                update(id) { it.copy(streamingContent = "", streamingReasoning = "") }
+                if (msg.role == AgentRole.TOOL) {
+                    val call = calls[msg.toolCallId]
+                    val ok = !msg.content.startsWith("ERROR:")
+                    val label = when {
+                        msg.content == AgentEngine.CANCELLED_TOOL_RESULT -> "已取消（已配对）"
+                        ok -> "已返回"
+                        else -> "未完成"
+                    }
+                    step(id, run, "TOOL_RESULT", "${call?.name ?: "工具"} · $label", if (ok) "" else msg.content)
+                    if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME)) {
+                        recordFile(run, call, initialDemo)
+                    }
+                } else {
+                    calls = msg.toolCalls.associateBy { it.id }
+                    if (calls.isNotEmpty()) step(id, run, "MODEL", "请求调用工具", calls.values.joinToString { it.name })
+                }
+            }, onDelta = { delta ->
+                currentCoroutineContext().ensureActive()
+                text.append(delta.content); thinking.append(delta.reasoning)
+                val time = android.os.SystemClock.elapsedRealtime()
+                if (partial == null || time - lastSave >= 350) {
+                    val row = (partial ?: assistant()).copy(content = text.toString(), reasoningContent = thinking.toString())
+                    if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
+                    partial = row; lastSave = time
+                }
+                update(id) { it.copy(streamingContent = text.toString(), streamingReasoning = thinking.toString(), step = "正在生成") }
+            }, steerInbox = steerInbox, visibleToolNames = {
+                livePolicy.get().visibleToolNames(candidates.map { tool -> tool.spec })
+            }) }
+                } finally {
+                    policyWatcher.cancel()
+                }
+            }
+            status = when (result.stopReason) {
+                AgentStopReason.COMPLETED -> RunStatuses.COMPLETED
+                AgentStopReason.MAX_STEPS -> RunStatuses.MAX_STEPS
+                else -> RunStatuses.FAILED
+            }
+            if (status == RunStatuses.MAX_STEPS) error = "已达到本次任务的步骤上限。"
+            if (status == RunStatuses.FAILED) error = result.steps.lastOrNull { it.kind == AgentStepKind.ERROR }?.detail ?: "请求未完成"
+        } catch (e: CancellationException) {
+            status = RunStatuses.CANCELLED
+            throw e
+        } catch (e: com.example.dalyoko.data.budget.BudgetExceededException) {
+            status = RunStatuses.FAILED
+            error = e.message
+            runCatching { step(id, run, "BUDGET", "预算限制已暂停发送", e.message.orEmpty()) }
+        } catch (e: Exception) {
+            error = e.message ?: "运行失败，请稍后重试。"
+        } finally {
+            withContext(NonCancellable) {
+                val safeError = error?.let { redactSecrets(it) }?.take(500)
+                if (saved) runCatching {
+                    db.withTransaction {
+                        partial?.let { db.messageDao().update(it.copy(status = status, content = text.toString(), reasoningContent = thinking.toString())) }
+                        repo.finishRun(run, status, safeError)
+                    }
+                }.onFailure { status = RunStatuses.INTERRUPTED }
+                update(id) { it.copy(outcome = status, error = safeError ?: if (status == RunStatuses.INTERRUPTED) "保存状态失败" else null) }
+            }
+        }
+    }
+
+    private suspend fun commit(plan: TurnPlan, run: String): TurnPlan {
+        val id = plan.conversationId
+        val copied = mutableListOf<File>()
+        val draftRoot = File(container.context.cacheDir, "drafts").canonicalFile
+        val output = File(container.context.filesDir, "chat-files").apply { mkdirs() }
+        val staged = mutableListOf<File>()
+        try {
+            val files = plan.files.map { a ->
+                if (!plan.insertUser || a.messageId != plan.user.id || a.localPath == null) return@map a
+                val source = File(a.localPath).canonicalFile
+                if (source.parentFile == draftRoot) staged += source
+                val dest = File(output, newId())
+                copied += dest
+                source.copyTo(dest)
+                a.copy(localPath = dest.absolutePath)
+            }
+            val committed = plan.copy(files = files)
+            db.withTransaction {
+                val current = repo.getConversation(id)
+                require((current == null) == plan.isNew && current?.currentLeafId == plan.expectedLeaf) { "分支已改变，请再次发送" }
+                if (current == null) {
+                    val title = plan.user.content.replace(Regex("\\s+"), " ").ifBlank { files.firstOrNull()?.fileName ?: "新对话" }.take(30)
+                    db.conversationDao().insert(ConversationEntity(id, title, modelId = plan.preferredModel, createdAt = now(), updatedAt = now()))
+                }
+                if (plan.insertUser) {
+                    repo.appendMessage(plan.user.copy(model = plan.actualModel))
+                    db.attachmentDao().insertAll(files.filter { it.messageId == plan.user.id })
+                }
+                db.agentRunDao().insert(AgentRunEntity(run, id, plan.user.id, RunStatuses.RUNNING,
+                    modelId = plan.actualModel, startedAt = now(), taskMode = plan.taskMode))
+            }
+            staged.forEach { it.delete() }
+            return committed
+        } catch (t: Throwable) {
+            copied.forEach { it.delete() }
+            throw t
+        }
+    }
+
+    private fun workspaceKeyOf(snap: com.example.dalyoko.data.SettingsStore.PolicySnapshot): String =
+        "${snap.activeWorkspaceId}@${runCatching { WorkspaceFiles.appWorkspace().root.path }.getOrDefault("")}"
+
+    private suspend fun approve(
+        id: String,
+        run: String,
+        message: String,
+        call: ToolCall,
+        spec: ToolSpec,
+        livePolicy: AtomicReference<ExecutionPolicy>,
+        lastSettingsMode: AtomicReference<AgentPermissionMode>,
+        askTool: AskUserQuestionTool,
+        approvedHashes: ApprovedWriteHashRegistry? = null,
+    ): Boolean {
+        val policy = livePolicy.get()
+        if (!policy.isToolExposed(spec.name, spec.risk)) {
+            step(id, run, "APPROVAL", "当前权限策略不允许该工具", spec.name)
+            return false
+        }
+        if (call.name == ExitPlanModeTool.TOOL_NAME) {
+            return approveExitPlan(id, run, message, call, spec, livePolicy, lastSettingsMode)
+        }
+        if (call.name == AskUserQuestionTool.TOOL_NAME) {
+            return approveAskUser(id, run, message, call, spec, askTool, livePolicy)
+        }
+        val permissionMode = policy.effectiveMode
+        if (call.name == SubagentTaskTool.TOOL_NAME && policy.subagentAutoApproves()) {
+            db.approvalDao().insert(
+                ApprovalEntity(newId(), run, id, message, spec.name, call.argumentsJson, "AUTO_ALLOW", "READ_ONLY_SUBAGENT", now()),
+            )
+            step(id, run, "APPROVAL", "自动放行只读子代理", spec.name)
+            return true
+        }
+        if (permissionMode == AgentPermissionMode.PLAN && spec.risk != ToolRisk.READ_ONLY) {
+            step(id, run, "APPROVAL", "计划模式已拦截写操作", spec.name)
+            return false
+        }
+        if (policy.autoApproves(spec) && spec.risk == ToolRisk.READ_ONLY) {
+            step(id, run, "READ", "读取工作区", spec.name)
+            return true
+        }
+        val writeWs = if (policy.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+        val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME) {
+            runCatching {
+                val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
+                val canonical = writeWs.canonicalRelativePath(raw)
+                val hash = writeWs.readBytesIfExists(canonical)?.let { sha256HexBytes(it) }
+                canonical to hash
+            }.getOrNull()
+        } else null
+
+        if (policy.autoApproves(spec) && permissionMode == AgentPermissionMode.AUTO_EDIT) {
+            db.approvalDao().insert(
+                ApprovalEntity(newId(), run, id, message, spec.name, call.argumentsJson, "AUTO_ALLOW", "AUTO_EDIT", now()),
+            )
+            writePathInfo?.let { (canonical, hash) -> approvedHashes?.record(writeWs, canonical, hash) }
+            step(id, run, "APPROVAL", "自动放行文件写入", spec.name)
+            return true
+        }
+        val site = if (spec.risk == ToolRisk.NETWORK) siteOf(call.argumentsJson) else null
+        if (site != null && repo.observeApprovals(id).first().any {
+                it.toolName == spec.name && it.decision == ApprovalDecision.ALLOW_CONVERSATION.name && it.scope == "SITE:$site"
+            }) return true
+        val overwrites = spec.name == "files_write" && writePathInfo != null &&
+            runCatching { File(writeWs.root, writePathInfo.first).exists() }.getOrDefault(false)
+        val snapAtPrompt = container.settingsStore.policySnapshot()
+        val prompt = TaskApproval(
+            newId(), id, run, message, call, spec, site, overwrites,
+            policyRevisionAtPrompt = snapAtPrompt.revision,
+            workspaceKeyAtPrompt = workspaceKeyOf(snapAtPrompt),
+            offlineDemo = policy.offlineDemo,
+        )
+        db.agentRunDao().setStatus(run, RunStatuses.WAITING)
+        step(id, run, "WAITING", "等待你的确认", spec.name)
+        pending.update { it + prompt }
+        try {
+            val choice = withTimeoutOrNull(5 * 60_000L) { prompt.decision.await() } ?: ApprovalDecision.DENY
+            currentCoroutineContext().ensureActive()
+            val nowSnap = container.settingsStore.policySnapshot()
+            val nowLive = livePolicy.get()
+            val checkPolicy = ExecutionPolicy(
+                requestedMode = permissionMode,
+                taskMode = permissionMode != AgentPermissionMode.CHAT,
+                disabledTools = nowSnap.disabledTools,
+                subagentEnabled = nowSnap.subagentEnabled,
+                workspaceKey = workspaceKeyOf(nowSnap),
+                revision = nowSnap.revision,
+                offlineDemo = livePolicy.get().offlineDemo,
+            )
+            val stale = nowSnap.revision != prompt.policyRevisionAtPrompt ||
+                workspaceKeyOf(nowSnap) != prompt.workspaceKeyAtPrompt ||
+                !checkPolicy.isToolExposed(spec.name, spec.risk) ||
+                (nowLive.effectiveMode == AgentPermissionMode.CHAT)
+            if (stale) {
+                db.withTransaction {
+                    db.approvalDao().insert(ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                        "STALE_APPROVAL", "REV:${prompt.policyRevisionAtPrompt}->${nowSnap.revision}", now()))
+                    db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+                }
+                step(id, run, "APPROVAL", "权限或工作区已变化，旧审批未执行（STALE_APPROVAL）", spec.name)
+                return false
+            }
+            val effective = when {
+                choice == ApprovalDecision.ALLOW_CONVERSATION && site == null -> ApprovalDecision.ALLOW_ONCE
+                else -> choice
+            }
+            db.withTransaction {
+                db.approvalDao().insert(ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                    effective.name, if (effective == ApprovalDecision.ALLOW_CONVERSATION) "SITE:$site" else "ONCE", now()))
+                db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+                step(id, run, "APPROVAL", if (effective == ApprovalDecision.DENY) "已拒绝" else "已允许", spec.name)
+            }
+            currentCoroutineContext().ensureActive()
+            if (effective != ApprovalDecision.DENY && writePathInfo != null) {
+                approvedHashes?.record(writeWs, writePathInfo.first, writePathInfo.second)
+            }
+            return effective != ApprovalDecision.DENY
+        } finally { pending.update { list -> list.filterNot { it.id == prompt.id } } }
+    }
+
+    private suspend fun approveAskUser(
+        id: String,
+        run: String,
+        message: String,
+        call: ToolCall,
+        spec: ToolSpec,
+        askTool: AskUserQuestionTool,
+        livePolicy: AtomicReference<ExecutionPolicy>,
+    ): Boolean {
+        val parsed = runCatching { AskQuestionCodec.parse(call.argumentsJson) }.getOrNull()
+        if (parsed == null) {
+            step(id, run, "APPROVAL", "提问参数格式无效，已跳过", spec.name)
+            return false
+        }
+        val snapAtPrompt = container.settingsStore.policySnapshot()
+        val prompt = TaskApproval(
+            newId(), id, run, message, call, spec, site = null, overwrites = false,
+            policyRevisionAtPrompt = snapAtPrompt.revision,
+            workspaceKeyAtPrompt = workspaceKeyOf(snapAtPrompt),
+        )
+        db.agentRunDao().setStatus(run, RunStatuses.WAITING)
+        step(id, run, "WAITING", "等待回答提问", "${parsed.size} 个问题")
+        pending.update { it + prompt }
+        try {
+            val choice = withTimeoutOrNull(5 * 60_000L) { prompt.decision.await() } ?: ApprovalDecision.DENY
+            currentCoroutineContext().ensureActive()
+            val answersJson = if (choice == ApprovalDecision.ALLOW_ONCE) {
+                withTimeoutOrNull(10_000L) { prompt.questionAnswers.await() }
+            } else null
+            val nowSnap = container.settingsStore.policySnapshot()
+            val stillAllowed = nowSnap.revision == prompt.policyRevisionAtPrompt &&
+                workspaceKeyOf(nowSnap) == prompt.workspaceKeyAtPrompt &&
+                livePolicy.get().isToolExposed(spec.name, spec.risk) &&
+                spec.name !in nowSnap.disabledTools
+            val granted = choice == ApprovalDecision.ALLOW_ONCE && answersJson != null && stillAllowed
+            val delivered = if (granted) {
+                askTool.deliver(answersJson!!)
+                true
+            } else false
+            db.withTransaction {
+                db.approvalDao().insert(
+                    ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                        if (delivered) ApprovalDecision.ALLOW_ONCE.name else ApprovalDecision.DENY.name, "ONCE", now()),
+                )
+                db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+            }
+            step(id, run, "APPROVAL", if (delivered) "已收到提问回答" else "已跳过提问", spec.name)
+            currentCoroutineContext().ensureActive()
+            return delivered
+        } finally {
+            pending.update { list -> list.filterNot { it.id == prompt.id } }
+        }
+    }
+
+    private suspend fun approveExitPlan(
+        id: String,
+        run: String,
+        message: String,
+        call: ToolCall,
+        spec: ToolSpec,
+        livePolicy: AtomicReference<ExecutionPolicy>,
+        lastSettingsMode: AtomicReference<AgentPermissionMode>,
+    ): Boolean {
+        if (livePolicy.get().effectiveMode != AgentPermissionMode.PLAN) return false
+        val planText = ExitPlanModeTool.parsePlan(call.argumentsJson) ?: return false
+        val snapAtPrompt = container.settingsStore.policySnapshot()
+        val modeAtPrompt = snapAtPrompt.mode
+        val revisionAtPrompt = snapAtPrompt.revision
+        if (modeAtPrompt != AgentPermissionMode.PLAN) {
+            livePolicy.set(livePolicy.get().withMode(modeAtPrompt, modeAtPrompt != AgentPermissionMode.CHAT))
+            return false
+        }
+        val prompt = TaskApproval(
+            newId(), id, run, message, call, spec, site = null, overwrites = false,
+            exitPlanContent = planText, permissionRevision = revisionAtPrompt,
+        )
+        db.agentRunDao().setStatus(run, RunStatuses.WAITING)
+        step(id, run, "WAITING", "等待批准实施计划", spec.name)
+        pending.update { it + prompt }
+        try {
+            val choice = withTimeoutOrNull(5 * 60_000L) { prompt.decision.await() } ?: ApprovalDecision.PLAN_CONTINUE
+            val (modeNow, revisionNow) = container.settingsStore.permissionModeSnapshot()
+            when (choice) {
+                ApprovalDecision.PLAN_APPROVE_ASK, ApprovalDecision.PLAN_APPROVE_AUTO_EDIT -> {
+                    if (revisionNow != revisionAtPrompt || modeNow != AgentPermissionMode.PLAN) {
+                        db.withTransaction {
+                            db.approvalDao().insert(ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                                "STALE_PLAN_APPROVAL", "REVISION:$revisionAtPrompt", now()))
+                            db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+                            step(id, run, "APPROVAL", "权限档位已变化，过期计划批准已忽略", spec.name)
+                        }
+                        return false
+                    }
+                    val target = if (choice == ApprovalDecision.PLAN_APPROVE_AUTO_EDIT) AgentPermissionMode.AUTO_EDIT else AgentPermissionMode.ASK
+                    container.settingsStore.setPermissionMode(target)
+                    val afterSnap = container.settingsStore.policySnapshot()
+                    synchronized(livePolicy) {
+                        lastSettingsMode.set(target)
+                        livePolicy.set(
+                            ExecutionPolicy(
+                                requestedMode = target,
+                                taskMode = true,
+                                disabledTools = afterSnap.disabledTools,
+                                subagentEnabled = afterSnap.subagentEnabled,
+                                workspaceKey = workspaceKeyOf(afterSnap),
+                                revision = afterSnap.revision,
+                                offlineDemo = livePolicy.get().offlineDemo,
+                            ),
+                        )
+                    }
+                    db.withTransaction {
+                        db.approvalDao().insert(ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                            choice.name, "PLAN_EXIT:${target.storageKey}", now()))
+                        db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+                        step(id, run, "APPROVAL", "已批准计划并切换到「${target.label}」", spec.name)
+                    }
+                    return true
+                }
+                else -> {
+                    val denied = choice == ApprovalDecision.DENY
+                    db.withTransaction {
+                        db.approvalDao().insert(ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
+                            if (denied) ApprovalDecision.DENY.name else ApprovalDecision.PLAN_CONTINUE.name,
+                            "PLAN_EXIT", now()))
+                        db.agentRunDao().setStatus(run, RunStatuses.RUNNING)
+                        step(id, run, "APPROVAL", if (denied) "计划审批已拒绝" else "留在计划模式继续完善", spec.name)
+                    }
+                    return false
+                }
+            }
+        } finally {
+            pending.update { list -> list.filterNot { it.id == prompt.id } }
+        }
+    }
+
+    private fun resolveKey(profileId: String, isOneShot: Boolean, allowDemoFallback: Boolean = container.isDemoModeActive()): String {
+        val raw = if (profileId == DEEPSEEK_PROFILE_ID) {
+            loadKeyForProfile?.invoke(profileId) ?: loadKey()
+        } else {
+            loadKeyForProfile?.invoke(profileId)
+        }
+        return raw?.takeIf { it.isNotBlank() }
+            ?: if (allowDemoFallback) "offline-demo-mode"
+            else throw IllegalStateException(
+                when {
+                    profileId != DEEPSEEK_PROFILE_ID -> "请先在设置中为所选服务商保存 API key。"
+                    isOneShot -> "请先在设置中保存 DeepSeek API key 或开启离线演示模式。"
+                    else -> "请先在设置中保存 DeepSeek API key。"
+                },
+            )
+    }
+
+    suspend fun completeOnce(
+        systemPrompt: String,
+        userPrompt: String,
+        model: String,
+        thinking: String = "off",
+        providerProfileId: String = DEEPSEEK_PROFILE_ID,
+        budgetKind: String = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+        budgetPoolKey: String? = null,
+        budgetConversationId: String? = null,
+    ): String {
+        if (container.isDemoModeActive()) {
+            return buildLocalCompactSummary(userPrompt)
+        }
+        val key = resolveKey(providerProfileId, isOneShot = true)
+        val stub = TurnPlan(
+            conversationId = "__one_shot__", expectedLeaf = null, isNew = true,
+            preferredModel = model, thinking = thinking, taskMode = false,
+            path = listOf(MessageEntity(newId(), "__one_shot__", null, MessageRoles.USER, userPrompt, createdAt = now())),
+            files = emptyList(), insertUser = true, providerProfileId = providerProfileId,
+        )
+        val profile = container.profileForIdOrNull(providerProfileId)
+        val meta = com.example.dalyoko.data.budget.AttemptMeta(
+            poolKey = budgetPoolKey ?: "conv:${budgetConversationId ?: stub.conversationId}",
+            conversationId = budgetConversationId, workspaceKey = "default", kind = budgetKind,
+            providerProfileId = providerProfileId, providerLabel = profile?.label ?: providerProfileId,
+            providerType = profile?.type?.name ?: "DEEPSEEK", logicalRequestId = newId(),
+        )
+        val response = withContext(com.example.dalyoko.data.budget.AttemptContextElement(meta)) {
+            provider(key, stub).complete(
+                ModelRequest(
+                    messages = listOf(AgentMessage(AgentRole.SYSTEM, systemPrompt), AgentMessage(AgentRole.USER, userPrompt)),
+                    tools = emptyList(),
+                ),
+            )
+        }
+        return response.content.trim().ifBlank { throw IllegalStateException("模型未返回有效摘要，请重试") }
+    }
+
+    private fun target(call: ToolCall, demo: Boolean = false): File {
+        val ws = if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+        return File(ws.root, ws.canonicalRelativePath(requireNotNull(ToolArguments.parseObject(call.argumentsJson).string("path"))))
+    }
+    private suspend fun recordFile(run: String, call: ToolCall, demo: Boolean = false) {
+        val ws = if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+        val file = target(call, demo)
+        if (file.isFile) db.outputFileDao().upsert(OutputFileEntity(newId(), run,
+            relativePath = file.relativeTo(ws.root).invariantSeparatorsPath, sizeBytes = file.length(), createdAt = now()))
+    }
+}

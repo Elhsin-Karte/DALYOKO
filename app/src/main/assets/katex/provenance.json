@@ -1,0 +1,13 @@
+{
+  "package": "katex",
+  "version": "0.16.22",
+  "source": "https://registry.npmjs.org/katex/-/katex-0.16.22.tgz",
+  "registry_metadata": "https://registry.npmjs.org/katex/0.16.22",
+  "archive_sha256": "e9e0d167db3175481cbadaff38e8d90b130f6a3ddb451a47e43c577fd511f365",
+  "registry_archive_sha1": "d2b3d66464b1e6d69e6463b28a86ced5a02c5ccd",
+  "registry_archive_sha1_verified": true,
+  "license": "MIT",
+  "license_file": "LICENSE",
+  "integration": "Unmodified KaTeX distribution JS, CSS and fonts; renderer.html is DALEKO's fixed local shell. No CDN, remote fonts or math API.",
+  "checksums_file": "assets-sha256.txt"
+}
