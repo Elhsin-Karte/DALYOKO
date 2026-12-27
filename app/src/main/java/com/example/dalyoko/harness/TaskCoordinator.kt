@@ -37,6 +37,7 @@ data class TaskApproval(
     val policyRevisionAtPrompt: Long = -1L,
     val workspaceKeyAtPrompt: String? = null,
     val offlineDemo: Boolean = false,
+    val customWorkspaceRoot: String? = null,
 )
 
 data class TaskState(
@@ -174,6 +175,8 @@ class TaskCoordinator(
             val key = resolveKey(profileId, isOneShot = false, allowDemoFallback = initialDemo)
             val plan = commit(normalized, run)
             saved = true
+            // Fail-closed sandbox binding: when customWorkspaceRoot is specified, never fall back to app/demo workspace.
+            val customWs: WorkspaceFiles? = original.customWorkspaceRoot?.let { rawRoot -> openRequiredCustomWorkspace(rawRoot) }
             if (plan.sendSnapshotId != null) {
                 container.sendSnapshotManager.markConsumed(plan.sendSnapshotId)
             }
@@ -204,7 +207,6 @@ class TaskCoordinator(
             val lastSettingsMode = AtomicReference(initialSnap.mode)
             val askTool = AskUserQuestionTool()
             val approvedWriteHashes = ApprovedWriteHashRegistry()
-            val customWs = plan.customWorkspaceRoot?.let { runCatching { WorkspaceFiles(File(it)) }.getOrNull() }
             val baseTools = tools().filterNot { it.spec.name == "demo_echo" }.map { tool ->
                 if (!initialDemo && customWs == null) tool else when (tool.spec.name) {
                     "files_list" -> FileListTool { customWs ?: WorkspaceFiles.demoWorkspace() }
@@ -359,7 +361,7 @@ class TaskCoordinator(
                     }
                     step(id, run, "TOOL_RESULT", "${call?.name ?: "工具"} · $label", if (ok) "" else msg.content)
                     if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME)) {
-                        recordFile(run, call, initialDemo)
+                        recordFile(run, call, initialDemo, customWs)
                     }
                 } else {
                     calls = msg.toolCalls.associateBy { it.id }
@@ -518,11 +520,13 @@ class TaskCoordinator(
         val overwrites = spec.name == "files_write" && writePathInfo != null &&
             runCatching { File(writeWs.root, writePathInfo.first).exists() }.getOrDefault(false)
         val snapAtPrompt = container.settingsStore.policySnapshot()
+        val wsKeyAtPrompt = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(snapAtPrompt)
         val prompt = TaskApproval(
             newId(), id, run, message, call, spec, site, overwrites,
             policyRevisionAtPrompt = snapAtPrompt.revision,
-            workspaceKeyAtPrompt = workspaceKeyOf(snapAtPrompt),
+            workspaceKeyAtPrompt = wsKeyAtPrompt,
             offlineDemo = policy.offlineDemo,
+            customWorkspaceRoot = customWorkspace?.root?.absolutePath,
         )
         db.agentRunDao().setStatus(run, RunStatuses.WAITING)
         step(id, run, "WAITING", "等待你的确认", spec.name)
@@ -541,8 +545,9 @@ class TaskCoordinator(
                 revision = nowSnap.revision,
                 offlineDemo = livePolicy.get().offlineDemo,
             )
+            val wsKeyNow = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(nowSnap)
             val stale = nowSnap.revision != prompt.policyRevisionAtPrompt ||
-                workspaceKeyOf(nowSnap) != prompt.workspaceKeyAtPrompt ||
+                wsKeyNow != prompt.workspaceKeyAtPrompt ||
                 !checkPolicy.isToolExposed(spec.name, spec.risk) ||
                 (nowLive.effectiveMode == AgentPermissionMode.CHAT)
             if (stale) {
@@ -762,13 +767,51 @@ class TaskCoordinator(
         return response.content.trim().ifBlank { throw IllegalStateException("模型未返回有效摘要，请重试") }
     }
 
-    private fun target(call: ToolCall, demo: Boolean = false): File {
-        val ws = if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+    private fun openRequiredCustomWorkspace(rawRoot: String): WorkspaceFiles {
+        if (rawRoot.isBlank()) throw IllegalArgumentException("指定沙盒根目录为空，已停止运行（未回退默认工作区）")
+        val candidate = java.io.File(rawRoot)
+        if (candidate.exists() && (!candidate.isDirectory || java.nio.file.Files.isSymbolicLink(candidate.toPath()))) {
+            throw IllegalArgumentException("指定沙盒根目录不是普通目录或为符号链接，已停止运行（未回退默认工作区）：$rawRoot")
+        }
+        val ws = WorkspaceFiles(candidate)
+        val probe = java.io.File(ws.root, ".sandbox-write-probe-${newId().take(8)}")
+        try {
+            probe.writeBytes(byteArrayOf(1))
+        } catch (e: Exception) {
+            throw java.io.IOException("指定沙盒根目录不可写，已停止运行（未回退默认工作区）：${e.message?.take(100)}", e)
+        } finally {
+            probe.delete()
+        }
+        return ws
+    }
+
+    private fun target(call: ToolCall, demo: Boolean = false, customWs: WorkspaceFiles? = null): File {
+        val ws = customWs ?: if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
         return File(ws.root, ws.canonicalRelativePath(requireNotNull(ToolArguments.parseObject(call.argumentsJson).string("path"))))
     }
-    private suspend fun recordFile(run: String, call: ToolCall, demo: Boolean = false) {
+
+    private suspend fun recordFile(run: String, call: ToolCall, demo: Boolean = false, customWs: WorkspaceFiles? = null) {
+        if (customWs != null) {
+            val rel = customWs.canonicalRelativePath(requireNotNull(ToolArguments.parseObject(call.argumentsJson).string("path")))
+            val bytes = customWs.readBytesIfExists(rel) ?: return
+            val outDir = java.io.File(container.context.filesDir, "trial-results/run-outputs/$run").canonicalFile.apply { mkdirs() }
+            val dest = java.io.File(outDir, rel).canonicalFile
+            if (dest.path != outDir.path && !dest.path.startsWith(outDir.path + java.io.File.separator)) {
+                throw IllegalArgumentException("产物相对路径越界，已拒绝写入索引")
+            }
+            dest.parentFile?.mkdirs()
+            dest.writeBytes(bytes)
+            db.outputFileDao().upsert(OutputFileEntity(
+                newId(), run,
+                workspaceId = "run-outputs/$run",
+                relativePath = rel,
+                sizeBytes = bytes.size.toLong(),
+                createdAt = now(),
+            ))
+            return
+        }
         val ws = if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
-        val file = target(call, demo)
+        val file = target(call, demo, null)
         if (file.isFile) db.outputFileDao().upsert(OutputFileEntity(newId(), run,
             workspaceId = if (demo) "demo" else "default",
             relativePath = file.relativeTo(ws.root).invariantSeparatorsPath, sizeBytes = file.length(), createdAt = now()))

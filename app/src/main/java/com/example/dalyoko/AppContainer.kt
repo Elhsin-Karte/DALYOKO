@@ -79,6 +79,9 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         appScope.launch {
             runCatching { persistentTaskScheduler.recoverOnStartup() }
         }
+        appScope.launch {
+            runCatching { trialManager.recoverOnStartup() }
+        }
     }
 
     val persistentDraftStore: com.example.dalyoko.harness.PersistentDraftStore by lazy {
@@ -107,6 +110,8 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             trialResultRootProvider = { java.io.File(context.filesDir, "trial-results") },
             profileIdProvider = { activeProfile.value.id },
             modelProvider = { activeProfile.value.defaultModel },
+            demoWorkspaceProvider = { com.example.dalyoko.harness.WorkspaceFiles.demoWorkspace() },
+            demoModeProvider = { isDemoModeActive() },
         )
     }
 
@@ -129,19 +134,33 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             } ?: false
         } catch (c: kotlinx.coroutines.CancellationException) {
             taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
             throw c
         }
-        val run = runId?.let { database.agentRunDao().get(it) }
-        val summaryRows = database.messageDao().getByConversation(cid).filter {
-            it.role == com.example.dalyoko.data.local.MessageRoles.ASSISTANT && it.content.isNotBlank() &&
-                com.example.dalyoko.data.local.decodeToolCalls(it.toolCallsJson).isEmpty()
-        }
-        val lastMsg = summaryRows.filter { it.status == "COMPLETED" }.lastOrNull() ?: summaryRows.lastOrNull()
-        if (!finished && taskCoordinator.busy(cid)) {
+        if (!finished) {
             taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
             return com.example.dalyoko.harness.trial.BranchExecResult(
-                com.example.dalyoko.data.local.TrialStatuses.FAILED, runId, lastMsg?.content.orEmpty(), "试做运行超时已停止",
+                com.example.dalyoko.data.local.TrialStatuses.RESULT_REVIEW, runId, "", "试做运行超时已停止，结果待核对",
             )
+        }
+        val run = runId?.let { database.agentRunDao().get(it) }
+        val lastMsg = runId?.let { rid ->
+            database.messageDao().getByConversation(cid).filter {
+                it.runId == rid && it.role == com.example.dalyoko.data.local.MessageRoles.ASSISTANT &&
+                    it.status == "COMPLETED" && it.content.isNotBlank() &&
+                    com.example.dalyoko.data.local.decodeToolCalls(it.toolCallsJson).isEmpty()
+            }.lastOrNull()
         }
         return when {
             run?.status == com.example.dalyoko.data.local.RunStatuses.COMPLETED ->

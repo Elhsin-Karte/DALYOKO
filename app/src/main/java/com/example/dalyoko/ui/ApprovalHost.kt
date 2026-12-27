@@ -76,7 +76,12 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
                 computeEditPreview(
                     request.spec.name,
                     request.call.argumentsJson,
-                    workspaceProvider = { if (request.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace() },
+                    workspaceProvider = {
+                        val cr = request.customWorkspaceRoot
+                        if (cr != null) WorkspaceFiles(java.io.File(cr))
+                        else if (request.offlineDemo) WorkspaceFiles.demoWorkspace()
+                        else WorkspaceFiles.appWorkspace()
+                    },
                 )
             }
         }

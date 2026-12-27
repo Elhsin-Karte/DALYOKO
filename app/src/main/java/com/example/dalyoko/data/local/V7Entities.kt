@@ -26,6 +26,7 @@ object TrialStatuses {
     const val BUDGET_STOPPED = "BUDGET_STOPPED"
     const val STOPPED = "STOPPED"
     const val FAILED = "FAILED"
+    const val RESULT_REVIEW = "RESULT_REVIEW"
 }
 
 @Entity(

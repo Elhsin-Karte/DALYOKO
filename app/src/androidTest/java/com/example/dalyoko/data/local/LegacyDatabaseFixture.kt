@@ -181,6 +181,30 @@ internal object LegacyDatabaseFixture {
         }
     }
 
+    fun createV8(context: Context, name: String) {
+        createV7(context, name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(8) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(
+                        db: androidx.sqlite.db.SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            AppDatabase.MIGRATION_7_8.migrate(db)
+            db.execSQL("PRAGMA user_version = 8")
+        } finally {
+            helper.close()
+        }
+    }
+
     fun delete(context: Context, name: String) {
         context.deleteDatabase(name)
     }

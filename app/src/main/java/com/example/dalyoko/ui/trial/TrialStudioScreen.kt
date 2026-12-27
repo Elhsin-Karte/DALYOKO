@@ -35,6 +35,7 @@ import com.example.dalyoko.data.local.TrialStatuses
 import com.example.dalyoko.harness.trial.AdoptOutcome
 import com.example.dalyoko.harness.trial.TrialCompareReport
 import com.example.dalyoko.harness.trial.TrialResultVerifier
+import com.example.dalyoko.harness.trial.TrialVerificationItem
 import java.io.File
 import java.math.BigDecimal
 import kotlinx.coroutines.Dispatchers
@@ -238,9 +239,11 @@ private fun TrialGroupDetail(
         if (uri != null && card != null) {
             scope.launch(Dispatchers.IO) {
                 runCatching {
+                    val f = File(card.filePath)
+                    if (!f.isFile) throw IllegalStateException("结果卡持久文件不可用（未另存任何同名文件）")
                     context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        File(card.filePath).inputStream().use { it.copyTo(out) }
-                    }
+                        f.inputStream().use { it.copyTo(out) }
+                    } ?: throw IllegalStateException("无法写入所选位置")
                 }.onSuccess { withContext(Dispatchers.Main) { toast(context, "已另存到所选位置") } }
                     .onFailure { toast(context, it.message ?: "另存失败") }
             }
@@ -251,7 +254,10 @@ private fun TrialGroupDetail(
         if (busy) return
         setBusy(true)
         scope.launch {
-            try { block() } catch (e: Exception) { toast(context, "$label 失败：${e.message ?: "未知错误"}") } finally { setBusy(false) }
+            try { block() }
+            catch (c: kotlinx.coroutines.CancellationException) { throw c }
+            catch (e: Exception) { toast(context, "$label 失败：${e.message ?: "未知错误"}") }
+            finally { setBusy(false) }
         }
     }
 
@@ -296,8 +302,11 @@ private fun TrialGroupDetail(
                     Text("共享总预算：已占用 ${LedgerQuery.formatCost(r.sharedUsedMicros)} / 上限 ${LedgerQuery.formatCost(r.group.sharedBudgetLimitMicros)}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
                     Text("分支 A：${r.branchA.status} · 增量成本 ${LedgerQuery.formatCost(r.costMicrosA)}", style = MaterialTheme.typography.bodySmall)
                     Text("分支 B：${r.branchB.status} · 增量成本 ${LedgerQuery.formatCost(r.costMicrosB)}", style = MaterialTheme.typography.bodySmall)
-                    Text("A 回答摘要：${r.branchA.resultSummary.take(220).ifBlank { "（暂无）" }}", style = MaterialTheme.typography.bodySmall)
-                    Text("B 回答摘要：${r.branchB.resultSummary.take(220).ifBlank { "（暂无）" }}", style = MaterialTheme.typography.bodySmall)
+                    if (r.baseline == null) {
+                        Text("旧版本试做无可靠冻结基准：可查看与导出结果，采用写回已锁定（请重新试做）。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    Text("A 回答摘要：${r.branchA.resultSummary.take(160).ifBlank { "（本轮无新回答输出）" }}", style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    Text("B 回答摘要：${r.branchB.resultSummary.take(160).ifBlank { "（本轮无新回答输出）" }}", style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = TextOverflow.Ellipsis)
 
                     Text("回答差异（A vs B 行级 Diff）", fontWeight = FontWeight.SemiBold)
                     SimpleDiffBlock(r.answerDiff, maxLines = 40)
@@ -312,11 +321,51 @@ private fun TrialGroupDetail(
 
                     Text("验证结果", fontWeight = FontWeight.SemiBold)
                     r.verification.forEach { v ->
-                        Text("[${if (v.passed) "通过" else "未过"}] ${v.branchSide} · ${v.label}：${v.detail}", style = MaterialTheme.typography.labelSmall, color = if (v.passed) Color(0xFF1B7A3D) else MaterialTheme.colorScheme.error)
+                        val (tag, color) = when (v.level) {
+                            TrialVerificationItem.LEVEL_PASS -> "[通过]" to Color(0xFF1B7A3D)
+                            TrialVerificationItem.LEVEL_WARN -> "[提示]" to Color(0xFFB26A00)
+                            else -> "[未过]" to MaterialTheme.colorScheme.error
+                        }
+                        Text("$tag ${v.branchSide} · ${v.label}：${v.detail}", style = MaterialTheme.typography.labelSmall, color = color)
+                    }
+                    if (r.attempts.isNotEmpty()) {
+                        Text("最近尝试：" + r.attempts.take(4).joinToString("；") { att ->
+                            val sideLabel = when (att.branchId) { r.branchA.id -> "A" ; r.branchB.id -> "B" ; else -> "?" }
+                            val shortStatus = when (att.status) {
+                                TrialStatuses.COMPLETED -> "已完成"
+                                TrialStatuses.BUDGET_STOPPED -> "预算停止"
+                                TrialStatuses.RESULT_REVIEW -> "待核对"
+                                TrialStatuses.STOPPED -> "已停止"
+                                TrialStatuses.FAILED -> "失败"
+                                else -> att.status
+                            }
+                            "$sideLabel·${shortStatus}(#${att.id.take(6)})"
+                        }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (r.branchA.status != TrialStatuses.COMPLETED && r.lastSuccessA != null) {
+                        Text("A 历史成功成果（非本轮冒充）：${r.lastSuccessA.resultSummary.take(120)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (r.branchB.status != TrialStatuses.COMPLETED && r.lastSuccessB != null) {
+                        Text("B 历史成功成果（非本轮冒充）：${r.lastSuccessB.resultSummary.take(120)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                 }
 
                 "files" -> {
+                    if (r.baseline == null) {
+                        Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
+                            Text("旧试做无可靠冻结基准：查看与导出可用，写回采用已锁定（请重新创建试做）。", Modifier.padding(8.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("跳过/未纳入比较项（${r.skippedFiles.size}）：未复制/读取失败/沙盒缺失均不视为删除", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                            if (r.skippedFiles.isEmpty()) Text("无跳过项（所有纳入清单的基准文件均已参与比较）", style = MaterialTheme.typography.labelSmall)
+                            r.skippedFiles.take(30).forEach { sk ->
+                                Text("· ${sk.relativePath}：${sk.reason}", style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (r.skippedFiles.size > 30) Text("…（其余 ${r.skippedFiles.size - 30} 项按相同规则跳过，完整记录已存数据库）", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                     Text("选择采用方向（默认从 B 采用合入 A）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(sourceSide == "A", { sourceSide = "A" }, { Text("来源 A") })
@@ -504,6 +553,10 @@ private fun SimpleDiffBlock(lines: List<DiffLine>, maxLines: Int = 30) {
 private fun openResultFile(context: Context, card: TrialResultCardEntity) {
     try {
         val f = File(card.filePath)
+        if (!f.isFile) {
+            toast(context, "结果卡持久文件不可用（已丢失），未打开任何同名原件")
+            return
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
         val mime = when (card.format) {
             TrialResultFormats.PDF -> "application/pdf"
@@ -529,6 +582,10 @@ private fun openResultFile(context: Context, card: TrialResultCardEntity) {
 private fun shareResultFile(context: Context, card: TrialResultCardEntity) {
     try {
         val f = File(card.filePath)
+        if (!f.isFile) {
+            toast(context, "结果卡持久文件不可用，无法分享同名文件")
+            return
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
         val mime = when (card.format) {
             TrialResultFormats.PDF -> "application/pdf"

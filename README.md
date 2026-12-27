@@ -2,7 +2,7 @@
 
 DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
 
-当前源码基线：**V7.0**（Room v8，2026-12-27 北京时间）。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，历史开发方案见 [KIMI-DALYOKO-V5-V7.md](KIMI-DALYOKO-V5-V7.md)。
+当前源码基线：**V7.1 试做安全修复版**（Room v9，2026-12-27 北京时间；含 V5–V7、文档工坊、设备桥接与提问卡防卡死修复及 `KIMI-DALYOKO-V7.1-V8.md` 的 P0/P1 试做修复）。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，V7.1 修复详情见 [REPORT-V7.1-FIX.md](REPORT-V7.1-FIX.md)，历史开发方案见 [KIMI-DALYOKO-V5-V7.md](KIMI-DALYOKO-V5-V7.md)。
 
 ## 已有能力
 
@@ -72,15 +72,16 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 验证状态
 
-最近一轮 V7 交付报告记录：
+V7.1 试做安全修复版（Room v8→v9 非破坏迁移）验证记录：
 
-- JVM 单元测试：**206 项，0 失败、0 错误、2 项既有条件跳过**；
-- 隔离包设备仪器测试：**110 项全部通过**（Pixel 7 API 36，Android 16，x86_64）；
-- Lint：**0 Error**；
-- Room 迁移验证覆盖 v1→v8 与 v7→v8，旧消息/会话数据保留；
-- 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer，未调用真实付费 API。
+- JVM 单元测试：**213 项，0 失败、0 错误、2 项既有条件跳过**；
+- 隔离包设备仪器测试：核心逻辑干净全量 **136 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64；其后仅一处界面摘要文案微调并重跑目标 UI 测试 4/4 通过，详见 `REPORT-V7.1-FIX.md`）；
+- Lint：**0 Error**（40 Warning、1 Hint）；
+- Room 迁移验证覆盖至 v9（含新增 `v8→v9` 旧试做保留与无可靠基准写回锁定测试）；正式包 `adb install -r` 从 Room v8 原地升至 v9 实测旧会话与消息零丢失；**Room v9 不可直接降级覆盖装回 Room v8 旧包**；
+- TDD 证据：9 个复现用例修复前 **9/9 失败**（红灯证据已归档），修复后扩至 14 项全过；
+- 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer，未调用真实付费 API；arm64 物理真机未由代理测试。
 
-完整报告保留在本机 `app/build/manual/overnight-2026-12-25/REPORT-V5.0.md` 至 `REPORT-V7.md`，构建产物和截图不纳入 Git。
+完整报告与截图、APK 归档保留在本机 `app/build/manual/overnight-2026-12-25/`，本仓库内报告为根目录 `REPORT-V7.1-FIX.md`；构建产物和截图不纳入 Git。
 
 ## 已知边界
 

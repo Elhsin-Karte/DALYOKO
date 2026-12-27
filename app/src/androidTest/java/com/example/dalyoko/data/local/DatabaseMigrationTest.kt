@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -31,7 +32,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -52,7 +53,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV1Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -67,12 +68,12 @@ class DatabaseMigrationTest {
     }
 
     @Test
-    fun freshDatabaseIsVersionEightAndSeedsDefaultWorkspace() = runBlocking(Dispatchers.IO) {
+    fun freshDatabaseIsVersionNineAndSeedsDefaultWorkspace() = runBlocking(Dispatchers.IO) {
         val name = "dalyoko-fresh-${UUID.randomUUID()}.db"
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             verifyDefaultWorkspace(database)
 
             database.conversationDao().insert(
@@ -141,7 +142,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             val dao = database.fileSnapshotDao()
@@ -181,7 +182,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             database.fileSnapshotDao().insertIgnore(
@@ -257,7 +258,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             assertEquals(LegacyDatabaseFixture.V2_ANSWER_CONTENT, database.messageDao().get("m2")!!.content)
             assertEquals(2, database.messageDao().getByConversation("c1").size)
@@ -561,7 +562,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool", limitMicros = 500000L, maxRequests = 20, createdAt = 1L, updatedAt = 1L),
@@ -593,7 +594,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(8, userVersion(database))
+            assertEquals(9, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool-8", limitMicros = 300000L, maxRequests = 10, createdAt = 1L, updatedAt = 1L),
@@ -618,6 +619,69 @@ class DatabaseMigrationTest {
         } finally {
             database?.close()
             LegacyDatabaseFixture.delete(context, name)
+        }
+    }
+
+    @Test
+    fun migratesV8ToV9KeepsLegacyTrialsAndProtectsWriteBackWhileAllowingExport() = runBlocking(Dispatchers.IO) {
+        val name = "dalyoko-migration-v8-" + UUID.randomUUID().toString() + ".db"
+        LegacyDatabaseFixture.createV8(context, name)
+        val rawDb = android.database.sqlite.SQLiteDatabase.openDatabase(context.getDatabasePath(name).absolutePath, null, 0)
+        try {
+            rawDb.execSQL("INSERT INTO budget_pools (poolKey, limitMicros, maxRequests, createdAt, updatedAt) VALUES ('trial:g8', 2000000, 40, 1, 1)")
+            rawDb.execSQL("INSERT INTO trial_groups (id, sourceConversationId, baseNodeId, sharedPoolKey, sharedBudgetLimitMicros, sharedMaxRequests, title, createdAt) VALUES ('g8', 'c1', 'm1', 'trial:g8', 2000000, 40, 'v8遗留试做组', 1)")
+            rawDb.execSQL("INSERT INTO trial_branches (id, groupId, side, trialConversationId, instruction, status, runId, resultSummary, resultMessageId, costMicros, error, createdAt, updatedAt) VALUES ('b8A', 'g8', 'A', 'tc8A', '指令A', 'COMPLETED', NULL, 'v8 分支A的完整成果摘要', NULL, 500, NULL, 1, 1)")
+            rawDb.execSQL("INSERT INTO trial_branches (id, groupId, side, trialConversationId, instruction, status, runId, resultSummary, resultMessageId, costMicros, error, createdAt, updatedAt) VALUES ('b8B', 'g8', 'B', 'tc8B', '指令B', 'COMPLETED', NULL, 'v8 分支B成果', NULL, 300, NULL, 1, 1)")
+            rawDb.execSQL("INSERT INTO trial_file_changes (id, branchId, relativePath, changeType, baseHash, segmentsJson, updatedAt) VALUES ('fc-mod', 'b8A', 'doc.txt', 'MODIFIED', 'oldhash', '[]', 1)")
+            rawDb.execSQL("INSERT INTO trial_file_changes (id, branchId, relativePath, changeType, baseHash, segmentsJson, updatedAt) VALUES ('fc-del', 'b8A', 'keep-real.txt', 'DELETED', 'delhash', '[]', 1)")
+            rawDb.execSQL("INSERT INTO trial_result_cards (id, branchId, format, filePath, fileExists, readable, formatValid, checkDetail, statusLabel, sourceConversationId, sourceMessageId, createdAt) VALUES ('rc8', 'b8A', 'MD', '/nonexistent/legacy-card.md', 0, 0, 0, '旧卡文件不存在', '未生成', 'tc8A', NULL, 1)")
+        } finally {
+            rawDb.close()
+        }
+        var database: AppDatabase? = null
+        val wsDir = java.io.File(context.cacheDir, "v8-legacy-ws-" + UUID.randomUUID().toString()).apply { mkdirs() }
+        val ws = com.example.dalyoko.harness.WorkspaceFiles(wsDir)
+        ws.restoreBytes("keep-real.txt", "真实原件内容不可被旧 DELETED 删掉".toByteArray(Charsets.UTF_8))
+        ws.restoreBytes("doc.txt", "工作区 doc 内容".toByteArray(Charsets.UTF_8))
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+        try {
+            database = AppDatabase.build(context, name)
+            assertEquals(9, userVersion(database))
+            // Old data preserved
+            assertEquals("v8遗留试做组", database.trialGroupDao().get("g8")!!.title)
+            assertEquals("v8 分支A的完整成果摘要", database.trialBranchDao().get("b8A")!!.resultSummary)
+            assertEquals(TrialChangeTypes.DELETED, database.trialFileChangeDao().getForPath("b8A", "keep-real.txt")!!.changeType)
+            assertEquals(1, database.trialResultCardDao().getByBranch("b8A").size)
+            assertEquals("trial:g8", database.budgetDao().getPool("trial:g8")!!.poolKey)
+            assertEquals(2000000L, database.budgetDao().getPool("trial:g8")!!.limitMicros)
+            // New v9 tables created and empty for legacy groups (no reliable frozen baseline)
+            assertEquals(null, database.trialBaselineDao().get("g8"))
+            assertTrue(database.trialBaselineFileDao().getByGroup("g8").isEmpty())
+            assertTrue(database.trialAttemptDao().getByGroup("g8").isEmpty())
+
+            val manager = com.example.dalyoko.harness.trial.TrialManager(
+                db = database, scope = scope, baseWorkspaceProvider = { ws },
+                runBranchExecutor = { _, _, _ -> throw IllegalStateException("旧组迁移后绝不允许自动重跑") },
+                trialWorkRootProvider = { java.io.File(context.cacheDir, "v8-leg-work") },
+                trialResultRootProvider = { java.io.File(context.cacheDir, "v8-leg-res") },
+            )
+            // Legacy DELETED adopt blocked and original file intact
+            val delAdopt = manager.adopt("b8A", null, "keep-real.txt", segmentIndices = null, confirmConflict = true)
+            assertFalse(delAdopt.success)
+            assertEquals("真实原件内容不可被旧 DELETED 删掉", ws.readText("keep-real.txt").text)
+            // Legacy MODIFIED adopt write-back blocked until re-trial, result card export still works
+            val modAdopt = manager.adopt("b8A", null, "doc.txt", segmentIndices = null, confirmConflict = true)
+            assertFalse(modAdopt.success)
+            assertTrue(modAdopt.message, modAdopt.message.contains("重新"))
+            assertEquals("工作区 doc 内容", ws.readText("doc.txt").text)
+            val card = manager.generateResultCard("b8A", TrialResultFormats.MD)
+            assertEquals("已生成", card.statusLabel)
+            assertTrue(java.io.File(card.filePath).isFile)
+        } finally {
+            scope.cancel()
+            database?.close()
+            LegacyDatabaseFixture.delete(context, name)
+            wsDir.deleteRecursively()
         }
     }
 

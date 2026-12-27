@@ -97,11 +97,19 @@ fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: 
                                 if (outputs.isNotEmpty()) {
                                     Text("产出文件（路径与打开方式）：", style = MaterialTheme.typography.labelMedium)
                                     outputs.forEach { file ->
-                                        com.example.dalyoko.ui.files.WorkspaceFileLinkCard(
-                                            relativePath = file.relativePath,
-                                            preferDemo = file.workspaceId == "demo",
-                                            sizeBytes = file.sizeBytes,
-                                        )
+                                        if (file.workspaceId.startsWith("run-outputs/")) {
+                                            com.example.dalyoko.ui.files.RunOutputDurableCard(
+                                                workspaceId = file.workspaceId,
+                                                relativePath = file.relativePath,
+                                                sizeBytes = file.sizeBytes,
+                                            )
+                                        } else {
+                                            com.example.dalyoko.ui.files.WorkspaceFileLinkCard(
+                                                relativePath = file.relativePath,
+                                                preferDemo = file.workspaceId == "demo",
+                                                sizeBytes = file.sizeBytes,
+                                            )
+                                        }
                                     }
                                     TextButton(files) { Text("浏览工作区文件夹") }
                                 }
