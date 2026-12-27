@@ -17,6 +17,8 @@ interface BudgetStore {
     suspend fun getEntry(attemptId: String): UsageLedgerEntryEntity?
     suspend fun saveEntry(entry: UsageLedgerEntryEntity)
     suspend fun getAllEntries(): List<UsageLedgerEntryEntity>
+    suspend fun getReservedEntries(): List<UsageLedgerEntryEntity> =
+        getAllEntries().filter { it.settlementState == SettlementStates.RESERVED }
     suspend fun getEntriesByPool(poolKey: String): List<UsageLedgerEntryEntity>
     suspend fun sumOccupiedByPool(poolKey: String): Long
     suspend fun sumOccupiedByDay(dayKey: String): Long
@@ -45,6 +47,8 @@ class RoomBudgetStore(private val db: AppDatabase) : BudgetStore {
     override suspend fun saveEntry(entry: UsageLedgerEntryEntity) { dao.updateEntry(entry) }
 
     override suspend fun getAllEntries(): List<UsageLedgerEntryEntity> = dao.getAll()
+
+    override suspend fun getReservedEntries(): List<UsageLedgerEntryEntity> = dao.getReserved()
 
     override suspend fun getEntriesByPool(poolKey: String): List<UsageLedgerEntryEntity> = dao.getByPool(poolKey)
 

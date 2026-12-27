@@ -76,9 +76,8 @@ internal fun planTurn(
     } else {
         if (editId != null) require(path.last().role == MessageRoles.USER) { "只能编辑自己的提问" }
         context = if (editId != null) path.dropLast(1) else path
-        require(isContextReadyForUserTurn(context)) {
-            "该步骤没有完整回答。请重试原问题或选择其他分支。"
-        }
+        // Process kill mid-tool-batch can leave unpaired tool_calls or orphan tool rows at the leaf; the request
+        // projection repairs tool pairing in memory so the branch stays usable without inserting fake DB rows.
         user = MessageEntity(newId(), id, context.lastOrNull()?.id, MessageRoles.USER, text.trim(), provider = providerProfileId, model = model, createdAt = now())
         added = (drafts + attachments.filter { it.messageId == editId }).map {
             it.copy(id = newId(), messageId = user.id, conversationId = id, createdAt = now())
@@ -195,6 +194,43 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
         result += entity.toAgentMessage().copy(contentBlocks = blocks,
             reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "")
     }
-    require(result.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true)) { "当前问题没有可发送的文字或附件" }
-    return result
+    val paired = result.withStrictToolPairing()
+    require(paired.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true)) { "当前问题没有可发送的文字或附件" }
+    return paired
+}
+
+internal fun List<AgentMessage>.withStrictToolPairing(): List<AgentMessage> {
+    val out = ArrayList<AgentMessage>(size + 4)
+    val pending = ArrayList<String>()
+    fun flushMissing() {
+        if (pending.isEmpty()) return
+        for (id in pending) {
+            out += AgentMessage(
+                role = AgentRole.TOOL,
+                content = "ERROR: Tool execution cancelled before completion (interrupted run).",
+                toolCallId = id,
+            )
+        }
+        pending.clear()
+    }
+    for (msg in this) {
+        when {
+            msg.role == AgentRole.ASSISTANT && msg.toolCalls.isNotEmpty() -> {
+                flushMissing()
+                val distinctCalls = msg.toolCalls.distinctBy { it.id }
+                out += if (distinctCalls.size == msg.toolCalls.size) msg else msg.copy(toolCalls = distinctCalls)
+                for (c in distinctCalls) pending.add(c.id)
+            }
+            msg.role == AgentRole.TOOL -> {
+                val id = msg.toolCallId
+                if (id != null && pending.remove(id)) out += msg
+            }
+            else -> {
+                flushMissing()
+                out += msg
+            }
+        }
+    }
+    flushMissing()
+    return out
 }

@@ -197,17 +197,17 @@
 
 ---
 
-## 五、当前质量基线（截至 2026-12-27，V7.1 试做修复 + Debug 修复 + 性能优化版：Room v9）
+## 五、当前质量基线（截至 2026-12-27，三轮 Debug + 性能优化版：Room v9）
 
-- **Room 数据库版本**：**v9**（性能轮仅新增一个 `@Query` 只读 DAO 查询方法，无表结构/索引变更、无新迁移）。正式包在 Room v9 上 `adb install -r` 覆盖安装实测 `user_version=9`、26 会话与 141 消息零丢失；**已升 v9 的设备不能再直接降级覆盖装回 Room v8（V7.1/V7.0）旧包**。
+- **Room 数据库版本**：**v9**（仅新增 `@Query` 只读查询方法，无表结构/索引变更、无新迁移）。正式包在 Room v9 上 `adb install -r` 覆盖安装并冷启动实测 `user_version=9`、26 会话与 141 消息零丢失；**已升 v9 的设备不能再直接降级覆盖装回 Room v8（V7.1/V7.0）旧包**。
 - **JVM 单元测试**：**213 项，0 失败、0 错误、2 项既有条件跳过**（36 个测试类）。
-- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：干净全量 **150 项全部通过（0 失败、0 错误、0 跳过）**。性能基准（同模拟器实测）：5,000 条账本下 `previewEstimate` 由 **77.36ms → 1.15ms（约 67 倍，全表拉取归零）**；取会话最新 run 由全表物化 **43.83ms → SQL LIMIT 1 约 0.47–0.80ms**；流式 30 个增量的 UI 快照发射 **30 → 8 次**（详见根目录 `REPORT-PERF-DEVSPEED-2026-12-27.md`）。
+- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：干净全量 **156 项全部通过（0 失败、0 错误、0 跳过）**。累计性能实测：5,000 条账本下 `previewEstimate` 由 **77.36ms → 1.15ms**（全表拉取归零）；取会话最新 run 由全表物化 **43.83ms → 约 0.5ms**；大上下文含 4 张 20 万字符 base64 图的 `InputEstimator.estimate` 由 **46.66ms → 6.46ms（约 7.2 倍且数值公式零漂移）**（详见根目录 `REPORT-R3-DEBUG-PERF-2026-12-27.md`）。
 - **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint；未改 Manifest、零新增权限、零新增 Gradle 依赖）。
-- **正式 APK（最新性能优化版，Room v9）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装验证数据保留）：
+- **正式 APK（最新第三轮 Debug + 性能版，Room v9）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装并冷启动核对）：
   - 包名：`com.example.dalyoko`，大小：**24,061,275 字节**（约 22.95 MiB）
-  - 最新 SHA-256：`3a8cdefdf3df333f6fcc4294c9f9f1ccc5e084e866bc4b2cdca780348593780a`
-  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.1-perf-room9.apk`（设备内安装包哈希与归档一致）
-  - 前序留档：`DALYOKO-v7.1-fix2-room9.apk`、`DALYOKO-v7.1-fix-room9.apk`（Room v9）；`DALYOKO-v7.1.apk`、`DALYOKO-v7.0.apk`（Room v8，不能覆盖到已升 v9 的设备）；`DALYOKO-v6.0.apk`（Room v7）
+  - 最新 SHA-256：`6684bc239c9d5c9dc58a9395b0defda705d06ac846102a76fc6ca3dfd6c668c8`
+  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.1-r3-room9.apk`（设备内安装包哈希与归档一致）
+  - 前序留档：`DALYOKO-v7.1-perf-room9.apk`、`DALYOKO-v7.1-fix2-room9.apk`、`DALYOKO-v7.1-fix-room9.apk`（Room v9）；`DALYOKO-v7.1.apk`、`DALYOKO-v7.0.apk`（Room v8，不能覆盖到已升 v9 的设备）；`DALYOKO-v6.0.apk`（Room v7）
 - **V8 边界**：老大 `KIMI-DALYOKO-V7.1-V8.md` 第三节的 V8（成果验收「部分完成」、`files_glob`/`files_grep`/`files_read_range`）**本轮未实施**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 未授权、未并入主包。
 - **结果边界**：代理测试全程离线，**未调用真实付费 API**（真实 API 未由代理测试）；MockWebServer 仅用于 JVM 单测；设备验证均在 **x86_64 模拟器**完成，**arm64 真机走查未测**（详见 `REPORT-V7.1-FIX.md` 第六节）；离线演示为本地脚本化合成数据，**不等于端侧推理或真实模型表现**。
 - 相关报告与截图：

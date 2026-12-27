@@ -41,6 +41,7 @@ class BudgetGate(
     private val dayKeyProvider: () -> String = { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis())) },
 ) {
     private val mutex = Mutex()
+    private val activePermits = HashSet<String>()
     private val _budgetBlocks = MutableSharedFlow<BudgetExceededException>(extraBufferCapacity = 16)
     val budgetBlocks: SharedFlow<BudgetExceededException> = _budgetBlocks.asSharedFlow()
 
@@ -122,6 +123,18 @@ class BudgetGate(
         }
     }
 
+    /**
+     * After process death, requests interrupted mid-flight remain RESERVED forever and cannot be reconciled in UI.
+     * Convert only non-active reservations to PENDING_REVIEW (preserving the budget hold until user reconciles usage).
+     */
+    suspend fun recoverStaleReservations(): Int = mutex.withLock {
+        store.transaction {
+            val stale = store.getReservedEntries().filter { it.attemptId !in activePermits }
+            for (entry in stale) markPendingLocked(entry.attemptId)
+            stale.size
+        }
+    }
+
     suspend fun reconcileAttempt(attemptId: String, usageJson: String?): Boolean {
         return mutex.withLock {
             store.transaction {
@@ -190,11 +203,13 @@ class BudgetGate(
     ): T {
         val permit = try {
             mutex.withLock {
-                reservePermit(
+                val p = reservePermit(
                     baseUrl, host, providerType, model, messages, tools,
                     defaultMaxTokens, minOutputTokens, thinkingBudgetTokens,
                     logicalRequestId, parentAttemptId, kindOverride, hasUnboundedInput,
                 )
+                activePermits.add(p.attemptId)
+                p
             }
         } catch (e: BudgetExceededException) {
             _budgetBlocks.tryEmit(e)
@@ -224,6 +239,8 @@ class BudgetGate(
                 }
             }
             throw failure
+        } finally {
+            mutex.withLock { activePermits.remove(permit.attemptId) }
         }
     }
 

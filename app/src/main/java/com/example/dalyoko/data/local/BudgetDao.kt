@@ -51,6 +51,9 @@ interface BudgetDao {
     @Query("SELECT * FROM usage_ledger_entries WHERE settlementState = 'PENDING_REVIEW' ORDER BY createdAt ASC")
     suspend fun getPendingReview(): List<UsageLedgerEntryEntity>
 
+    @Query("SELECT * FROM usage_ledger_entries WHERE settlementState = 'RESERVED' ORDER BY createdAt ASC")
+    suspend fun getReserved(): List<UsageLedgerEntryEntity>
+
     @Query(
         """
         SELECT COALESCE(SUM(CASE

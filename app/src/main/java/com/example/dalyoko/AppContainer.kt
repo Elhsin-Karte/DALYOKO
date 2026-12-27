@@ -62,6 +62,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             database.agentRunDao().interruptActive(System.currentTimeMillis())
             database.messageDao().interruptStreaming()
         }
+        runCatching { budgetGate.recoverStaleReservations() }
         runCatching {
             com.example.dalyoko.harness.FileOperationRecovery(database).recover()
         }

@@ -14,6 +14,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -254,18 +255,65 @@ data class InputEstimate(
 }
 
 object InputEstimator {
+    // Java/ART UTF-8 encoders replace each unpaired surrogate with '?' (1 byte).
+    private const val UNPAIRED_SURROGATE_UTF8_BYTES = 1L
+
     private fun textTokens(text: String): Long {
         if (text.isEmpty()) return 0L
         var cjk = 0L
+        var totalBytes = 0L
+        val n = text.length
         var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            if (cp in 0x2E80..0x9FFF || cp in 0x3000..0x303F || cp in 0xFF00..0xFFEF) cjk++
-            i += Character.charCount(cp)
+        while (i < n) {
+            val ch = text[i]
+            when {
+                ch.code < 0x80 -> {
+                    totalBytes += 1L
+                    i++
+                }
+                ch.code < 0x800 -> {
+                    totalBytes += 2L
+                    i++
+                }
+                ch.isHighSurrogate() && i + 1 < n && text[i + 1].isLowSurrogate() -> {
+                    totalBytes += 4L
+                    i += 2
+                }
+                ch.isSurrogate() -> {
+                    totalBytes += UNPAIRED_SURROGATE_UTF8_BYTES
+                    i++
+                }
+                else -> {
+                    totalBytes += 3L
+                    if (ch.code in 0x2E80..0x9FFF || ch.code in 0x3000..0x303F || ch.code in 0xFF00..0xFFEF) cjk++
+                    i++
+                }
+            }
         }
-        val totalBytes = text.toByteArray(Charsets.UTF_8).size.toLong()
         val nonCjkBytes = (totalBytes - cjk * 3L).coerceAtLeast(0L)
         return cjk * 2L + nonCjkBytes / 2L
+    }
+
+    private fun imageBase64PayloadLength(obj: JsonObject): Int {
+        val strings = listOfNotNull(
+            (obj["image_url"] as? JsonObject)?.get("url")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull },
+            (obj["image_url"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull,
+            (obj["url"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull,
+        )
+        for (s in strings) {
+            val marker = s.indexOf("base64,")
+            if (marker >= 0) {
+                val start = marker + 7
+                val endQuote = s.indexOf('"', start)
+                return (if (endQuote >= 0) endQuote else s.length) - start
+            }
+        }
+        val raw = obj.toString()
+        val marker = raw.indexOf("base64,")
+        if (marker < 0) return raw.length
+        val start = marker + 7
+        val endQuote = raw.indexOf('"', start)
+        return (if (endQuote >= 0) endQuote else raw.length) - start
     }
 
     private fun contentBlockTokens(blocks: JsonArray?): Pair<Long, Long> {
@@ -276,8 +324,7 @@ object InputEstimator {
             val obj = el as? JsonObject ?: return@forEach
             when (obj["type"]?.jsonPrimitive?.contentOrNullSafe()) {
                 "image_url", "image" -> {
-                    val raw = obj.toString()
-                    val payloadLen = raw.substringAfter("base64,", "").substringBefore('"').length
+                    val payloadLen = imageBase64PayloadLength(obj)
                     attachT += (payloadLen / 20L).coerceAtLeast(256L)
                 }
                 else -> textT += textTokens(obj.toString())
