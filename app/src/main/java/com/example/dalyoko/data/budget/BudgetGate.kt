@@ -79,10 +79,7 @@ class BudgetGate(
             val lowCny = PriceCalculator.cnyMicros(rule, halfCached)
             lowCny to (inputUpperCny + highOut)
         } else null to null
-        val remainingDaily = store.getAllEntries().let { entries ->
-            val used = entries.filter { it.dayKey == day }.sumOf { InMemoryBudgetStore.occupiedAmount(it) }
-            (config.limits.dailyLimitMicros - used).coerceAtLeast(0L)
-        }
+        val remainingDaily = (config.limits.dailyLimitMicros - store.sumOccupiedByDay(day)).coerceAtLeast(0L)
         val taskLimit = poolKey?.let { store.getPool(it)?.limitMicros } ?: config.limits.taskLimitMicros
         return CostEstimatePreview(low, high, estimate, rule, taskLimit, remainingDaily)
     }

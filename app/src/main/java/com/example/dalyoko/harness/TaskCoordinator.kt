@@ -75,6 +75,9 @@ class TaskCoordinator(
     private val jobs = ConcurrentHashMap<String, Job>()
     private val steerInboxes = ConcurrentHashMap<String, SteerInbox>()
     fun busy(id: String) = jobs.containsKey(id)
+    private companion object {
+        const val STREAM_UI_EMIT_INTERVAL_MS = 100L
+    }
     private fun update(id: String, transform: (TaskState) -> TaskState) {
         state.update { map -> map[id]?.let { map + (id to transform(it)) } ?: map }
     }
@@ -155,6 +158,7 @@ class TaskCoordinator(
         var saved = false
         var partial: MessageEntity? = null
         var lastSave = 0L
+        var lastDeltaUiEmitMs = 0L
         val text = StringBuilder()
         val thinking = StringBuilder()
         try {
@@ -350,6 +354,7 @@ class TaskCoordinator(
                 if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
                 parent = row.id
                 partial = null; lastSave = 0; text.clear(); thinking.clear()
+                lastDeltaUiEmitMs = 0L
                 update(id) { it.copy(streamingContent = "", streamingReasoning = "") }
                 if (msg.role == AgentRole.TOOL) {
                     val call = calls[msg.toolCallId]
@@ -376,7 +381,10 @@ class TaskCoordinator(
                     if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
                     partial = row; lastSave = time
                 }
-                update(id) { it.copy(streamingContent = text.toString(), streamingReasoning = thinking.toString(), step = "正在生成") }
+                if (lastDeltaUiEmitMs == 0L || time - lastDeltaUiEmitMs >= STREAM_UI_EMIT_INTERVAL_MS) {
+                    lastDeltaUiEmitMs = time
+                    update(id) { it.copy(streamingContent = text.toString(), streamingReasoning = thinking.toString(), step = "正在生成") }
+                }
             }, steerInbox = steerInbox, visibleToolNames = {
                 livePolicy.get().visibleToolNames(scopedCandidates.map { tool -> tool.spec })
             }) }

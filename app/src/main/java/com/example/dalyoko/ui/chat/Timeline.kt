@@ -355,7 +355,11 @@ fun Timeline(
  */
 internal suspend fun LazyListState.scrollToAbsoluteBottom(itemCount: Int) {
     if (itemCount <= 0) return
-    scrollToItem(itemCount - 1)
+    val before = layoutInfo
+    if (!canScrollForward && before.visibleItemsInfo.isNotEmpty() && before.visibleItemsInfo.last().index == itemCount - 1) return
+    if (before.visibleItemsInfo.lastOrNull { it.index == itemCount - 1 } == null) {
+        scrollToItem(itemCount - 1)
+    }
     val layout = layoutInfo
     val lastItem = layout.visibleItemsInfo.lastOrNull { it.index == itemCount - 1 } ?: return
     scrollBy(layout.viewportEndOffset.toFloat() + lastItem.size)

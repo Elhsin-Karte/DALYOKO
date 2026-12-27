@@ -53,6 +53,19 @@ private const val KATEX_BASE_URL = "https://katex.local/"
 private const val RENDER_TIMEOUT_MS = 3_000L
 private const val FONT_POLL_INTERVAL_MS = 50L
 private const val MAX_FONT_POLLS = 60
+private val KATEX_FONT_PATH_REGEX = Regex("/fonts/[A-Za-z0-9._-]+\\.(woff2|woff|ttf)")
+
+private object MathRendererAssetCache {
+    @Volatile private var html: String? = null
+
+    fun loadHtml(context: Context): String {
+        html?.let { return it }
+        return synchronized(this) {
+            html ?: context.applicationContext.assets.open("katex/renderer.html").bufferedReader().use { it.readText() }
+                .also { html = it }
+        }
+    }
+}
 
 internal data class MathRenderRequest(
     val latex: String,
@@ -315,7 +328,7 @@ private fun createLocalMathWebView(context: Context): LocalMathWebView {
                     "/katex.min.js" -> "katex/katex.min.js" to "application/javascript"
                     "/katex.min.css" -> "katex/katex.min.css" to "text/css"
                     else -> url.path
-                        ?.takeIf { it.matches(Regex("/fonts/[A-Za-z0-9._-]+\\.(woff2|woff|ttf)")) }
+                        ?.takeIf { KATEX_FONT_PATH_REGEX.matches(it) }
                         ?.let { "katex$it" to fontMime(it) }
                 }
             } else {
@@ -328,7 +341,8 @@ private fun createLocalMathWebView(context: Context): LocalMathWebView {
                     null,
                     200,
                     "OK",
-                    mapOf("Cache-Control" to "no-store"),
+                    // Bundled local assets are immutable; allowing shared WebView HTTP cache avoids re-streaming fonts per formula.
+                    mapOf("Cache-Control" to "public, max-age=31536000, immutable"),
                     context.assets.open(asset.first),
                 )
             }.getOrElse { blockedResponse() }
@@ -352,7 +366,7 @@ private fun createLocalMathWebView(context: Context): LocalMathWebView {
             return true
         }
     }
-    val html = context.assets.open("katex/renderer.html").bufferedReader().use { it.readText() }
+    val html = MathRendererAssetCache.loadHtml(context)
     webView.loadDataWithBaseURL(KATEX_BASE_URL, html, "text/html", "utf-8", null)
     return webView
 }

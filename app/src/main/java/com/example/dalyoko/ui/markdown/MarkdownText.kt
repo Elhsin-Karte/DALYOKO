@@ -401,40 +401,42 @@ private fun MarkdownInlineText(
             id to key("engine", id, math.latex) { rememberMathWebView() }
         }
     }.toMap()
-    val inlineContent = content.mapIndexedNotNull { index, inline ->
-        (inline as? MarkdownInlineMath)?.let { math ->
-            val id = "math-$index"
-            val measured = mathSizes[id]
-            val width = measured?.let { with(density) { it.widthDp.dp.toSp() } }
-                ?: (math.latex.length * fontSize.value * 0.58f).coerceIn(24f, 280f).sp
-            val height = measured?.let { with(density) { it.heightDp.dp.toSp() } }
-                ?: (fontSize.value * 2.6f).sp
-            val verticalOffset = measured?.let { size ->
-                size.heightDp / 2f - size.baselineDp - textCenterDp
-            } ?: 0f
-            id to InlineTextContent(
-                Placeholder(
-                    width = width,
-                    height = height,
-                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-                ),
-            ) {
-                key(id) {
-                    LatexFormula(
-                        latex = math.latex,
-                        displayMode = false,
-                        modifier = Modifier.fillMaxSize().offset(y = verticalOffset.dp),
-                        color = color,
-                        fontSize = fontSize,
-                        engine = mathEngines[id],
-                        onSize = { size ->
-                            if (mathSizes[id] != size) mathSizes = mathSizes + (id to size)
-                        },
-                    )
+    val inlineContent = remember(content, fontSize, color, density, textCenterDp, mathSizes, mathEngines) {
+        content.mapIndexedNotNull { index, inline ->
+            (inline as? MarkdownInlineMath)?.let { math ->
+                val id = "math-$index"
+                val measured = mathSizes[id]
+                val width = measured?.let { with(density) { it.widthDp.dp.toSp() } }
+                    ?: (math.latex.length * fontSize.value * 0.58f).coerceIn(24f, 280f).sp
+                val height = measured?.let { with(density) { it.heightDp.dp.toSp() } }
+                    ?: (fontSize.value * 2.6f).sp
+                val verticalOffset = measured?.let { size ->
+                    size.heightDp / 2f - size.baselineDp - textCenterDp
+                } ?: 0f
+                id to InlineTextContent(
+                    Placeholder(
+                        width = width,
+                        height = height,
+                        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                    ),
+                ) {
+                    key(id) {
+                        LatexFormula(
+                            latex = math.latex,
+                            displayMode = false,
+                            modifier = Modifier.fillMaxSize().offset(y = verticalOffset.dp),
+                            color = color,
+                            fontSize = fontSize,
+                            engine = mathEngines[id],
+                            onSize = { size ->
+                                if (mathSizes[id] != size) mathSizes = mathSizes + (id to size)
+                            },
+                        )
+                    }
                 }
             }
-        }
-    }.toMap()
+        }.toMap()
+    }
 
     SelectionContainer(modifier = modifier) {
         Text(

@@ -121,9 +121,11 @@ class ChatViewModel(
     init {
         refreshSkills()
         viewModelScope.launch {
+            @OptIn(kotlinx.coroutines.FlowPreview::class)
             combine(draft, path, activeProfile, container.settingsStore.maxOutputTokensBudget, previewScopeLimit) { d, p, profile, maxOut, scopeLimit ->
                 BudgetPreviewInputs(d, p, profile, maxOut, scopeLimit)
-            }.collect { (d, p, profile, maxOut, scopeLimit) ->
+            }.debounce { input -> if (input.draft.isEmpty()) 0L else 180L }
+                .collectLatest { (d, p, profile, maxOut, scopeLimit) ->
                 withContext(Dispatchers.IO) {
                     runCatching {
                         val rows = (if (scopeLimit != null) p.takeLast(scopeLimit) else p).filter { it.role in listOf(MessageRoles.USER, MessageRoles.ASSISTANT) }
@@ -557,9 +559,7 @@ class ChatViewModel(
             try {
                 val copied = withContext(Dispatchers.IO) { copyForQueue(dirId, files) }
                 withContext(Dispatchers.IO) {
-                    val runs = container.database.agentRunDao().observeAll().first()
-                        .filter { it.conversationId == id }
-                    val prevRunId = runs.maxByOrNull { it.startedAt }?.id
+                    val prevRunId = container.database.agentRunDao().getLatestForConversation(id)?.id
                     val leaf = repo.getConversation(id)?.currentLeafId
                     snapshotManager.createQueuedSnapshot(
                         conversationId = id,

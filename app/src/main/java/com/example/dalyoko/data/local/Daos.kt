@@ -132,6 +132,9 @@ interface AgentRunDao {
     @Query("SELECT * FROM agent_runs WHERE id = :id")
     suspend fun get(id: String): AgentRunEntity?
 
+    @Query("SELECT * FROM agent_runs WHERE conversationId = :conversationId ORDER BY startedAt DESC, id DESC LIMIT 1")
+    suspend fun getLatestForConversation(conversationId: String): AgentRunEntity?
+
     @Query(
         "UPDATE agent_runs SET status = :status, error = :error, finishedAt = :finishedAt WHERE id = :id",
     )
