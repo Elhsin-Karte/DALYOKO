@@ -84,6 +84,9 @@ fun SettingsScreen(
             )
 
             HorizontalDivider()
+            UsageLedgerSection(container)
+
+            HorizontalDivider()
 
             Text("上下文窗口与压缩", style = MaterialTheme.typography.titleMedium)
             Row(

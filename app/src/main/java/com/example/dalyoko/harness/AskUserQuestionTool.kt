@@ -68,7 +68,39 @@ class AskUserQuestionTool : Tool {
         name = TOOL_NAME,
         description = "向用户提出 1 到 4 个结构化选择题（单选或多选），获取用户确认后再继续执行。",
         parametersJson = """
-            {"type":"object","required":["questions"],"properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["question","options"],"properties":{"question":{"type":"string"},"header":{"type":"string"},"multiSelect":{"type":"boolean"},"options":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","required":["label"],"properties":{"label":{"type":"string"},"description":{"type":"string"}}}}}}}}
+            {
+              "type": "object",
+              "required": ["questions"],
+              "properties": {
+                "questions": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "required": ["question", "options"],
+                    "properties": {
+                      "question": {"type": "string"},
+                      "header": {"type": "string"},
+                      "multiSelect": {"type": "boolean"},
+                      "options": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 4,
+                        "items": {
+                          "type": "object",
+                          "required": ["label"],
+                          "properties": {
+                            "label": {"type": "string"},
+                            "description": {"type": "string"}
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
         """.trimIndent(),
         risk = ToolRisk.CONTROL,
     )
@@ -84,5 +116,8 @@ class AskUserQuestionTool : Tool {
 
     companion object {
         const val TOOL_NAME = "ask_user_question"
+        const val DECLINED_TOOL_RESULT =
+            "ERROR: User declined or skipped the question. Do NOT call ask_user_question again in this turn. " +
+                "Proceed directly with your best answer using available context (briefly state assumptions if needed) and finish."
     }
 }

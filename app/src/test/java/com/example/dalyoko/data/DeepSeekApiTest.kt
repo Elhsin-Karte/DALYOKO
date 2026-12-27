@@ -66,6 +66,44 @@ class DeepSeekApiTest {
     }
 
     @Test
+    fun fullToolCatalogSerializesAndSendsHttpRequest() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"好的\"},\"finish_reason\":null}]}\n\n" +
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+        val subagentSpec = com.example.dalyoko.harness.SubagentTaskTool(
+            providerFactory = { error("not used") },
+            childTools = emptyList(),
+        ).spec
+        val specs = com.example.dalyoko.harness.ToolCatalog.tools.map { it.spec } + subagentSpec
+
+        val result = api.completeWithToolsStreaming(
+            apiKey = "sk-test",
+            model = "deepseek-flash",
+            messages = listOf(AgentMessage(AgentRole.USER, "写一个自我介绍 导出到txt里面")),
+            tools = specs,
+            onDelta = {},
+        )
+
+        assertEquals("好的", result.content)
+        assertEquals(1, server.requestCount)
+        val body = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val sentTools = body.getValue("tools").jsonArray
+        assertEquals(specs.size, sentTools.size)
+        val askTool = sentTools.map { it.jsonObject.getValue("function").jsonObject }
+            .first { it.getValue("name").jsonPrimitive.content == "ask_user_question" }
+        val questions = askTool.getValue("parameters").jsonObject
+            .getValue("properties").jsonObject.getValue("questions").jsonObject
+        assertEquals("array", questions.getValue("type").jsonPrimitive.content)
+    }
+
+    @Test
     fun listModelsSendsBearerTokenAndParsesIds() = runBlocking {
         server.enqueue(
             MockResponse()

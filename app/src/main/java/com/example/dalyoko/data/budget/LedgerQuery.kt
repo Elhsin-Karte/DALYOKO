@@ -35,7 +35,7 @@ object LedgerQuery {
 
     private fun amountNumber(micros: Long): String = when {
         micros == 0L -> "0"
-        micros < 100_000L -> PriceCalculator.formatYuan(micros, 4)
+        micros < 1_000_000L -> PriceCalculator.formatYuan(micros, 4)
         else -> PriceCalculator.formatYuan(micros, 2)
     }
 

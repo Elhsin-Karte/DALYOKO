@@ -17,6 +17,7 @@ class AgentEngine(
     // Fail closed: callers must opt in to tool execution explicitly.
     private val approval: ApprovalHandler = ApprovalHandler { _, _ -> false },
     private val maxSteps: Int = 12,
+    private val deniedToolResult: (ToolCall) -> String = { "ERROR: Tool call denied by user." },
 ) {
     suspend fun run(
         initialMessages: List<AgentMessage>,
@@ -115,7 +116,8 @@ class AgentEngine(
                     throw cancel
                 } catch (error: Exception) {
                     if (error is com.example.dalyoko.data.budget.BudgetExceededException) throw error
-                    steps += AgentStep(AgentStepKind.ERROR, "模型调用失败", error.message ?: error.javaClass.simpleName)
+                    val detail = com.example.dalyoko.data.redactSecrets(error.message ?: error.javaClass.simpleName).take(500)
+                    steps += AgentStep(AgentStepKind.ERROR, "模型调用失败", detail)
                     return AgentResult(null, steps, AgentStopReason.MODEL_ERROR)
                 } ?: continue
                 modelCalls++
@@ -169,7 +171,7 @@ class AgentEngine(
                     steps += AgentStep(AgentStepKind.TOOL_CALL, "调用工具 ${tool.spec.name}", call.argumentsJson)
                     if (!approval.approve(call, tool.spec)) {
                         steps += AgentStep(AgentStepKind.APPROVAL, "审批拒绝", tool.spec.name)
-                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool call denied by user.", toolCallId = call.id))
+                        emit(AgentMessage(AgentRole.TOOL, deniedToolResult(call), toolCallId = call.id))
                         continue
                     }
                     currentCoroutineContext().ensureActive()

@@ -89,15 +89,26 @@ fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: 
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
+                            RunLedgerSection(container, run.id)
                             if (expanded) {
                                 val steps by remember(run.id) { container.database.agentRunDao().observeSteps(run.id) }.collectAsStateWithLifecycle(emptyList())
                                 val outputs by remember(run.id) { container.database.outputFileDao().observeByRun(run.id) }.collectAsStateWithLifecycle(emptyList())
                                 steps.forEachIndexed { i, step -> Text("${i + 1}. ${step.title}  ${step.detail}", style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis) }
-                                outputs.forEach { file -> TextButton(files) { Text("工作区 · ${file.relativePath}（${file.sizeBytes} B）") } }
+                                if (outputs.isNotEmpty()) {
+                                    Text("产出文件（路径与打开方式）：", style = MaterialTheme.typography.labelMedium)
+                                    outputs.forEach { file ->
+                                        com.example.dalyoko.ui.files.WorkspaceFileLinkCard(
+                                            relativePath = file.relativePath,
+                                            preferDemo = file.workspaceId == "demo",
+                                            sizeBytes = file.sizeBytes,
+                                        )
+                                    }
+                                    TextButton(files) { Text("浏览工作区文件夹") }
+                                }
                                 if (steps.isEmpty()) Text("暂无步骤记录", style = MaterialTheme.typography.bodySmall)
                             }
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                if (request != null) Button({ confirm = request.id }) { Text("查看请求") }
+                                if (request != null) Button({ container.taskCoordinator.reopenApproval(request.id); confirm = request.id }) { Text("查看请求") }
                                 TextButton({ onOpenConversation(run.conversationId) }) { Text("打开对话") }
                                 TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "查看步骤") }
                                 if (run.status in active) TextButton({
@@ -205,5 +216,10 @@ fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: 
             confirmButton = { TextButton({ conflictReview = null }) { Text("关闭") } },
         )
     }
-    pending.firstOrNull { it.id == confirm }?.let { ApprovalDialog(container, it) { confirm = null } }
+    pending.firstOrNull { it.id == confirm }?.let { req ->
+        ApprovalDialog(container, req) {
+            confirm = null
+            container.taskCoordinator.deferApproval(req.id)
+        }
+    }
 }

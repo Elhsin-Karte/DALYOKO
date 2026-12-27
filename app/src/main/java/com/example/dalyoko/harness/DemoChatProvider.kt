@@ -61,6 +61,46 @@ object DemoShowcaseTool : Tool {
  * Deterministic offline ModelProvider used by 演示模式. Never opens sockets.
  * Streams reasoning first, then rich Markdown, so streaming UI, queueing and branch forks can all be exercised.
  */
+internal fun planDemoFileExport(prompt: String): Pair<String, String>? {
+    val p = prompt.trim()
+    if (p.isEmpty()) return null
+    val wantsExportVerb = Regex("(导出|另存为|保存为|存成|保存到)").containsMatchIn(p)
+    val wantsTxt = p.contains("txt", ignoreCase = true) || p.contains("文本文件")
+    val wantsPlainFile = wantsExportVerb && p.contains("文件")
+    if (!wantsExportVerb && !p.contains(".txt", ignoreCase = true)) return null
+    if (!wantsTxt && !wantsPlainFile) return null
+
+    val explicitName = Regex("""[A-Za-z0-9_一-龥（）()-]{1,40}\.txt""", RegexOption.IGNORE_CASE)
+        .findAll(p)
+        .map { it.value }
+        .lastOrNull { it.isNotBlank() && it != ".txt" && !it.startsWith(".") }
+    val rawName = when {
+        explicitName != null -> explicitName
+        p.contains("自我介绍") -> "自我介绍.txt"
+        else -> "导出笔记.txt"
+    }
+    val fileName = rawName
+        .filter { it.isLetterOrDigit() || it in setOf('.', '_', '-', '(', ')', '（', '）') }
+        .take(50)
+        .let { if (it.isBlank() || it == ".txt" || it.startsWith('.')) "导出笔记.txt" else it }
+
+    val content = if (p.contains("自我介绍")) {
+        buildString {
+            appendLine("自我介绍")
+            appendLine()
+            appendLine("你好！我是一名喜欢观察生活、保持好奇心并乐于把想法落到实处的人。")
+            appendLine("在日常学习和工作中，我习惯先把问题拆解清楚，再一步步验证；遇到新知识时，我会先理解它的来龙去脉，再尝试用自己的话讲给别人听。")
+            appendLine("我做事认真细致，也愿意倾听不同的意见。空闲时我喜欢阅读、整理笔记，把零散的收获沉淀成可以随时翻看的文字。")
+            appendLine("期待接下来能和你多多交流，一起把感兴趣的事情做好！")
+            appendLine()
+            appendLine("—— 由 DALЁKO 离线演示在本地合成生成（未联网）")
+        }
+    } else {
+        "根据你的要求整理的内容：\n\n$p\n\n（由 DALЁKO 离线演示在本地合成生成，未联网。）\n"
+    }
+    return fileName to content
+}
+
 class DemoChatModelProvider(
     private val chunkDelayMillis: Long = 48L,
 ) : ModelProvider {
@@ -215,6 +255,13 @@ class DemoChatModelProvider(
                 )
             }
             val rawAnswers = toolOutputFor(AskUserQuestionTool.TOOL_NAME).orEmpty()
+            if (rawAnswers.startsWith("ERROR:")) {
+                return plainDemoReply(
+                    "好的，已按你的选择跳过这次提问，我不会在本轮再次追问。\n\n后续可以直接发送新指令，或到「跨应用与提醒」使用设备快捷功能。（离线演示，全程未联网）",
+                    "用户拒绝或跳过了提问卡，本地演示直接确认跳过并结束本轮，不重复弹卡。",
+                    onDelta,
+                )
+            }
             val pickedSummary = runCatching {
                 Json.parseToJsonElement(rawAnswers).jsonObject["answers"]!!.jsonArray.joinToString("；") { el ->
                     val obj = el.jsonObject
@@ -285,6 +332,28 @@ class DemoChatModelProvider(
             }
             val answer = "文件写入已完成。现在可以到「任务记录」页面对本轮点击「回滚文件」，验证文件恢复或删除以及回滚审计记录。"
             return plainDemoReply(answer, "files_write 已完成，提示用户到任务记录执行回滚验证。", onDelta)
+        }
+
+        val exportPlan = if ("files_write" in offeredNames) planDemoFileExport(lastUser) else null
+        if (exportPlan != null) {
+            val (exportPath, exportContent) = exportPlan
+            if ("files_write" !in calledNames) {
+                val args = buildJsonObject {
+                    put("path", exportPath)
+                    put("content", exportContent)
+                }.toString()
+                return demoV4ToolTurn(
+                    content = "将内容写入文本文件 `$exportPath`（本地工作区沙盒，写前自动快照）。",
+                    reasoning = "用户要求把内容导出为 txt 文本文件，调用 files_write 写入工作区。",
+                    toolName = "files_write",
+                    argumentsJson = args,
+                    idPrefix = "demo-export-txt",
+                    seedText = "$lastUser#${request.messages.size}",
+                    onDelta = onDelta,
+                )
+            }
+            val answer = "已导出为文本文件 `$exportPath`。上方卡片已列出完整路径，可直接点「打开 / 打开方式」预览或选择应用打开，或点「另存为」保存到手机 Download 等目录。"
+            return plainDemoReply(answer, "files_write 已完成，提示文件路径与打开/另存为入口。", onDelta)
         }
 
         if (lastUser.contains("高上下文演示")) {

@@ -16,9 +16,12 @@ internal object ToolArguments {
         runCatching {
             json.parseToJsonElement(argumentsJson).jsonObject
         }.getOrElse { failure ->
-            throw IllegalArgumentException(
-                "Invalid JSON arguments: ${failure.message ?: failure.javaClass.simpleName}",
-            )
+            val reason = (failure.message ?: failure.javaClass.simpleName)
+                .substringBefore("JSON input:")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(200)
+            throw IllegalArgumentException("Invalid JSON arguments: $reason")
         }
 }
 

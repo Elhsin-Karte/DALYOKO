@@ -1,0 +1,134 @@
+package com.example.dalyoko.ui.tasks
+
+import android.widget.Toast
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.budget.LedgerQuery
+import com.example.dalyoko.data.budget.PoolBudgetSummary
+import com.example.dalyoko.data.budget.SettlementStates
+import com.example.dalyoko.data.local.UsageLedgerEntryEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+fun RunLedgerSummaryContent(
+    summary: PoolBudgetSummary,
+    entries: List<UsageLedgerEntryEntity>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onAddBudget: () -> Unit,
+    onReconcileClick: (UsageLedgerEntryEntity) -> Unit,
+) {
+    Surface(tonalElevation = 1.dp, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "已结算 ${LedgerQuery.formatCost(summary.settledMicros)} · 已预留 ${LedgerQuery.formatCost(summary.reservedMicros)}",
+                style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium,
+            )
+            Text(
+                "待核对 ${LedgerQuery.formatCost(summary.pendingMicros)} · 剩余预算 ${LedgerQuery.formatCost(summary.remainingMicros)} / ${LedgerQuery.formatCost(summary.limitMicros)}",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onToggleExpand) { Text(if (expanded) "收起账本" else "逐条账本 (${entries.size})") }
+                if (entries.isEmpty() || summary.remainingMicros < summary.limitMicros / 10) {
+                    TextButton(onClick = onAddBudget) { Text("追加预算") }
+                }
+            }
+            if (expanded) {
+                if (entries.isEmpty()) {
+                    Text("本轮尚无实际模型请求记录（离线演示或未出网）。", style = MaterialTheme.typography.labelSmall)
+                }
+                entries.forEach { e ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("${LedgerQuery.kindLabel(e.kind)} · ${e.model}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                            val status = LedgerQuery.statusLabel(e)
+                            Text(
+                                status + if (status == "已结算") " ${LedgerQuery.formatCost(e.settledCostMicros ?: 0L)}" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (status == "待核对" || status == "未定价") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "尝试 ${e.attemptId.take(8)} · 父 ${e.parentAttemptId?.take(8) ?: "-"} · max_tokens=${e.maxTokensReserved}" +
+                                if (e.completionTokens != null) " · 出 ${e.completionTokens} tok" else "",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (e.settlementState == SettlementStates.PENDING_REVIEW) {
+                            TextButton(onClick = { onReconcileClick(e) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                                Text("手动核对用量", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RunLedgerSection(container: AppContainer, runId: String) {
+    val scope = rememberCoroutineScope()
+    val entries by remember(runId) { container.database.budgetDao().observeByRun(runId) }.collectAsStateWithLifecycle(initialValue = emptyList())
+    var summary by remember(runId) { mutableStateOf<PoolBudgetSummary?>(null) }
+    var expanded by remember(runId) { mutableStateOf(false) }
+    var reconcileEntry by remember(runId) { mutableStateOf<UsageLedgerEntryEntity?>(null) }
+    LaunchedEffect(entries) {
+        summary = withContext(Dispatchers.IO) { container.budgetGate.getPoolSummary("run:$runId") }
+    }
+    summary?.let { s ->
+        RunLedgerSummaryContent(
+            summary = s, entries = entries, expanded = expanded,
+            onToggleExpand = { expanded = !expanded },
+            onAddBudget = {
+                scope.launch(Dispatchers.IO) {
+                    container.budgetGate.addPoolBudget("run:$runId", 1_000_000L, defaultLimitMicros = s.limitMicros, defaultMaxRequests = s.maxRequests)
+                    summary = container.budgetGate.getPoolSummary("run:$runId")
+                    withContext(Dispatchers.Main) { Toast.makeText(container.context, "已为该任务追加 ¥1.00 预算", Toast.LENGTH_SHORT).show() }
+                }
+            },
+            onReconcileClick = { reconcileEntry = it },
+        )
+    }
+    reconcileEntry?.let { target ->
+        var inTokens by remember(target.attemptId) { mutableStateOf("1000") }
+        var outTokens by remember(target.attemptId) { mutableStateOf("200") }
+        AlertDialog(
+            onDismissRequest = { reconcileEntry = null },
+            title = { Text("核对尝试 ${target.attemptId.take(8)} 用量") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("请输入服务商账单中的非缓存输入 Token 与输出 Token，本地按价格快照核算；重复核对不会重复扣减。", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(value = inTokens, onValueChange = { inTokens = it.filter(Char::isDigit) }, label = { Text("输入 Token") }, singleLine = true)
+                    OutlinedTextField(value = outTokens, onValueChange = { outTokens = it.filter(Char::isDigit) }, label = { Text("输出 Token") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val i = inTokens.toLongOrNull() ?: -1L
+                    val o = outTokens.toLongOrNull() ?: -1L
+                    reconcileEntry = null
+                    if (i >= 0L && o >= 0L) {
+                        scope.launch(Dispatchers.IO) {
+                            val ok = container.budgetGate.reconcileAttempt(target.attemptId, """{"prompt_tokens":$i,"completion_tokens":$o}""")
+                            summary = container.budgetGate.getPoolSummary("run:$runId")
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(container.context, if (ok) "已完成核结算" else "该尝试已核对过，未重复修改", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }) { Text("确认核对") }
+            },
+            dismissButton = { TextButton(onClick = { reconcileEntry = null }) { Text("取消") } },
+        )
+    }
+}

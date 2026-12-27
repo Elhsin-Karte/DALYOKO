@@ -133,6 +133,54 @@ internal object LegacyDatabaseFixture {
         }
     }
 
+    fun createV6(context: Context, name: String) {
+        createV5(context, name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(6) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(
+                        db: androidx.sqlite.db.SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            AppDatabase.MIGRATION_5_6.migrate(db)
+            db.execSQL("PRAGMA user_version = 6")
+        } finally {
+            helper.close()
+        }
+    }
+
+    fun createV7(context: Context, name: String) {
+        createV6(context, name)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(name)
+                .callback(object : SupportSQLiteOpenHelper.Callback(7) {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(
+                        db: androidx.sqlite.db.SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                })
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            AppDatabase.MIGRATION_6_7.migrate(db)
+            db.execSQL("PRAGMA user_version = 7")
+        } finally {
+            helper.close()
+        }
+    }
+
     fun delete(context: Context, name: String) {
         context.deleteDatabase(name)
     }

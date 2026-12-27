@@ -69,6 +69,8 @@ class TaskCoordinator(
     override val tasks = state.asStateFlow()
     private val pending = MutableStateFlow<List<TaskApproval>>(emptyList())
     override val pendingApprovals = pending.asStateFlow()
+    private val deferredApprovals = MutableStateFlow<Set<String>>(emptySet())
+    val deferredApprovalIds: StateFlow<Set<String>> = deferredApprovals.asStateFlow()
     private val jobs = ConcurrentHashMap<String, Job>()
     private val steerInboxes = ConcurrentHashMap<String, SteerInbox>()
     fun busy(id: String) = jobs.containsKey(id)
@@ -77,13 +79,42 @@ class TaskCoordinator(
     }
     fun clearError(id: String) = update(id) { it.copy(error = null) }
     override fun stop(conversationId: String) { jobs[conversationId]?.cancel() }
-    override fun steer(conversationId: String, text: String): Boolean =
-        steerInboxes[conversationId]?.offer(text) ?: false
+
+    override fun steer(conversationId: String, text: String): Boolean {
+        val inbox = steerInboxes[conversationId] ?: return false
+        if (!inbox.offer(text)) return false
+        pending.value
+            .filter { it.conversationId == conversationId && !it.decision.isCompleted }
+            .forEach { prompt ->
+                prompt.decision.complete(ApprovalDecision.DENY)
+            }
+        return true
+    }
+
+    fun hasPendingApproval(conversationId: String): Boolean =
+        pending.value.any { it.conversationId == conversationId && !it.decision.isCompleted }
+
+    private fun removePendingPrompt(promptId: String) {
+        deferredApprovals.update { it - promptId }
+        pending.update { list -> list.filterNot { it.id == promptId } }
+    }
+
+    fun deferApproval(approvalId: String) {
+        val prompt = pending.value.firstOrNull { it.id == approvalId }
+        if (prompt != null && !prompt.decision.isCompleted) deferredApprovals.update { it + approvalId }
+    }
+
+    fun reopenApproval(approvalId: String) {
+        deferredApprovals.update { it - approvalId }
+    }
+
     override fun resolveApproval(approvalId: String, decision: ApprovalDecision) {
+        deferredApprovals.update { it - approvalId }
         pending.value.firstOrNull { it.id == approvalId }?.decision?.complete(decision)
     }
 
     fun resolveQuestionAnswers(approvalId: String, answersJson: String) {
+        deferredApprovals.update { it - approvalId }
         pending.value.firstOrNull { it.id == approvalId }?.let { prompt ->
             prompt.questionAnswers.complete(answersJson)
             prompt.decision.complete(ApprovalDecision.ALLOW_ONCE)
@@ -102,6 +133,8 @@ class TaskCoordinator(
         job.invokeOnCompletion {
             steerInboxes.remove(id, inbox)
             inbox.close()
+            val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
+            deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
             update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
             jobs.remove(id, job)
@@ -171,13 +204,14 @@ class TaskCoordinator(
             val lastSettingsMode = AtomicReference(initialSnap.mode)
             val askTool = AskUserQuestionTool()
             val approvedWriteHashes = ApprovedWriteHashRegistry()
+            val customWs = plan.customWorkspaceRoot?.let { runCatching { WorkspaceFiles(File(it)) }.getOrNull() }
             val baseTools = tools().filterNot { it.spec.name == "demo_echo" }.map { tool ->
-                if (!initialDemo) tool else when (tool.spec.name) {
-                    "files_list" -> FileListTool { WorkspaceFiles.demoWorkspace() }
-                    "files_read" -> FileReadTool { WorkspaceFiles.demoWorkspace() }
-                    "files_write" -> FileWriteTool { WorkspaceFiles.demoWorkspace() }
-                    FileEditTool.TOOL_NAME -> FileEditTool { WorkspaceFiles.demoWorkspace() }
-                    SkillReadTool.TOOL_NAME -> SkillReadTool(WorkspaceSkills { WorkspaceFiles.demoWorkspace() })
+                if (!initialDemo && customWs == null) tool else when (tool.spec.name) {
+                    "files_list" -> FileListTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    "files_read" -> FileReadTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    "files_write" -> FileWriteTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    FileEditTool.TOOL_NAME -> FileEditTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    SkillReadTool.TOOL_NAME -> if (customWs != null) tool else SkillReadTool(WorkspaceSkills { WorkspaceFiles.demoWorkspace() })
                     else -> tool
                 }
             }
@@ -202,13 +236,31 @@ class TaskCoordinator(
                         )
                     } else tool
                 }
+            val scopedCandidates = if (plan.toolWhitelist != null) candidates.filter { it.spec.name in plan.toolWhitelist } else candidates
             val startPolicy = livePolicy.get()
-            val allowed = candidates.filter { startPolicy.isToolExposed(it.spec.name, it.spec.risk) }
+            val allowed = scopedCandidates.filter { startPolicy.isToolExposed(it.spec.name, it.spec.risk) }
             var parent = plan.user.id
             var calls = emptyMap<String, ToolCall>()
-            val engine = AgentEngine(provider(key, plan), ToolRegistry(candidates), ApprovalHandler { call, spec ->
-                approve(id, run, parent, call, spec, livePolicy, lastSettingsMode, askTool, approvedWriteHashes)
-            })
+            val questionDeclined = java.util.concurrent.atomic.AtomicBoolean(false)
+            val engine = AgentEngine(
+                provider(key, plan),
+                ToolRegistry(scopedCandidates),
+                ApprovalHandler { call, spec ->
+                    if (plan.toolWhitelist != null && call.name !in plan.toolWhitelist) false
+                    else if (call.name == AskUserQuestionTool.TOOL_NAME && questionDeclined.get()) {
+                        step(id, run, "APPROVAL", "已按你的选择跳过提问，本轮不再重复弹卡", spec.name)
+                        false
+                    } else {
+                        val allowed = approve(id, run, parent, call, spec, livePolicy, lastSettingsMode, askTool, approvedWriteHashes, customWs)
+                        if (!allowed && call.name == AskUserQuestionTool.TOOL_NAME) questionDeclined.set(true)
+                        allowed
+                    }
+                },
+                deniedToolResult = { call ->
+                    if (call.name == AskUserQuestionTool.TOOL_NAME) AskUserQuestionTool.DECLINED_TOOL_RESULT
+                    else "ERROR: Tool call denied by user."
+                },
+            )
             val skillContextSection = if (startPolicy.systemPromptAllowed()) {
                 val skills = if (initialDemo) WorkspaceSkills { WorkspaceFiles.demoWorkspace() } else WorkspaceSkills()
                 runCatching { skills.buildTaskContextSection() }.getOrDefault("")
@@ -264,7 +316,7 @@ class TaskCoordinator(
                 }
                 try {
                     val budgetMeta = com.example.dalyoko.data.budget.AttemptMeta(
-                        poolKey = "run:$run", runId = run, conversationId = id,
+                        poolKey = plan.budgetPoolKey ?: "run:$run", runId = run, conversationId = id,
                         workspaceKey = livePolicy.get().workspaceKey, kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
                         providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
                         logicalRequestId = newId(),
@@ -324,7 +376,7 @@ class TaskCoordinator(
                 }
                 update(id) { it.copy(streamingContent = text.toString(), streamingReasoning = thinking.toString(), step = "正在生成") }
             }, steerInbox = steerInbox, visibleToolNames = {
-                livePolicy.get().visibleToolNames(candidates.map { tool -> tool.spec })
+                livePolicy.get().visibleToolNames(scopedCandidates.map { tool -> tool.spec })
             }) }
                 } finally {
                     policyWatcher.cancel()
@@ -412,6 +464,7 @@ class TaskCoordinator(
         lastSettingsMode: AtomicReference<AgentPermissionMode>,
         askTool: AskUserQuestionTool,
         approvedHashes: ApprovedWriteHashRegistry? = null,
+        customWorkspace: WorkspaceFiles? = null,
     ): Boolean {
         val policy = livePolicy.get()
         if (!policy.isToolExposed(spec.name, spec.risk)) {
@@ -440,7 +493,7 @@ class TaskCoordinator(
             step(id, run, "READ", "读取工作区", spec.name)
             return true
         }
-        val writeWs = if (policy.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+        val writeWs = customWorkspace ?: if (policy.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
         val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME) {
             runCatching {
                 val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
@@ -516,7 +569,7 @@ class TaskCoordinator(
                 approvedHashes?.record(writeWs, writePathInfo.first, writePathInfo.second)
             }
             return effective != ApprovalDecision.DENY
-        } finally { pending.update { list -> list.filterNot { it.id == prompt.id } } }
+        } finally { removePendingPrompt(prompt.id) }
     }
 
     private suspend fun approveAskUser(
@@ -569,7 +622,7 @@ class TaskCoordinator(
             currentCoroutineContext().ensureActive()
             return delivered
         } finally {
-            pending.update { list -> list.filterNot { it.id == prompt.id } }
+            removePendingPrompt(prompt.id)
         }
     }
 
@@ -650,7 +703,7 @@ class TaskCoordinator(
                 }
             }
         } finally {
-            pending.update { list -> list.filterNot { it.id == prompt.id } }
+            removePendingPrompt(prompt.id)
         }
     }
 
@@ -717,6 +770,7 @@ class TaskCoordinator(
         val ws = if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
         val file = target(call, demo)
         if (file.isFile) db.outputFileDao().upsert(OutputFileEntity(newId(), run,
+            workspaceId = if (demo) "demo" else "default",
             relativePath = file.relativeTo(ws.root).invariantSeparatorsPath, sizeBytes = file.length(), createdAt = now()))
     }
 }

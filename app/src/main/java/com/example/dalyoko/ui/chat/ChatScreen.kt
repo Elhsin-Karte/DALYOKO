@@ -26,11 +26,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.dalyoko.AppContainer
 import com.example.dalyoko.data.export.ConversationExporter
+import kotlinx.coroutines.flow.first
 import com.example.dalyoko.data.local.*
 import com.example.dalyoko.harness.AgentPermissionMode
+import com.example.dalyoko.harness.AskUserQuestionTool
 import com.example.dalyoko.harness.unifiedModeTitle
 import com.example.dalyoko.harness.TodoPlanCodec
-import com.example.dalyoko.harness.TurnPlan
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,15 +61,22 @@ fun ChatScreen(
     val model = chat?.modelId ?: defaultModel
     val models by vm.models.collectAsStateWithLifecycle()
     val staged by vm.staged.collectAsStateWithLifecycle()
-    val review by vm.review.collectAsStateWithLifecycle()
     val demoMode by vm.demoMode.collectAsStateWithLifecycle()
     val queued by vm.queued.collectAsStateWithLifecycle()
     val permissionMode by vm.permissionMode.collectAsStateWithLifecycle()
     val compacting by vm.compacting.collectAsStateWithLifecycle()
+    val pendingApprovals by container.taskCoordinator.pendingApprovals.collectAsStateWithLifecycle()
+    val currentPendingApprovals = pendingApprovals.filter { it.conversationId == (chat?.id ?: conversationId) }
     val skills by vm.skills.collectAsStateWithLifecycle()
     val activeProfile by vm.activeProfile.collectAsStateWithLifecycle()
     val contextRatio by vm.contextRatio.collectAsStateWithLifecycle()
     val showContextBanner by vm.showContextBanner.collectAsStateWithLifecycle()
+    val budgetPreview by vm.budgetPreview.collectAsStateWithLifecycle()
+    val previewScopeLimit by vm.previewScopeLimit.collectAsStateWithLifecycle()
+    val budgetBlock by vm.budgetBlock.collectAsStateWithLifecycle()
+    val scheduledTasks by vm.scheduledTasks.collectAsStateWithLifecycle()
+    val allScheduledTasks by vm.allScheduledTasks.collectAsStateWithLifecycle()
+    val maxOutputBudget by container.settingsStore.maxOutputTokensBudget.collectAsState(initial = 4096)
     val todos = remember(messages) { TodoPlanCodec.latestFromPath(messages) }
     val slashMatches = remember(draft, skills) { SlashCommandCatalog.matching(draft, skills) }
     val running = task?.running == true
@@ -118,7 +126,7 @@ fun ChatScreen(
             return
         }
         when (cmd.name) {
-            "compact" -> vm.compactContext(args)
+            "compact" -> { if (args.isBlank()) sheet = "contextEditor" else vm.compactContext(args) }
             "plan" -> vm.setPermissionMode(if (permissionMode == AgentPermissionMode.PLAN) AgentPermissionMode.ASK else AgentPermissionMode.PLAN)
             "permission" -> when (args.trim().lowercase()) {
                 "ask", "default" -> vm.setPermissionMode(AgentPermissionMode.ASK)
@@ -159,12 +167,29 @@ fun ChatScreen(
                 DropdownMenu(sheet == "menu", { sheet = "" }) {
                     DropdownMenuItem({ Text("任务记录") }, { sheet = ""; onNavigate("tasks") })
                     DropdownMenuItem({ Text("工作区文件") }, { sheet = ""; onNavigate("files") })
+                    DropdownMenuItem({ Text("跨应用与提醒（备忘录/闹钟）") }, { sheet = ""; onNavigate("device") })
                     if (all.isNotEmpty()) {
                         DropdownMenuItem({ Text("分支对比") }, { sheet = "branchCompare" })
-                        DropdownMenuItem({ Text("压缩上下文（/compact）") }, { sheet = ""; vm.compactContext() }, enabled = idle && !compacting)
+                        DropdownMenuItem({ Text("压缩上下文（快捷 /compact）") }, { sheet = ""; vm.compactContext() }, enabled = idle && !compacting)
+                        DropdownMenuItem({ Text("可编辑上下文（选段/约束/附件）") }, { sheet = "contextEditor" }, enabled = idle && !compacting)
                         DropdownMenuItem({ Text("导出当前分支 Markdown") }, { sheet = ""; startExport(false) })
                         DropdownMenuItem({ Text("导出全部分支 Markdown") }, { sheet = ""; startExport(true) })
                     }
+                    DropdownMenuItem(
+                        { Text("创建分支试做（A/B 对比）") },
+                        {
+                            sheet = ""
+                            val cId = chat?.id ?: ""
+                            val bId = chat?.currentLeafId ?: ""
+                            onNavigate("trials?conv=${Uri.encode(cId)}&base=${Uri.encode(bId)}")
+                        },
+                        enabled = chat?.currentLeafId != null,
+                    )
+                    DropdownMenuItem(
+                        { Text("草稿加入持久队列（重启可恢复）") },
+                        { sheet = ""; vm.enqueueCurrentDraftToPersistentSchedule() },
+                        enabled = draft.isNotBlank() || staged.isNotEmpty(),
+                    )
                     DropdownMenuItem(
                         { Text(if (demoMode) "关闭离线演示模式" else "开启离线演示模式（免密钥）") },
                         { scope.launch { container.settingsStore.setDemoMode(!demoMode) }; sheet = "" },
@@ -306,6 +331,39 @@ fun ChatScreen(
             LaunchedEffect(vm) {
                 vm.uiMessage.collect { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
             }
+            currentPendingApprovals.take(2).forEach { req ->
+                val isAsk = req.call.name == AskUserQuestionTool.TOOL_NAME
+                Surface(
+                    Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                ) {
+                    Row(
+                        Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (isAsk) "模型有提问等待你处理" else "有操作审批等待你确认",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                if (isAsk) "可去回答，或拒绝跳过并结束本轮等待" else "任务正在等待，可去处理或直接拒绝",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { container.taskCoordinator.reopenApproval(req.id) }) {
+                            Text(if (isAsk) "去回答" else "去处理")
+                        }
+                        TextButton(onClick = { container.taskCoordinator.resolveApproval(req.id, ApprovalDecision.DENY) }) {
+                            Text(if (isAsk) "拒绝跳过" else "拒绝")
+                        }
+                    }
+                }
+            }
             if (showContextBanner) {
                 Surface(
                     Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp).fillMaxWidth(),
@@ -329,6 +387,17 @@ fun ChatScreen(
                         Text("正在压缩上下文为新检查点分支…（原分支完整保留）", style = MaterialTheme.typography.labelMedium)
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
+                }
+            }
+            if ((scheduledTasks.isNotEmpty() || allScheduledTasks.isNotEmpty()) && sheet.isEmpty()) {
+                Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp).heightIn(max = 210.dp).verticalScroll(rememberScrollState())) {
+                    PersistentScheduleCard(
+                        tasks = scheduledTasks,
+                        allTasks = allScheduledTasks,
+                        onConfirm = { vm.confirmScheduledTask(it) },
+                        onStop = { vm.stopScheduledTask(it) },
+                        onDelete = { vm.deleteScheduledTask(it) },
+                    )
                 }
             }
             if (todos.isNotEmpty() && slashMatches.isEmpty()) {
@@ -360,6 +429,11 @@ fun ChatScreen(
                     }
                 }
             }
+            BudgetSummaryBar(
+                preview = budgetPreview, scopeLimit = previewScopeLimit, maxOutputTokens = maxOutputBudget,
+                onScopeLimitChange = { vm.previewScopeLimit.value = it },
+                onMaxOutputChange = { n -> scope.launch { container.settingsStore.setMaxOutputTokensBudget(n) } },
+            )
             Surface(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp).fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp), tonalElevation = 2.dp, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(6.dp)) {
@@ -548,46 +622,14 @@ fun ChatScreen(
         }, enabled = idle && (sheet == "delete" || value.isNotBlank())) { Text(when (sheet) { "delete" -> "删除"; "edit" -> "继续发送"; else -> "保存" }) } },
             dismissButton = { TextButton({ sheet = "" }) { Text("取消") } })
     }
-    review?.let { ReviewDialog(it, { vm.dismissReview() }, vm::submit) }
-}
-
-@Composable
-private fun ReviewDialog(review: SendReviewState, dismiss: () -> Unit, submit: (TurnPlan) -> Unit) {
-    val initial = review.plan
-    var plan by remember(initial) { mutableStateOf(initial) }
-    val snap = review.snapshot
-    val mode = AgentPermissionMode.fromStorage(snap.permissionMode)
-    val permissionText = when (mode) {
-        AgentPermissionMode.CHAT -> "聊天模式：不开放任何工具，不注入工作区提示。"
-        AgentPermissionMode.PLAN -> "计划模式：仅开放只读工具，禁止修改文件。"
-        AgentPermissionMode.ASK -> "执行 · 逐次确认：写入文件、联网、Shell 与设备操作前都会逐次弹窗确认。"
-        AgentPermissionMode.AUTO_EDIT -> "执行 · 自动改工作区文件：模型可直接写入/编辑当前工作区文件（自动写入，不逐次确认写入，且记入审批审计）；Shell、联网与设备操作仍需确认。"
+    if (sheet == "contextEditor") ContextEditorSheet(vm, onClose = { sheet = "" })
+    budgetBlock?.let { block ->
+        BudgetChoiceDialog(
+            error = block,
+            onStopAndKeep = { vm.stopAndKeepBudgetResults() },
+            onShrinkScope = { vm.shrinkScopeForBudget() },
+            onAddBudget = { amount -> vm.addBudgetToBlockedPool(amount) },
+            onDismiss = { vm.dismissBudgetBlock() },
+        )
     }
-    AlertDialog(onDismissRequest = dismiss, title = { Text("确认发送内容") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("${snap.providerLabel} · ${snap.endpointHost}", color = MaterialTheme.colorScheme.primary)
-            Text("模型：${plan.actualModel} · 思考：${plan.thinking}", style = MaterialTheme.typography.bodySmall)
-            Text("权限：${unifiedModeTitle(mode)}", style = MaterialTheme.typography.bodySmall)
-            Text(permissionText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (plan.path.size > 10) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(null, 80, 10, 1).forEach { n ->
-                    FilterChip(plan.historyLimit == n, { plan = plan.copy(historyLimit = n) }, { Text(if (n == null) "完整分支" else "最近 $n 条") })
-                }
-            }
-            if (snap.demoMode) Text("离线演示模式：文档上传、联网与设备工具已在本地拦截，文件写入使用独立演示沙盒。", style = MaterialTheme.typography.bodySmall)
-            val anchor = plan.path.dropLast(if (plan.insertUser) 1 else 0).lastOrNull()
-            Text("分支位置：${anchor?.sourceMessageId ?: anchor?.id?.take(8) ?: "起点"} · ${plan.selected.size} 条记录 · 约 ${plan.charCount} 字符")
-            Text("预计输入 Token：约 ${snap.estimatedInputTokens}（费用按服务商价格表结算）", style = MaterialTheme.typography.bodySmall)
-            if (plan.files.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(plan.includeFiles, { plan = plan.copy(includeFiles = it) })
-                    Text("发送所选范围内的图片和文档（${plan.selectedFiles.size}/${plan.files.size}）")
-                }
-                plan.selectedFiles.forEach { Text("• ${it.fileName} · ${it.sizeBytes / 1024} KiB", style = MaterialTheme.typography.bodySmall) }
-                if (plan.files.any { it.localPath == null }) Text("部分历史附件缺失，将跳过这些附件。")
-            }
-            if (plan.tooLarge) Text("内容超出本机单次请求预算，请缩短历史范围或取消附件。原记录不会改变。", color = MaterialTheme.colorScheme.error)
-        }
-    }, confirmButton = { TextButton({ submit(plan) }, enabled = !plan.tooLarge && (plan.user.content.isNotBlank() || plan.selectedFiles.any { it.messageId == plan.user.id })) { Text("确认发送") } },
-        dismissButton = { TextButton(dismiss) { Text("返回编辑") } })
 }

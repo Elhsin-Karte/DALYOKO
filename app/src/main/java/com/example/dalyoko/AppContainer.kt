@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 class AppContainer(val context: Context, val database: AppDatabase = AppDatabase.build(context)) {
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val httpClient = DeepSeekApi.defaultHttpClient()
     val apiKeyStore = ApiKeyStore(context)
     val settingsStore = SettingsStore(context)
@@ -75,6 +75,178 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             settingsStore.providerProfiles.collect { list ->
                 profilesById = list.associateBy { it.id }
             }
+        }
+        appScope.launch {
+            runCatching { persistentTaskScheduler.recoverOnStartup() }
+        }
+    }
+
+    val persistentDraftStore: com.example.dalyoko.harness.PersistentDraftStore by lazy {
+        com.example.dalyoko.harness.PersistentDraftStore(database.persistentDraftDao())
+    }
+
+    val persistentTaskScheduler: com.example.dalyoko.harness.PersistentTaskScheduler by lazy {
+        com.example.dalyoko.harness.PersistentTaskScheduler(
+            db = database,
+            scope = appScope,
+            executor = { task -> executeScheduledTask(task) },
+            stopper = { cid -> taskCoordinator.stop(cid) },
+            onWakeRequested = {
+                com.example.dalyoko.harness.PersistentTaskScheduler.scheduleSystemWakeUp(context)
+            },
+        )
+    }
+
+    val trialManager: com.example.dalyoko.harness.trial.TrialManager by lazy {
+        com.example.dalyoko.harness.trial.TrialManager(
+            db = database,
+            scope = appScope,
+            baseWorkspaceProvider = { com.example.dalyoko.harness.WorkspaceFiles.appWorkspace() },
+            runBranchExecutor = { branch, plan, trialWs -> executeTrialBranchRun(branch, plan, trialWs) },
+            trialWorkRootProvider = { java.io.File(context.cacheDir, "trial-work") },
+            trialResultRootProvider = { java.io.File(context.filesDir, "trial-results") },
+            profileIdProvider = { activeProfile.value.id },
+            modelProvider = { activeProfile.value.defaultModel },
+        )
+    }
+
+    private suspend fun executeTrialBranchRun(
+        branch: com.example.dalyoko.data.local.TrialBranchEntity,
+        plan: com.example.dalyoko.harness.TurnPlan,
+        trialWs: com.example.dalyoko.harness.WorkspaceFiles,
+    ): com.example.dalyoko.harness.trial.BranchExecResult {
+        val cid = branch.trialConversationId
+        if (!taskCoordinator.start(plan)) {
+            return com.example.dalyoko.harness.trial.BranchExecResult(
+                com.example.dalyoko.data.local.TrialStatuses.FAILED, error = "试做分支启动被拒绝（已有运行中任务或分支冲突）",
+            )
+        }
+        val runId = taskCoordinator.tasks.value[cid]?.runId
+        val finished = try {
+            kotlinx.coroutines.withTimeoutOrNull(600_000L) {
+                while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(300)
+                true
+            } ?: false
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            taskCoordinator.stop(cid)
+            throw c
+        }
+        val run = runId?.let { database.agentRunDao().get(it) }
+        val summaryRows = database.messageDao().getByConversation(cid).filter {
+            it.role == com.example.dalyoko.data.local.MessageRoles.ASSISTANT && it.content.isNotBlank() &&
+                com.example.dalyoko.data.local.decodeToolCalls(it.toolCallsJson).isEmpty()
+        }
+        val lastMsg = summaryRows.filter { it.status == "COMPLETED" }.lastOrNull() ?: summaryRows.lastOrNull()
+        if (!finished && taskCoordinator.busy(cid)) {
+            taskCoordinator.stop(cid)
+            return com.example.dalyoko.harness.trial.BranchExecResult(
+                com.example.dalyoko.data.local.TrialStatuses.FAILED, runId, lastMsg?.content.orEmpty(), "试做运行超时已停止",
+            )
+        }
+        return when {
+            run?.status == com.example.dalyoko.data.local.RunStatuses.COMPLETED ->
+                com.example.dalyoko.harness.trial.BranchExecResult(
+                    com.example.dalyoko.data.local.TrialStatuses.COMPLETED, runId, lastMsg?.content.orEmpty(),
+                )
+            run?.status in setOf(com.example.dalyoko.data.local.RunStatuses.CANCELLED, com.example.dalyoko.data.local.RunStatuses.INTERRUPTED) ->
+                com.example.dalyoko.harness.trial.BranchExecResult(
+                    com.example.dalyoko.data.local.TrialStatuses.STOPPED, runId, lastMsg?.content.orEmpty(), run?.error,
+                )
+            run?.status == com.example.dalyoko.data.local.RunStatuses.FAILED && (run.error?.contains("预算") == true || run.error?.contains("budget", true) == true) ->
+                com.example.dalyoko.harness.trial.BranchExecResult(
+                    com.example.dalyoko.data.local.TrialStatuses.BUDGET_STOPPED, runId, lastMsg?.content.orEmpty(), run.error,
+                )
+            else -> com.example.dalyoko.harness.trial.BranchExecResult(
+                com.example.dalyoko.data.local.TrialStatuses.FAILED, runId, lastMsg?.content.orEmpty(), run?.error ?: "试做运行失败",
+            )
+        }
+    }
+
+    private suspend fun executeScheduledTask(task: com.example.dalyoko.data.local.ScheduledTaskEntity): com.example.dalyoko.harness.TaskRunOutcome {
+        val cid = task.conversationId
+        val initialConv = database.conversationDao().get(cid)
+            ?: return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "任务所属会话已不存在，保留待核对状态",
+            )
+        if (task.branchLeafId != null && initialConv.currentLeafId != task.branchLeafId) {
+            database.conversationDao().updateLeaf(cid, task.branchLeafId, System.currentTimeMillis())
+            val nowConv = database.conversationDao().get(cid)
+            if (nowConv?.currentLeafId != task.branchLeafId) {
+                return com.example.dalyoko.harness.TaskRunOutcome(
+                    com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "任务绑定的分支位置已变化，未自动切换分支执行",
+                )
+            }
+        }
+        val conv = database.conversationDao().get(cid) ?: initialConv
+        val allRows = repository.getAllMessages(cid)
+        val allFiles = database.attachmentDao().getByConversation(cid)
+        val refs = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(task.attachmentRefsJson).let { el ->
+                if (el is kotlinx.serialization.json.JsonArray) el.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } else emptyList()
+            }
+        }.getOrDefault(emptyList())
+        val chosenFiles = if (refs.isEmpty()) emptyList() else allFiles.filter { it.id in refs }
+        val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
+        val basePlan = try {
+            com.example.dalyoko.harness.planTurn(
+                id = cid, conversation = conv, all = allRows, attachments = allFiles,
+                text = task.draftText, drafts = chosenFiles,
+                model = task.model.ifBlank { activeProfile.value.defaultModel },
+                thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
+                permissionMode = mode, providerProfileId = task.providerProfileId,
+            )
+        } catch (e: Exception) {
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = e.message ?: "任务上下文校验未通过",
+            )
+        }
+        val groupKeys = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(task.toolGroupsJson)
+                .let { it as? kotlinx.serialization.json.JsonArray }
+                ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
+        val whitelist = if (groupKeys.isNotEmpty()) com.example.dalyoko.harness.ContextToolGroups.namesFor(groupKeys) else null
+        val plan = basePlan.copy(toolWhitelist = whitelist)
+        if (!taskCoordinator.start(plan)) {
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "当前会话正有任务运行，未重复启动",
+            )
+        }
+        val runId = taskCoordinator.tasks.value[cid]?.runId
+        val finished = try {
+            kotlinx.coroutines.withTimeoutOrNull(600_000L) {
+                while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(300)
+                true
+            } ?: false
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            taskCoordinator.stop(cid)
+            throw c
+        }
+        val run = runId?.let { database.agentRunDao().get(it) }
+        val finalRun = run ?: database.agentRunDao().observeAll().let { flow ->
+            flow.first().filter { it.conversationId == cid }.maxByOrNull { it.startedAt }
+        }
+        if (!finished && taskCoordinator.busy(cid)) {
+            taskCoordinator.stop(cid)
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = "执行超时未确认完成，已转结果待核对，不自动重跑",
+            )
+        }
+        val status = finalRun?.status
+        return when {
+            status == com.example.dalyoko.data.local.RunStatuses.COMPLETED -> {
+                val nodeId = database.messageDao().getByConversation(cid)
+                    .filter { it.runId == finalRun.id && it.role == com.example.dalyoko.data.local.MessageRoles.ASSISTANT && it.status == "COMPLETED" && com.example.dalyoko.data.local.decodeToolCalls(it.toolCallsJson).isEmpty() }
+                    .lastOrNull()?.id
+                com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.COMPLETED, finalRun.id, nodeId)
+            }
+            status == com.example.dalyoko.data.local.RunStatuses.CANCELLED || status == com.example.dalyoko.data.local.RunStatuses.INTERRUPTED ->
+                com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.INTERRUPTED, runId, reason = "任务运行被取消或中断")
+            status == com.example.dalyoko.data.local.RunStatuses.FAILED && finalRun?.error?.contains("预算") == true ->
+                com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.BUDGET_EXCEEDED, runId, reason = finalRun.error)
+            else -> com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = finalRun?.error ?: "运行结果待核对，不自动重跑扣费",
+            )
         }
     }
 

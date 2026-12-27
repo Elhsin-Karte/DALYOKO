@@ -14,6 +14,10 @@ object ToolCatalog {
             TerminalRunTool(),
             DeviceOpenUrlTool(),
             DeviceShareTextTool(),
+            DeviceOpenAppTool(),
+            DeviceSetReminderTool(),
+            DeviceSaveNoteTool(),
+            DeviceComposeMessageTool(),
             AskUserQuestionTool(),
             SkillReadTool(),
         )

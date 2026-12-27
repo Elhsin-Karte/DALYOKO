@@ -719,6 +719,28 @@ private fun AssistantMessageRow(
                 actionsEnabled = actionsEnabled,
                 onRetry = { onRetry(message) },
             )
+            val writtenPaths = remember(toolCalls) {
+                com.example.dalyoko.ui.files.collectWrittenPaths(
+                    toolCalls.map { tc ->
+                        val res = tc.result
+                        val ok = res != null && !res.content.startsWith("ERROR:") &&
+                            res.content != com.example.dalyoko.harness.AgentEngine.CANCELLED_TOOL_RESULT
+                        com.example.dalyoko.ui.files.WrittenToolResult(tc.call.name, tc.call.argumentsJson, ok)
+                    },
+                )
+            }
+            if (writtenPaths.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "产出文件（路径 + 点击打开 / 打开方式）：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    writtenPaths.forEach { rel ->
+                        com.example.dalyoko.ui.files.WorkspaceFileLinkCard(relativePath = rel)
+                    }
+                }
+            }
         }
         if (blockedByEarlierToolCalls && !hasIncompleteToolCalls) {
             BlockedContinueNotice()

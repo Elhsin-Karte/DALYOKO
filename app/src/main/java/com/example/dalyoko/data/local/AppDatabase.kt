@@ -24,8 +24,19 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BudgetPoolEntity::class,
         UsageLedgerEntryEntity::class,
         BudgetReservationEntity::class,
+        ContextPinEntity::class,
+        ContextReferenceEntity::class,
+        SegmentSummaryEntity::class,
+        ContextCheckpointMetaEntity::class,
+        PersistentDraftEntity::class,
+        ScheduledTaskEntity::class,
+        TrialGroupEntity::class,
+        TrialBranchEntity::class,
+        TrialFileChangeEntity::class,
+        TrialAdoptionEntity::class,
+        TrialResultCardEntity::class,
     ],
-    version = 6,
+    version = 8,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -41,6 +52,17 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun queuedSendDao(): QueuedSendDao
     abstract fun fileOperationDao(): FileOperationDao
     abstract fun budgetDao(): BudgetDao
+    abstract fun contextPinDao(): ContextPinDao
+    abstract fun contextReferenceDao(): ContextReferenceDao
+    abstract fun segmentSummaryDao(): SegmentSummaryDao
+    abstract fun contextCheckpointMetaDao(): ContextCheckpointMetaDao
+    abstract fun persistentDraftDao(): PersistentDraftDao
+    abstract fun scheduledTaskDao(): ScheduledTaskDao
+    abstract fun trialGroupDao(): TrialGroupDao
+    abstract fun trialBranchDao(): TrialBranchDao
+    abstract fun trialFileChangeDao(): TrialFileChangeDao
+    abstract fun trialAdoptionDao(): TrialAdoptionDao
+    abstract fun trialResultCardDao(): TrialResultCardDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -361,6 +383,212 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `context_pins` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `sourceMessageId` TEXT,
+                        `sourceBranchLeafId` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_context_pins_conversationId` ON `context_pins` (`conversationId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `context_references` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `targetId` TEXT NOT NULL,
+                        `branchLeafId` TEXT,
+                        `label` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_context_references_conversationId` ON `context_references` (`conversationId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `segment_summaries` (
+                        `segmentKey` TEXT NOT NULL,
+                        `nodeIdsJson` TEXT NOT NULL,
+                        `sourceMessageIdsJson` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `keywords` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`segmentKey`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `context_checkpoints` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `sourceLeafId` TEXT,
+                        `rootMessageId` TEXT NOT NULL,
+                        `summaryItemsJson` TEXT NOT NULL,
+                        `selectedToolGroupsJson` TEXT NOT NULL,
+                        `selectedAttachmentIdsJson` TEXT NOT NULL,
+                        `recentTurns` INTEGER NOT NULL,
+                        `v4InputTokens` INTEGER NOT NULL,
+                        `v6InputTokens` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_context_checkpoints_conversationId` ON `context_checkpoints` (`conversationId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `persistent_drafts` (
+                        `conversationId` TEXT NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `stagedJson` TEXT NOT NULL,
+                        `expectedLeafId` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`conversationId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `scheduled_tasks` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `snapshotId` TEXT,
+                        `state` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `draftText` TEXT NOT NULL,
+                        `attachmentRefsJson` TEXT NOT NULL,
+                        `branchLeafId` TEXT,
+                        `providerProfileId` TEXT NOT NULL,
+                        `model` TEXT NOT NULL,
+                        `permissionMode` TEXT NOT NULL,
+                        `lastRunId` TEXT,
+                        `lastResultNodeId` TEXT,
+                        `reason` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `toolGroupsJson` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_scheduled_tasks_conversationId` ON `scheduled_tasks` (`conversationId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_scheduled_tasks_state` ON `scheduled_tasks` (`state`)")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trial_groups` (
+                        `id` TEXT NOT NULL,
+                        `sourceConversationId` TEXT NOT NULL,
+                        `baseNodeId` TEXT NOT NULL,
+                        `sharedPoolKey` TEXT NOT NULL,
+                        `sharedBudgetLimitMicros` INTEGER NOT NULL,
+                        `sharedMaxRequests` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trial_groups_sourceConversationId` ON `trial_groups` (`sourceConversationId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trial_branches` (
+                        `id` TEXT NOT NULL,
+                        `groupId` TEXT NOT NULL,
+                        `side` TEXT NOT NULL,
+                        `trialConversationId` TEXT NOT NULL,
+                        `instruction` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `runId` TEXT,
+                        `resultSummary` TEXT NOT NULL,
+                        `resultMessageId` TEXT,
+                        `costMicros` INTEGER NOT NULL,
+                        `error` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trial_branches_groupId` ON `trial_branches` (`groupId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trial_file_changes` (
+                        `id` TEXT NOT NULL,
+                        `branchId` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `changeType` TEXT NOT NULL,
+                        `baseHash` TEXT,
+                        `segmentsJson` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trial_file_changes_branchId` ON `trial_file_changes` (`branchId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trial_adoptions` (
+                        `id` TEXT NOT NULL,
+                        `groupId` TEXT NOT NULL,
+                        `sourceBranchId` TEXT NOT NULL,
+                        `targetBranchId` TEXT,
+                        `targetLabel` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `baseHashAtAdopt` TEXT,
+                        `preHash` TEXT,
+                        `postHash` TEXT,
+                        `preHunksJson` TEXT NOT NULL,
+                        `preBytes` BLOB,
+                        `appliedIndicesJson` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `undoneAt` INTEGER,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trial_adoptions_groupId` ON `trial_adoptions` (`groupId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trial_result_cards` (
+                        `id` TEXT NOT NULL,
+                        `branchId` TEXT NOT NULL,
+                        `format` TEXT NOT NULL,
+                        `filePath` TEXT NOT NULL,
+                        `fileExists` INTEGER NOT NULL,
+                        `readable` INTEGER NOT NULL,
+                        `formatValid` INTEGER NOT NULL,
+                        `checkDetail` TEXT NOT NULL,
+                        `statusLabel` TEXT NOT NULL,
+                        `sourceConversationId` TEXT NOT NULL,
+                        `sourceMessageId` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_trial_result_cards_branchId` ON `trial_result_cards` (`branchId`)")
+            }
+        }
+
         val defaultWorkspaceCallback: RoomDatabase.Callback = object : RoomDatabase.Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
@@ -380,7 +608,7 @@ abstract class AppDatabase : RoomDatabase() {
                 context.applicationContext,
                 AppDatabase::class.java,
                 databaseName,
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                 .addCallback(defaultWorkspaceCallback)
                 .build()
     }

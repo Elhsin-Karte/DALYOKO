@@ -55,5 +55,8 @@ object ProviderBaseUrlValidator {
 }
 
 internal fun redactSecrets(text: String): String =
-    text.replace(Regex("(?i)sk-[a-z0-9_-]+"), "[已隐藏]")
+    text.substringBefore("JSON input:")
+        .replace(Regex("(?i)sk-[a-z0-9_-]+"), "[已隐藏]")
         .replace(Regex("(?i)Bearer\\s+\\S+"), "Bearer [已隐藏]")
+        .replace(Regex("\\s+"), " ")
+        .trim()

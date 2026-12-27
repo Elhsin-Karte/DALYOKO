@@ -1,0 +1,293 @@
+package com.example.dalyoko.harness
+
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import android.content.Context
+import com.example.dalyoko.data.local.AppDatabase
+import com.example.dalyoko.data.local.AttachmentEntity
+import com.example.dalyoko.data.local.MessageRoles
+import com.example.dalyoko.data.local.PersistentDraftDao
+import com.example.dalyoko.data.local.PersistentDraftEntity
+import com.example.dalyoko.data.local.RunStatuses
+import com.example.dalyoko.data.local.ScheduleStates
+import com.example.dalyoko.data.local.ScheduledTaskEntity
+import com.example.dalyoko.data.local.decodeToolCalls
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+data class TaskRunOutcome(
+    val kind: String,
+    val runId: String? = null,
+    val resultNodeId: String? = null,
+    val reason: String? = null,
+) {
+    companion object {
+        const val COMPLETED = "COMPLETED"
+        const val BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+        const val INTERRUPTED = "INTERRUPTED"
+        const val RESULT_UNKNOWN = "RESULT_UNKNOWN"
+    }
+}
+
+class PersistentDraftStore(private val dao: PersistentDraftDao) {
+    suspend fun save(conversationId: String, text: String, staged: List<AttachmentEntity>, expectedLeafId: String?) {
+        if (text.isBlank() && staged.isEmpty()) {
+            dao.delete(conversationId)
+            return
+        }
+        dao.upsert(PersistentDraftEntity(conversationId, text, serializeStaged(staged), expectedLeafId, System.currentTimeMillis()))
+    }
+
+    suspend fun load(conversationId: String): PersistentDraftEntity? = dao.get(conversationId)
+    suspend fun loadStaged(conversationId: String): List<AttachmentEntity> =
+        deserializeStaged(dao.get(conversationId)?.stagedJson ?: "[]")
+    suspend fun clear(conversationId: String) = dao.delete(conversationId)
+    fun observe(conversationId: String): Flow<PersistentDraftEntity?> = dao.observe(conversationId)
+
+    companion object {
+        fun serializeStaged(staged: List<AttachmentEntity>): String =
+            buildJsonArray {
+                staged.forEach { a ->
+                    add(
+                        buildJsonObject {
+                            put("id", JsonPrimitive(a.id))
+                            put("fileName", JsonPrimitive(a.fileName))
+                            put("mimeType", JsonPrimitive(a.mimeType ?: "application/octet-stream"))
+                            put("sizeBytes", JsonPrimitive(a.sizeBytes))
+                            put("localPath", a.localPath?.let { JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
+                            put("isImage", JsonPrimitive(a.isImage))
+                        },
+                    )
+                }
+            }.toString()
+
+        fun deserializeStaged(jsonText: String): List<AttachmentEntity> {
+            return runCatching {
+                Json.parseToJsonElement(jsonText).jsonArray.mapNotNull { el ->
+                    val o = el.jsonObject
+                    val id = o["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                    val name = o["fileName"]?.jsonPrimitive?.content ?: "附件"
+                    val mime = o["mimeType"]?.jsonPrimitive?.content ?: "application/octet-stream"
+                    val size = o["sizeBytes"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                    val pathEl = o["localPath"]?.jsonPrimitive?.content
+                    val localPath = pathEl?.takeIf { it.isNotBlank() && it != "null" && File(it).isFile }
+                    if (pathEl != null && pathEl != "null" && localPath == null) return@mapNotNull null
+                    val isImg = o["isImage"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+                    AttachmentEntity(id = id, conversationId = "", messageId = "", fileId = "restored-$id",
+                        fileName = name, mimeType = mime, sizeBytes = size, localPath = localPath, isImage = isImg,
+                        createdAt = System.currentTimeMillis())
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        private val Json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+    }
+}
+
+class PersistentTaskScheduler(
+    private val db: AppDatabase,
+    private val scope: CoroutineScope,
+    private val executor: suspend (ScheduledTaskEntity) -> TaskRunOutcome,
+    private val stopper: (String) -> Unit = {},
+    private val onWakeRequested: (() -> Unit)? = null,
+) {
+    private val mutex = Mutex()
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val explicitlyStopped = ConcurrentHashMap.newKeySet<String>()
+
+    fun observeAll(): Flow<List<ScheduledTaskEntity>> = db.scheduledTaskDao().observeAll()
+    fun observeByConversation(conversationId: String): Flow<List<ScheduledTaskEntity>> =
+        db.scheduledTaskDao().observeByConversation(conversationId)
+    suspend fun getAll(): List<ScheduledTaskEntity> = db.scheduledTaskDao().getAll()
+    suspend fun get(id: String): ScheduledTaskEntity? = db.scheduledTaskDao().get(id)
+
+    suspend fun enqueue(
+        conversationId: String,
+        draftText: String,
+        title: String,
+        attachmentRefsJson: String = "[]",
+        branchLeafId: String? = null,
+        providerProfileId: String = "deepseek",
+        model: String = "deepseek-flash",
+        permissionMode: String = "ASK",
+        snapshotId: String? = null,
+        toolGroupsJson: String = "[]",
+        initialState: String = ScheduleStates.PENDING_CONFIRM,
+    ): ScheduledTaskEntity {
+        val now = System.currentTimeMillis()
+        val entity = ScheduledTaskEntity(
+            id = UUID.randomUUID().toString(),
+            conversationId = conversationId,
+            snapshotId = snapshotId,
+            state = initialState,
+            title = title.ifBlank { draftText.take(20).ifBlank { "持久化任务" } },
+            draftText = draftText,
+            attachmentRefsJson = attachmentRefsJson,
+            branchLeafId = branchLeafId,
+            providerProfileId = providerProfileId,
+            model = model,
+            permissionMode = permissionMode,
+            lastRunId = null,
+            lastResultNodeId = null,
+            reason = if (initialState == ScheduleStates.PENDING_CONFIRM) "等待用户确认后执行，不会自动扣费" else null,
+            createdAt = now,
+            updatedAt = now,
+            toolGroupsJson = toolGroupsJson,
+        )
+        db.scheduledTaskDao().upsert(entity)
+        onWakeRequested?.invoke()
+        return entity
+    }
+
+    /** Startup / process-restart recovery. NEVER starts model calls automatically. */
+    suspend fun recoverOnStartup(): List<ScheduledTaskEntity> = mutex.withLock {
+        val rows = db.scheduledTaskDao().getAll()
+        val now = System.currentTimeMillis()
+        for (t in rows) {
+            if (t.state != ScheduleStates.RUNNING) continue
+            val run = t.lastRunId?.let { runId -> db.agentRunDao().get(runId) }
+            if (run != null && run.status == RunStatuses.COMPLETED) {
+                val resultNode = db.messageDao().getByConversation(t.conversationId)
+                    .filter { it.runId == run.id && it.role == MessageRoles.ASSISTANT && it.status == "COMPLETED" && decodeToolCalls(it.toolCallsJson).isEmpty() }
+                    .lastOrNull()?.id
+                db.scheduledTaskDao().updateState(
+                    t.id, ScheduleStates.COMPLETED, "恢复检查发现该次运行已完成，直接关联结果，不重跑扣费",
+                    run.id, resultNode ?: t.lastResultNodeId, now,
+                )
+            } else {
+                db.scheduledTaskDao().updateState(
+                    t.id, ScheduleStates.RESULT_REVIEW,
+                    "进程恢复：上次任务未确认结束，已转为结果待核对；绝不自动重复执行未知操作。请核对后手动决定是否重试",
+                    t.lastRunId, t.lastResultNodeId, now,
+                )
+            }
+        }
+        db.scheduledTaskDao().getAll()
+    }
+
+    suspend fun confirmAndRun(taskId: String): Boolean {
+        if (activeJobs[taskId]?.isActive == true) return false
+        val currentState = db.scheduledTaskDao().get(taskId)?.state ?: return false
+        if (currentState !in setOf(ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET, ScheduleStates.INTERRUPTED, ScheduleStates.RESULT_REVIEW)) return false
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val task = mutex.withLock {
+                    val t = db.scheduledTaskDao().get(taskId) ?: return@withLock null
+                    if (t.state !in setOf(
+                            ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET,
+                            ScheduleStates.INTERRUPTED, ScheduleStates.RESULT_REVIEW,
+                        )
+                    ) return@withLock null
+                    explicitlyStopped.remove(taskId)
+                    db.scheduledTaskDao().updateState(taskId, ScheduleStates.RUNNING, "用户确认后正在执行", null, null, System.currentTimeMillis())
+                    t
+                } ?: return@launch
+
+                val outcome = try {
+                    executor(task)
+                } catch (c: CancellationException) {
+                    withContext(NonCancellable) {
+                        if (db.scheduledTaskDao().get(taskId)?.state == ScheduleStates.RUNNING) {
+                            db.scheduledTaskDao().updateState(
+                                taskId, ScheduleStates.INTERRUPTED, "任务已取消/停止，不会自动继续扣费", null, null, System.currentTimeMillis(),
+                            )
+                        }
+                    }
+                    throw c
+                } catch (e: Exception) {
+                    TaskRunOutcome(TaskRunOutcome.RESULT_UNKNOWN, reason = e.message ?: "执行异常，结果待核对")
+                }
+
+                withContext(NonCancellable) {
+                    val cur = db.scheduledTaskDao().get(taskId) ?: return@withContext
+                    if (taskId in explicitlyStopped || cur.state == ScheduleStates.INTERRUPTED) return@withContext
+                    val now = System.currentTimeMillis()
+                    when (outcome.kind) {
+                        TaskRunOutcome.COMPLETED -> db.scheduledTaskDao().updateState(
+                            taskId, ScheduleStates.COMPLETED, outcome.reason ?: "执行完成", outcome.runId ?: cur.lastRunId, outcome.resultNodeId, now,
+                        )
+                        TaskRunOutcome.BUDGET_EXCEEDED -> db.scheduledTaskDao().updateState(
+                            taskId, ScheduleStates.WAITING_BUDGET, outcome.reason ?: "预算不足已暂停，追加预算后手动继续；不会自动切换服务商或自动扣费", outcome.runId ?: cur.lastRunId, outcome.resultNodeId, now,
+                        )
+                        TaskRunOutcome.INTERRUPTED -> db.scheduledTaskDao().updateState(
+                            taskId, ScheduleStates.INTERRUPTED, outcome.reason ?: "已中断，未自动重跑", outcome.runId ?: cur.lastRunId, outcome.resultNodeId, now,
+                        )
+                        else -> db.scheduledTaskDao().updateState(
+                            taskId, ScheduleStates.RESULT_REVIEW, outcome.reason ?: "执行结果未完全确认，已转结果待核对，不自动重跑扣费", outcome.runId ?: cur.lastRunId, outcome.resultNodeId, now,
+                        )
+                    }
+                }
+            } finally {
+                activeJobs.remove(taskId)
+            }
+        }
+        val prev = activeJobs.putIfAbsent(taskId, job)
+        if (prev != null && prev.isActive) {
+            job.cancel()
+            return false
+        }
+        job.start()
+        return true
+    }
+
+    suspend fun stopTask(taskId: String) {
+        explicitlyStopped.add(taskId)
+        val task = db.scheduledTaskDao().get(taskId) ?: return
+        db.scheduledTaskDao().updateState(
+            taskId, ScheduleStates.INTERRUPTED, "已手动停止，不会自动继续扣费", task.lastRunId, task.lastResultNodeId, System.currentTimeMillis(),
+        )
+        runCatching { stopper(task.conversationId) }
+        activeJobs[taskId]?.cancel()
+    }
+
+    suspend fun deleteTask(taskId: String) {
+        activeJobs[taskId]?.cancel()
+        db.scheduledTaskDao().deleteById(taskId)
+    }
+
+    fun isActive(taskId: String): Boolean = activeJobs[taskId]?.isActive == true
+
+    companion object {
+        const val WAKE_JOB_ID = 68061
+
+        fun buildWakeJobInfo(context: Context, minLatencyMs: Long = 8_000L): JobInfo =
+            JobInfo.Builder(WAKE_JOB_ID, ComponentName(context, PersistentTaskJobService::class.java))
+                .setMinimumLatency(minLatencyMs)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
+                .setPersisted(false)
+                .build()
+
+        fun scheduleSystemWakeUp(context: Context, minLatencyMs: Long = 8_000L) {
+            runCatching {
+                val js = context.getSystemService(JobScheduler::class.java)
+                js?.schedule(buildWakeJobInfo(context, minLatencyMs))
+            }
+        }
+    }
+}
+
+object BackgroundWakeCheck {
+    suspend fun run(context: Context, container: com.example.dalyoko.AppContainer): Int {
+        val recovered = container.persistentTaskScheduler.recoverOnStartup()
+        return recovered.count { it.state in ScheduleStates.DISPLAY_STATES }
+    }
+}

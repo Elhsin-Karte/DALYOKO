@@ -637,7 +637,7 @@ private object MarkdownInlineParser {
         }
         val label = text.substring(index + 1, closeBracket)
         val endIndex = closeParen + 1
-        return if (isSafeMarkdownUrl(url)) {
+        return if (isSafeMarkdownUrl(url) || com.example.dalyoko.ui.files.isSafeWorkspaceMarkdownLink(url)) {
             LinkReadResult(LinkReadStatus.VALID, endIndex, label, url)
         } else {
             LinkReadResult(LinkReadStatus.UNSAFE, endIndex)

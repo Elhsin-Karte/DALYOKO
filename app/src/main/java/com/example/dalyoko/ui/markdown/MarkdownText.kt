@@ -328,6 +328,8 @@ private fun MarkdownInlineText(
     val linkColor = MaterialTheme.colorScheme.primary
     val fontSize = style.fontSize.takeIf { it != androidx.compose.ui.unit.TextUnit.Unspecified } ?: 16.sp
     val density = LocalDensity.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     var mathSizes by remember(content) { mutableStateOf(emptyMap<String, MathContentSize>()) }
     val text = remember(
         content,
@@ -335,6 +337,8 @@ private fun MarkdownInlineText(
         inlineCodeColor,
         linkColor,
         lineThrough,
+        context,
+        uriHandler,
     ) {
         buildAnnotatedString {
             content.forEachIndexed { index, inline ->
@@ -366,6 +370,13 @@ private fun MarkdownInlineText(
                                     textDecoration = TextDecoration.Underline,
                                 ),
                             ),
+                            linkInteractionListener = {
+                                if (isSafeMarkdownUrl(inline.url)) {
+                                    runCatching { uriHandler.openUri(inline.url) }
+                                } else {
+                                    com.example.dalyoko.ui.files.WorkspaceFileActions.openWorkspaceLink(context, inline.url)
+                                }
+                            },
                         ),
                     ) { append(inline.text) }
                     is MarkdownInlineMath -> appendInlineContent("math-$index", inline.latex)

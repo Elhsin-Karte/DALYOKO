@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -186,5 +187,205 @@ class AskUserQuestionInstrumentedTest {
         val arr = Json.parseToJsonElement(submitted!!).jsonObject["answers"]!!.jsonArray
         assertEquals("方案B", arr[0].jsonObject["selected"]!!.jsonArray[0].jsonPrimitive.content)
         assertEquals("选B的理由", arr[0].jsonObject["custom"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun askDialogDenyButtonInvokesDenyAndDismiss() {
+        val questions = AskQuestionCodec.parse(sampleArgs)
+        var deniedCount = 0
+        var dismissCount = 0
+        composeRule.setContent {
+            AskUserQuestionDialog(
+                questions = questions,
+                onSubmit = {},
+                onDeny = { deniedCount++ },
+                dismiss = { dismissCount++ },
+            )
+        }
+        composeRule.onNodeWithText("拒绝并跳过").performScrollTo().performClick()
+        assertEquals(1, deniedCount)
+        assertEquals(1, dismissCount)
+    }
+
+    @Test
+    fun denyingQuestionBlocksRepeatPopupsInSameRunAndCompletesQuickly() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val container = AppContainer(context, db)
+            container.recovered.await()
+            val calls = AtomicInteger(0)
+            val seenToolResults = mutableListOf<List<String>>()
+            val provider = fakeProvider { req ->
+                val n = calls.incrementAndGet()
+                if (n == 1) {
+                    ModelResponse("", toolCalls = listOf(ToolCall("call_q1", AskUserQuestionTool.TOOL_NAME, sampleArgs)))
+                } else if (n == 2) {
+                    seenToolResults += listOf(req.messages.last { it.role == AgentRole.TOOL }.content)
+                    ModelResponse("", toolCalls = listOf(ToolCall("call_q2", AskUserQuestionTool.TOOL_NAME, sampleArgs)))
+                } else {
+                    seenToolResults += req.messages.filter { it.role == AgentRole.TOOL }.takeLast(2).map { it.content }
+                    ModelResponse("好的，不再提问，直接给出默认结论。")
+                }
+            }
+            val coordinator = TaskCoordinator(container, scope, { _, _ -> provider }, { "fake" }, { ToolCatalog.tools })
+            val id = newId()
+            val seenPromptIds = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val collector = scope.launch {
+                coordinator.pendingApprovals.collect { list ->
+                    list.forEach { p -> if (p.id !in seenPromptIds) seenPromptIds += p.id }
+                }
+            }
+            try {
+                assertTrue(coordinator.start(planTurn(id, null, emptyList(), emptyList(), "提问演示", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+                val first = withTimeout(5_000) { coordinator.pendingApprovals.first { it.isNotEmpty() }.first() }
+                assertEquals("call_q1", first.call.id)
+                val t0 = System.currentTimeMillis()
+                coordinator.resolveApproval(first.id, ApprovalDecision.DENY)
+                assertEquals("COMPLETED", coordinator.awaitDone(id).outcome)
+                val elapsed = System.currentTimeMillis() - t0
+                assertTrue("deny should finish promptly, took ${elapsed}ms", elapsed < 5_000L)
+                assertEquals("only one prompt must ever be shown after user denies", 1, seenPromptIds.size)
+                assertEquals(3, calls.get())
+                val firstResult = seenToolResults.first().single()
+                assertTrue(firstResult.startsWith("ERROR:"))
+                assertTrue(firstResult.contains("Do NOT call ask_user_question again"))
+                assertEquals(2, seenToolResults.last().size)
+                assertFalse(coordinator.busy(id))
+                assertTrue(coordinator.pendingApprovals.value.isEmpty())
+                assertTrue(coordinator.deferredApprovalIds.value.isEmpty())
+                val toolRows = db.messageDao().getByConversation(id).filter { it.role == MessageRoles.TOOL }
+                assertEquals(setOf("call_q1", "call_q2"), toolRows.map { it.toolCallId }.toSet())
+                val steps = withTimeout(3_000) { db.agentRunDao().observeSteps(first.runId).first() }
+                assertTrue(steps.any { it.detail.contains("本轮不再重复弹卡") || it.title.contains("本轮不再重复弹卡") })
+            } finally {
+                collector.cancel()
+            }
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun deferredQuestionCanBeReopenedDeniedOrStoppedWithoutStuckBusy() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val container = AppContainer(context, db)
+            container.recovered.await()
+            val provider = fakeProvider { req ->
+                if (req.messages.none { it.role == AgentRole.TOOL }) {
+                    ModelResponse("", toolCalls = listOf(ToolCall("c_defer_${newId().take(6)}", AskUserQuestionTool.TOOL_NAME, sampleArgs)))
+                } else {
+                    ModelResponse("已收到跳过，直接结束。")
+                }
+            }
+            val coordinator = TaskCoordinator(container, scope, { _, _ -> provider }, { "fake" }, { ToolCatalog.tools })
+
+            val id1 = newId()
+            assertTrue(coordinator.start(planTurn(id1, null, emptyList(), emptyList(), "提问1", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+            val p1 = withTimeout(5_000) { coordinator.pendingApprovals.first { it.isNotEmpty() }.first() }
+            coordinator.deferApproval(p1.id)
+            assertTrue(p1.id in coordinator.deferredApprovalIds.value)
+            assertTrue(coordinator.pendingApprovals.value.any { it.id == p1.id })
+            assertTrue(coordinator.busy(id1))
+            coordinator.reopenApproval(p1.id)
+            assertFalse(p1.id in coordinator.deferredApprovalIds.value)
+            coordinator.deferApproval(p1.id)
+            coordinator.resolveApproval(p1.id, ApprovalDecision.DENY)
+            assertFalse(p1.id in coordinator.deferredApprovalIds.value)
+            assertEquals("COMPLETED", coordinator.awaitDone(id1).outcome)
+            withTimeout(5_000) { coordinator.pendingApprovals.first { it.isEmpty() } }
+            assertTrue(coordinator.deferredApprovalIds.value.isEmpty())
+
+            val id2 = newId()
+            assertTrue(coordinator.start(planTurn(id2, null, emptyList(), emptyList(), "提问2", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+            val p2 = withTimeout(5_000) { coordinator.pendingApprovals.first { list -> list.any { it.runId != p1.runId } }.first { it.runId != p1.runId } }
+            coordinator.deferApproval(p2.id)
+            assertTrue(p2.id in coordinator.deferredApprovalIds.value)
+            val t0 = System.currentTimeMillis()
+            coordinator.stop(id2)
+            withTimeout(5_000) { coordinator.tasks.first { it[id2]?.running == false } }
+            withTimeout(5_000) { coordinator.pendingApprovals.first { list -> list.none { it.id == p2.id } } }
+            assertTrue("stop must cancel promptly", System.currentTimeMillis() - t0 < 5_000L)
+            assertFalse(coordinator.busy(id2))
+            assertFalse(p2.id in coordinator.deferredApprovalIds.value)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun steerWhileQuestionWaitingSkipsCardAndInjectsUserTextBeforeNextModelCall() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val container = AppContainer(context, db)
+            container.recovered.await()
+            val calls = AtomicInteger(0)
+            val seenUserSteer = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            val provider = fakeProvider { req ->
+                if (calls.incrementAndGet() == 1) {
+                    ModelResponse("", toolCalls = listOf(ToolCall("call_sq", AskUserQuestionTool.TOOL_NAME, sampleArgs)))
+                } else {
+                    seenUserSteer.set(req.messages.lastOrNull { it.role == AgentRole.USER && it.content.contains("直接帮我写结论") }?.content)
+                    val toolResult = req.messages.first { it.role == AgentRole.TOOL && it.toolCallId == "call_sq" }.content
+                    assertTrue(toolResult.startsWith("ERROR:"))
+                    ModelResponse("好的，按你的要求直接给结论。")
+                }
+            }
+            val coordinator = TaskCoordinator(container, scope, { _, _ -> provider }, { "fake" }, { ToolCatalog.tools })
+            val id = newId()
+            assertTrue(coordinator.start(planTurn(id, null, emptyList(), emptyList(), "提问演示", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+            val prompt = withTimeout(5_000) { coordinator.pendingApprovals.first { it.isNotEmpty() }.first() }
+            assertTrue(coordinator.hasPendingApproval(id))
+            assertTrue(coordinator.steer(id, "别问了，直接帮我写结论：选方案B"))
+            assertEquals("COMPLETED", coordinator.awaitDone(id).outcome)
+            assertEquals("别问了，直接帮我写结论：选方案B", seenUserSteer.get())
+            assertFalse(coordinator.hasPendingApproval(id))
+            assertTrue(coordinator.pendingApprovals.value.isEmpty())
+            assertTrue(coordinator.deferredApprovalIds.value.isEmpty())
+            val rows = db.messageDao().getByConversation(id)
+            val toolIdx = rows.indexOfFirst { it.role == MessageRoles.TOOL && it.toolCallId == "call_sq" }
+            val steerIdx = rows.indexOfFirst { it.role == MessageRoles.USER && it.content.contains("别问了，直接帮我写结论") }
+            assertTrue(toolIdx >= 0 && steerIdx > toolIdx)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun steerWhileWriteApprovalWaitingDeniesWriteWithoutExecutingFile() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rel = "steer-deny-never-${newId().take(8)}.txt"
+        try {
+            val container = AppContainer(context, db)
+            container.recovered.await()
+            val calls = AtomicInteger(0)
+            val provider = fakeProvider { req ->
+                if (calls.incrementAndGet() == 1) {
+                    ModelResponse("", toolCalls = listOf(ToolCall("w1", "files_write", """{"path":"$rel","content":"SHOULD_NEVER_BE_WRITTEN"}""")))
+                } else {
+                    assertTrue(req.messages.first { it.role == AgentRole.TOOL }.content.startsWith("ERROR:"))
+                    ModelResponse("好的，不写入文件，改为口头说明。")
+                }
+            }
+            val coordinator = TaskCoordinator(container, scope, { _, _ -> provider }, { "fake" }, { listOf(FileWriteTool()) })
+            val id = newId()
+            assertTrue(coordinator.start(planTurn(id, null, emptyList(), emptyList(), "写文件测试", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+            withTimeout(5_000) { coordinator.pendingApprovals.first { it.isNotEmpty() } }
+            assertTrue(coordinator.steer(id, "别写文件了，口头说明就行"))
+            assertEquals("COMPLETED", coordinator.awaitDone(id).outcome)
+            assertEquals(null, WorkspaceFiles.appWorkspace().readBytesIfExists(rel))
+            assertEquals(2, calls.get())
+        } finally {
+            scope.cancel()
+            db.close()
+            runCatching { WorkspaceFiles.appWorkspace().deleteFile(rel) }
+        }
     }
 }

@@ -33,6 +33,9 @@ data class TurnPlan(
     val providerProfileId: String = DEEPSEEK_PROFILE_ID,
     val sendSnapshotId: String? = null,
     val editMessageId: String? = null,
+    val toolWhitelist: Set<String>? = null,
+    val budgetPoolKey: String? = null,
+    val customWorkspaceRoot: String? = null,
 ) {
     val user get() = path.last()
     val selected: List<MessageEntity> = historyLimit?.let { limit ->

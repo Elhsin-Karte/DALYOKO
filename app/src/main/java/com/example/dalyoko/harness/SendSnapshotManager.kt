@@ -75,6 +75,7 @@ class SendSnapshotManager(private val container: AppContainer) {
     ): SendSnapshotEntity = withContext(Dispatchers.IO) {
         val existing = db.sendSnapshotDao().get(id) ?: return@withContext createFromPlan(plan)
         val fresh = createFromPlan(plan, SendSnapshotStatuses.PREPARED)
+        if (fresh.id != id) db.sendSnapshotDao().delete(fresh.id)
         val merged = fresh.copy(
             id = id,
             createdAt = existing.createdAt,
@@ -227,7 +228,7 @@ class SendSnapshotManager(private val container: AppContainer) {
         val snap = db.sendSnapshotDao().get(id)
         if (snap == null || snap.status != SendSnapshotStatuses.ADMITTED) {
             db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "发送快照未处于已准入状态，已阻止绕过复核执行", now())
-            throw IllegalStateException("发送未通过准入复核，请回到确认卡重新确认发送")
+            throw IllegalStateException("发送快照未通过准入校验，已阻止发送（请检查后重试）")
         }
         if (plan.providerProfileId != snap.providerProfileId ||
             plan.preferredModel != snap.model ||

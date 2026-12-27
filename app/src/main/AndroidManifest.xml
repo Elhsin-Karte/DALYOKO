@@ -2,6 +2,26 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Package visibility for launching user apps, sharing text to notes/messengers, and setting alarms.
+         No QUERY_ALL_PACKAGES and no exact-alarm or accessibility permissions are requested. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
+        <package android:name="com.tencent.mm" />
+        <package android:name="tv.danmaku.bili" />
+        <package android:name="com.twitter.android" />
+        <package android:name="com.tencent.mobileqq" />
+    </queries>
+
     <application
         android:name=".DalyokoApplication"
         android:allowBackup="false"
@@ -19,6 +39,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".harness.PersistentTaskJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
 
         <!-- Exposes only filesDir/workspace so FilesScreen can share workspace files. -->
         <provider

@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Only the sandboxed app workspace is exposed through FileProvider. -->
+    <!-- Only the sandboxed real and demo workspaces are exposed through FileProvider. -->
     <files-path
         name="workspace"
         path="workspace/" />
+    <files-path
+        name="demo_workspace"
+        path="demo-workspace/" />
+    <cache-path
+        name="doc_exports"
+        path="doc-exports/" />
+    <files-path name="trial_results" path="trial-results/" />
 </paths>

@@ -101,6 +101,7 @@ fun FilesScreen(
 
     var preview by remember { mutableStateOf<WorkspacePreview?>(null) }
     var previewPath by remember { mutableStateOf<String?>(null) }
+    var openWithDialogPath by remember { mutableStateOf<String?>(null) }
     var previewName by remember { mutableStateOf("") }
     var previewError by remember { mutableStateOf<String?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
@@ -400,6 +401,7 @@ fun FilesScreen(
                                 },
                                 onShare = { shareFile(entry.relativePath, entry.name) },
                                 onExport = { requestExport(entry.relativePath, entry.name) },
+                                onOpenWith = { openWithDialogPath = entry.relativePath },
                             )
                         }
                         if (listingTruncated) {
@@ -437,6 +439,10 @@ fun FilesScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val fullPath = runCatching {
+                        WorkspaceFiles.appWorkspace().resolve(shownPreviewPath).absolutePath
+                    }.getOrDefault(shownPreviewPath)
+                    Text("完整路径：$fullPath", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     when {
                         previewLoading -> Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -483,8 +489,16 @@ fun FilesScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { shareFile(shownPreviewPath, previewName) }) {
-                    Text("分享")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { WorkspaceFileActions.open(context, shownPreviewPath) }) {
+                        Text("打开")
+                    }
+                    TextButton(onClick = { val p = shownPreviewPath; closePreview(); openWithDialogPath = p }) {
+                        Text("打开方式")
+                    }
+                    TextButton(onClick = { shareFile(shownPreviewPath, previewName) }) {
+                        Text("分享")
+                    }
                 }
             },
             dismissButton = {
@@ -499,6 +513,9 @@ fun FilesScreen(
             },
         )
     }
+    openWithDialogPath?.let { target ->
+        WorkspaceOpenWithDialog(relativePath = target, preferDemo = false, onDismiss = { openWithDialogPath = null })
+    }
 }
 
 @Composable
@@ -507,6 +524,7 @@ private fun WorkspaceFileRow(
     onOpen: () -> Unit,
     onShare: () -> Unit,
     onExport: () -> Unit,
+    onOpenWith: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -550,6 +568,9 @@ private fun WorkspaceFileRow(
             )
         }
         if (!entry.isDirectory) {
+            IconButton(onClick = onOpenWith) {
+                Icon(Icons.Outlined.FileOpen, contentDescription = "打开方式 ${entry.name}")
+            }
             IconButton(onClick = onShare) {
                 Icon(Icons.Outlined.Share, contentDescription = "分享 ${entry.name}")
             }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +42,29 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(AndroidJUnit4::class)
 class SendSnapshotInstrumentedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun readOrderedUserContents(db: AppDatabase, conversationId: String): List<String> {
+        val out = mutableListOf<String>()
+        db.query("SELECT content FROM messages WHERE conversationId = ? AND role = 'USER' ORDER BY createdAt ASC, id ASC", arrayOf(conversationId)).use { c ->
+            while (c.moveToNext()) out += c.getString(0)
+        }
+        return out
+    }
+
+    private fun readSnapshots(db: AppDatabase, conversationId: String): List<Map<String, String?>> {
+        val out = mutableListOf<Map<String, String?>>()
+        db.query("SELECT * FROM send_snapshots WHERE conversationId = ? ORDER BY createdAt ASC", arrayOf(conversationId)).use { c ->
+            while (c.moveToNext()) {
+                out += mapOf(
+                    "providerLabel" to c.getString(c.getColumnIndexOrThrow("providerLabel")),
+                    "endpointHost" to c.getString(c.getColumnIndexOrThrow("endpointHost")),
+                    "status" to c.getString(c.getColumnIndexOrThrow("status")),
+                    "attachmentManifestJson" to c.getString(c.getColumnIndexOrThrow("attachmentManifestJson")),
+                )
+            }
+        }
+        return out
+    }
 
     private fun fakeProvider(f: suspend (ModelRequest) -> ModelResponse) = object : ModelProvider {
         override suspend fun complete(request: ModelRequest, onDelta: suspend (ModelStreamDelta) -> Unit): ModelResponse = f(request)
@@ -362,7 +386,7 @@ class SendSnapshotInstrumentedTest {
     }
 
     @Test
-    fun chatViewModelNormalAndInterruptSendsBothRequireReviewConfirmationInDemo() = runBlocking {
+    fun chatViewModelNormalAndInterruptSendsSendDirectlyWithoutConfirmationDialogInDemo() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         var container: AppContainer? = null
         var stagedFile: File? = null
@@ -379,62 +403,64 @@ class SendSnapshotInstrumentedTest {
             val cid = newId()
             val vm = ChatViewModel(c, cid, fresh = true)
             try {
-                vm.draft.value = "演示普通发送复核"
+                vm.draft.value = "演示普通发送免确认直发"
                 vm.prepare()
-                withTimeout(10_000) {
-                    while (vm.review.value == null && vm.localError.value == null) delay(50)
-                }
-                assertNull(vm.localError.value)
-                val firstReview = vm.review.value!!
-                assertEquals("DeepSeek", firstReview.snapshot.providerLabel)
-                assertEquals("api.deepseek.com", firstReview.snapshot.endpointHost)
-                assertTrue(db.messageDao().getByConversation(cid).isEmpty())
-
-                vm.submit(firstReview.plan)
                 withTimeout(20_000) {
-                    while (c.taskCoordinator.busy(cid) || vm.review.value != null || db.messageDao().getByConversation(cid).none { it.role == MessageRoles.ASSISTANT }) {
-                        delay(80)
-                    }
+                    while (vm.busy.value || c.taskCoordinator.busy(cid) || db.messageDao().getByConversation(cid)
+                        .none { it.role == MessageRoles.ASSISTANT && it.status == "COMPLETED" }
+                    ) delay(80)
                 }
                 assertNull(vm.localError.value)
                 assertEquals(1, db.messageDao().getByConversation(cid).count { it.role == MessageRoles.USER })
+                assertEquals("", vm.draft.value)
+                val firstSnaps = readSnapshots(db, cid)
+                assertEquals(1, firstSnaps.size)
+                assertEquals("DeepSeek", firstSnaps[0]["providerLabel"])
+                assertEquals("api.deepseek.com", firstSnaps[0]["endpointHost"])
+                assertEquals(SendSnapshotStatuses.CONSUMED, firstSnaps[0]["status"])
 
-                withTimeout(10_000) {
-                    while (db.messageDao().getByConversation(cid).none { it.role == MessageRoles.ASSISTANT && it.status == "COMPLETED" }) delay(80)
-                }
-                // Start a long offline turn then interrupt with attachment; nothing commits before review confirm.
                 vm.draft.value = "演示工具扫描触发长任务"
                 vm.prepare()
-                withTimeout(10_000) { while (vm.review.value == null) delay(50) }
-                vm.submit(vm.review.value!!.plan)
-                withTimeout(10_000) {
+                val startedSecond = withTimeoutOrNull(10_000) {
                     while (!c.taskCoordinator.busy(cid) ||
                         db.messageDao().getByConversation(cid).count { it.role == MessageRoles.USER } < 2) delay(30)
+                    true
+                }
+                if (startedSecond != true) {
+                    val dump = db.messageDao().getByConversation(cid).map { "${it.role}:${it.content.take(30)}:${it.status}" }
+                    org.junit.Assert.fail("second send did not start; localError=${vm.localError.value}; vmBusy=${vm.busy.value}; coordinatorBusy=${c.taskCoordinator.busy(cid)}; msgs=$dump")
                 }
 
                 vm.draft.value = "打断后的合成问题"
-                val f = File(c.context.cacheDir, "drafts/interrupt-${UUID.randomUUID()}.txt").apply { writeText("interrupt attachment") }
+                val f = File(c.context.cacheDir, "drafts/interrupt-${UUID.randomUUID()}.txt").apply { parentFile?.mkdirs(); writeText("interrupt attachment") }
                 stagedFile = f
                 vm.staged.value = listOf(
                     AttachmentEntity("st-${UUID.randomUUID()}", cid, "", "local-f", "打断附件.txt", "text/plain",
                         f.length(), f.absolutePath, isImage = false, createdAt = System.currentTimeMillis()),
                 )
                 vm.interruptAndSendDraft()
-                withTimeout(10_000) { while (vm.review.value == null) delay(50) }
-                assertEquals(2, db.messageDao().getByConversation(cid).count { it.role == MessageRoles.USER })
-                assertTrue(vm.review.value!!.snapshot.attachmentManifestJson.contains("打断附件.txt"))
-
-                val secondReview = vm.review.value!!
-                vm.submit(secondReview.plan)
-                withTimeout(25_000) {
-                    while (c.taskCoordinator.busy(cid) || vm.review.value != null ||
-                        db.messageDao().getByConversation(cid).count { it.role == MessageRoles.USER } < 3) {
-                        delay(100)
-                    }
+                val completed = withTimeoutOrNull(25_000) {
+                    while ("打断后的合成问题" !in readOrderedUserContents(db, cid) ||
+                        db.messageDao().getByConversation(cid).count { it.role == MessageRoles.USER } < 3 ||
+                        c.taskCoordinator.busy(cid)
+                    ) delay(80)
+                    true
                 }
+                if (completed != true) {
+                    val dump = db.messageDao().getByConversation(cid).map { "${it.role}:${it.content.take(30)}:${it.status}:p=${it.parentId?.take(6)}:id=${it.id.take(6)}" }
+                    val runs = c.database.agentRunDao().observeAll().first()
+                    org.junit.Assert.fail("interrupt send did not finish; localError=${vm.localError.value}; busy=${c.taskCoordinator.busy(cid)}; vmBusy=${vm.busy.value}; runs=$runs; msgs=$dump")
+                }
+                delay(300)
                 assertNull(vm.localError.value)
-                val users = db.messageDao().getByConversation(cid).filter { it.role == MessageRoles.USER }
-                assertEquals("打断后的合成问题", users.last().content)
+                val orderedContents = readOrderedUserContents(db, cid)
+                assertEquals(
+                    "user rows dump: " + db.messageDao().getByConversation(cid).map { "${it.role}:${it.content.take(24)}:${it.status}" },
+                    "打断后的合成问题",
+                    orderedContents.lastOrNull(),
+                )
+                val snaps = readSnapshots(db, cid)
+                assertTrue(snaps.any { it["attachmentManifestJson"]?.contains("打断附件.txt") == true })
             } finally {
                 vm.viewModelScope.cancel()
             }

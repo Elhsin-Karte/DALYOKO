@@ -16,6 +16,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,6 +41,8 @@ class BudgetGate(
     private val dayKeyProvider: () -> String = { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis())) },
 ) {
     private val mutex = Mutex()
+    private val _budgetBlocks = MutableSharedFlow<BudgetExceededException>(extraBufferCapacity = 16)
+    val budgetBlocks: SharedFlow<BudgetExceededException> = _budgetBlocks.asSharedFlow()
 
     private fun targetDefaultMaxTokens(requested: Int, thinkingBudgetTokens: Int, limits: BudgetLimits): Int {
         val cap = if (thinkingBudgetTokens > 0) thinkingBudgetTokens + limits.maxOutputTokens else limits.maxOutputTokens
@@ -186,12 +191,17 @@ class BudgetGate(
         hasUnboundedInput: Boolean = false,
         block: suspend (AttemptPermit) -> AttemptResult<T>,
     ): T {
-        val permit = mutex.withLock {
-            reservePermit(
-                baseUrl, host, providerType, model, messages, tools,
-                defaultMaxTokens, minOutputTokens, thinkingBudgetTokens,
-                logicalRequestId, parentAttemptId, kindOverride, hasUnboundedInput,
-            )
+        val permit = try {
+            mutex.withLock {
+                reservePermit(
+                    baseUrl, host, providerType, model, messages, tools,
+                    defaultMaxTokens, minOutputTokens, thinkingBudgetTokens,
+                    logicalRequestId, parentAttemptId, kindOverride, hasUnboundedInput,
+                )
+            }
+        } catch (e: BudgetExceededException) {
+            _budgetBlocks.tryEmit(e)
+            throw e
         }
         try {
             val outcome = block(permit)
@@ -371,6 +381,10 @@ class BudgetGate(
             return
         }
         val usage = UsageParser.parse(usageJson)
+        if (usage == null) {
+            markPendingLocked(entry.attemptId)
+            return
+        }
         val rule = permit.rule
         if (rule != null && usage != null) {
             val cny = PriceCalculator.cnyMicros(rule, usage)

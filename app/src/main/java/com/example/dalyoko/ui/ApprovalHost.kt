@@ -23,9 +23,9 @@ import kotlinx.serialization.json.*
 @Composable
 fun ApprovalHost(container: AppContainer) {
     val pending by container.taskCoordinator.pendingApprovals.collectAsStateWithLifecycle()
-    var deferred by remember { mutableStateOf(emptySet<String>()) }
+    val deferred by container.taskCoordinator.deferredApprovalIds.collectAsStateWithLifecycle()
     pending.firstOrNull { it.id !in deferred }?.let { request ->
-        key(request.id) { ApprovalDialog(container, request) { deferred = deferred + request.id } }
+        key(request.id) { ApprovalDialog(container, request) { container.taskCoordinator.deferApproval(request.id) } }
     }
 }
 
@@ -88,6 +88,17 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
             request.site?.let { Text("目标：$it") }
             if (request.spec.risk == ToolRisk.EXECUTE) Text("命令拥有应用自身的权限，可能访问工作区外的应用数据。", color = MaterialTheme.colorScheme.error)
             if (request.overwrites) Text("原文件内容会被替换；下方红绿 Diff 为本次真实改动预览。", color = MaterialTheme.colorScheme.error)
+            if (request.spec.risk == ToolRisk.DEVICE) {
+                val summary = remember(request.id) { DeviceActionPlanner.summaryFor(request.spec.name, request.call.argumentsJson) }
+                if (summary != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(summary, Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
 
             val preview = editPreview
             if (preview != null && preview.error == null) {
@@ -202,6 +213,11 @@ fun AskUserQuestionDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("拒绝并跳过") }
+                Text(
+                    "点「稍后回答」或外部收起后，可在输入框上方「待你处理」横幅随时去回答或一键拒绝跳过。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
         confirmButton = {},
