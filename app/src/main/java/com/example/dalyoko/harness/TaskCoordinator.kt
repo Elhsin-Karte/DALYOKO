@@ -136,8 +136,8 @@ class TaskCoordinator(
             val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
             deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
-            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
             jobs.remove(id, job)
+            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
         }
         return job.start()
     }

@@ -87,6 +87,10 @@ fun DeviceHubScreen(
     var msgRecipient by remember { mutableStateOf("Allen") }
     var msgText by remember { mutableStateOf("明天下午三点老地方见，方便吗？") }
 
+    // 5. Dial & SMS draft
+    var phoneInput by remember { mutableStateOf("13800138000") }
+    var smsDraftInput by remember { mutableStateOf("我 15:00 出发去医院复诊，大概 15:30 到，别担心。") }
+
     suspend fun refreshNotes() {
         recentNotes = bridge.listLocalNotes(5)
     }
@@ -178,9 +182,17 @@ fun DeviceHubScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        val shown = installedApps.filter {
+                        val matched = installedApps.filter {
                             appSearch.isBlank() || it.first.contains(appSearch, true) || it.second.contains(appSearch, true)
-                        }.take(12)
+                        }
+                        val shown = matched.take(if (appSearch.isBlank()) 5 else 20)
+                        if (matched.size > shown.size) {
+                            Text(
+                                "还有 ${matched.size - shown.size} 个匹配应用，输入上方关键词可精确筛选（共 ${installedApps.size} 个已安装应用）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (shown.isEmpty()) {
                             Text("未找到匹配应用（可输入名称直接点上方「打开输入的应用」）", style = MaterialTheme.typography.labelSmall)
                         }
@@ -302,6 +314,9 @@ fun DeviceHubScreen(
                                     noteContent = SampleTexts.TENG_WANG_GE_XU
                                 },
                             ) { Text("填入《滕王阁序》全文") }
+                            SampleTexts.NOTE_TEMPLATES.forEach { (label, t, body) ->
+                                OutlinedButton(onClick = { noteTitle = t; noteContent = body }) { Text(label) }
+                            }
                         }
                         Button(
                             onClick = {
@@ -421,6 +436,50 @@ fun DeviceHubScreen(
                     }
                 }
             }
+
+            // Section 5: Dial & SMS ghostwriting
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("5. 简单拨号与消息代写（只代填，不代按发送）", fontWeight = FontWeight.SemiBold)
+                        OutlinedTextField(
+                            value = phoneInput,
+                            onValueChange = { phoneInput = it },
+                            label = { Text("电话号码（仅填号/代填收件人，绝不自动拨号）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = { runOp { bridge.openDial(phoneInput) } },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("拨号填号（不自动拨打）") }
+                        OutlinedTextField(
+                            value = smsDraftInput,
+                            onValueChange = { smsDraftInput = it },
+                            label = { Text("短信代写内容") },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val n = phoneInput; val t = smsDraftInput
+                                runOp {
+                                    bridge.composeSms(DeviceActionPlanner.parseSmsDraft(smsJson(n, t)))
+                                }
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("短信代写并填入短信 App") }
+                        Text(
+                            "说明：拨号使用系统 ACTION_DIAL 打开拨号器并填好号码；短信使用 ACTION_SENDTO 把收件人和正文填进短信 App。最后「拨打」或「发送」始终由你亲手点。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             }
         }
     }
@@ -449,4 +508,9 @@ private fun msgJson(app: String, text: String, recipient: String, mode: String):
     put("text", text)
     put("recipient", recipient)
     put("mode", mode)
+}.toString()
+
+private fun smsJson(number: String, text: String): String = buildJsonObject {
+    put("number", number)
+    put("text", text)
 }.toString()

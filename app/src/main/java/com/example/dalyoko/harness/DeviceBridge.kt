@@ -5,7 +5,7 @@ import android.content.ClipboardManager
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import java.io.File
@@ -133,12 +133,12 @@ open class DeviceBridge(
         val cleanPath = path?.trim()?.takeIf { it.isNotEmpty() }
 
         if (cleanPath != null && (cleanPath.startsWith("https://") || cleanPath.startsWith("http://"))) {
-            val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(cleanPath)).setPackage(resolved.packageName)
+            val targeted = Intent(Intent.ACTION_VIEW, cleanPath.toUri()).setPackage(resolved.packageName)
             if (canResolve(targeted)) {
                 launchOnMain(targeted)
                 return "已在 ${resolved.label} 中打开链接：$cleanPath"
             }
-            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(cleanPath))
+            val fallback = Intent(Intent.ACTION_VIEW, cleanPath.toUri())
             if (canResolve(fallback)) {
                 launchOnMain(fallback)
                 return "已打开链接 $cleanPath（由系统选择可用应用）"
@@ -149,8 +149,8 @@ open class DeviceBridge(
             (cleanPath.contains("message", ignoreCase = true) || "私信" in cleanPath || "聊天" in cleanPath)
         if (wantsMessages) {
             val candidates = listOf(
-                Intent(Intent.ACTION_VIEW, Uri.parse("twitter://messages")).setPackage(resolved.packageName),
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://x.com/messages")).setPackage(resolved.packageName),
+                Intent(Intent.ACTION_VIEW, "twitter://messages".toUri()).setPackage(resolved.packageName),
+                Intent(Intent.ACTION_VIEW, "https://x.com/messages".toUri()).setPackage(resolved.packageName),
             )
             for (candidate in candidates) {
                 if (!canResolve(candidate)) continue
@@ -268,6 +268,32 @@ open class DeviceBridge(
             sharedExternally = true,
             message = "$how，标题与正文已填入。若个别备忘录 App 未自动填入正文，正文已复制到剪贴板，长按粘贴即可。\n注意：请在备忘录页面确认保存（部分应用会自动保存草稿）。\n本地备份：${file.absolutePath}",
         )
+    }
+
+    open suspend fun openDial(numberRaw: String): String {
+        val clean = DeviceActionPlanner.cleanPhoneNumber(numberRaw) ?: throw IllegalArgumentException("电话号码不能为空")
+        val intent = Intent(Intent.ACTION_DIAL, "tel:$clean".toUri())
+        launchOnMain(intent)
+        return "已打开拨号界面并填入号码 $clean（未自动拨出，请核对后亲手点绿色拨号键）"
+    }
+
+    open suspend fun composeSms(request: SmsDraftRequest): String {
+        copyToClipboard("sms_body", request.text)
+        val address = request.number.orEmpty()
+        if (request.number != null) {
+            val smsIntent = Intent(Intent.ACTION_SENDTO, "smsto:$address".toUri())
+                .putExtra("sms_body", request.text)
+            if (canResolve(smsIntent) && tryLaunch(smsIntent)) {
+                return "已打开短信编辑页（收件人 $address），代写文案已填入并备份到剪贴板。请核对后亲手点「发送」（未自动发送）。"
+            }
+        }
+        val fallback = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, "短信代写")
+            .putExtra(Intent.EXTRA_TEXT, request.text)
+        val chooser = Intent.createChooser(fallback, if (request.number != null) "未找到直接短信入口，选择发送方式" else "选择发送方式")
+        launchOnMain(chooser)
+        return "代写文案已复制到剪贴板并打开系统分享/发送面板（${if (request.number != null) "本机未直接打开针对该号码的短信页" else "未指定收件人号码"}）。最后发送由你确认，不会自动发出。"
     }
 
     open suspend fun composeMessage(request: ComposeMessageRequest): String {

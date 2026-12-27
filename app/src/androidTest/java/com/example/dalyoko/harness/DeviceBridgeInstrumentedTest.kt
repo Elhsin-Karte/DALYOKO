@@ -17,9 +17,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.dalyoko.AppContainer
 import com.example.dalyoko.data.local.AppDatabase
+import com.example.dalyoko.data.local.MessageRoles
 import com.example.dalyoko.ui.device.DeviceHubScreen
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -251,6 +255,100 @@ class DeviceBridgeInstrumentedTest {
         } finally {
             dir.deleteRecursively()
             db.close()
+        }
+    }
+
+    @Test
+    fun dialAndSmsIntentsNeverAutoCallOrAutoSendAndCleartextPolicyScoped() = runBlocking {
+        val dir = tempMemoDir()
+        try {
+            val recorded = mutableListOf<Intent>()
+            val bridge = makeBridge(dir, recorded, canResolveFn = { it.action == Intent.ACTION_SENDTO })
+            val dialMsg = bridge.openDial("138-0013-8000")
+            assertTrue(dialMsg.contains("未自动拨出"))
+            assertEquals(Intent.ACTION_DIAL, recorded.last().action)
+            assertEquals("tel:13800138000", recorded.last().data.toString())
+
+            val smsMsg = bridge.composeSms(SmsDraftRequest("13800138000", "复诊文案已写好"))
+            assertTrue(smsMsg.contains("未自动发送"))
+            assertEquals(Intent.ACTION_SENDTO, recorded.last().action)
+            assertEquals("smsto:13800138000", recorded.last().data.toString())
+            assertEquals("复诊文案已写好", recorded.last().getStringExtra("sms_body"))
+            assertEquals("复诊文案已写好", clipboardText())
+
+            val fallbackBridge = makeBridge(dir, recorded, canResolveFn = { false })
+            fallbackBridge.composeSms(SmsDraftRequest("13800138000", "备用渠道文案"))
+            assertEquals(Intent.ACTION_CHOOSER, recorded.last().action)
+            assertEquals("备用渠道文案", clipboardText())
+
+            val policy = android.security.NetworkSecurityPolicy.getInstance()
+            assertTrue(policy.isCleartextTrafficPermitted("127.0.0.1"))
+            assertTrue(policy.isCleartextTrafficPermitted("10.0.2.2"))
+            assertFalse(policy.isCleartextTrafficPermitted("192.168.1.100"))
+            assertFalse(policy.isCleartextTrafficPermitted("api.deepseek.com"))
+            assertEquals(
+                android.content.pm.PackageManager.PERMISSION_GRANTED,
+                context.packageManager.checkPermission("com.android.alarm.permission.SET_ALARM", context.packageName),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deviceToolsExecuteThroughRealCoordinatorAfterExplicitApproval() = runBlocking {
+        val dir = tempMemoDir()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        try {
+            val appContainer = AppContainer(context, db)
+            appContainer.recovered.await()
+            val recorded = mutableListOf<Intent>()
+            val bridge = makeBridge(dir, recorded, canResolveFn = { true })
+            val tools = listOf(
+                DeviceDialTool { bridge },
+                DeviceComposeSmsTool { bridge },
+                DeviceOpenAppTool { bridge },
+            )
+            val turn = java.util.concurrent.atomic.AtomicInteger(0)
+            val provider = object : ModelProvider {
+                override suspend fun complete(request: ModelRequest, onDelta: suspend (ModelStreamDelta) -> Unit): ModelResponse =
+                    when (turn.incrementAndGet()) {
+                        1 -> ModelResponse("", toolCalls = listOf(ToolCall("tc_dial", DeviceDialTool.TOOL_NAME, """{"number":"13800138000"}""")))
+                        2 -> ModelResponse("", toolCalls = listOf(ToolCall("tc_sms", DeviceComposeSmsTool.TOOL_NAME, """{"number":"13800138000","text":"代写短信正文"}""")))
+                        3 -> ModelResponse("", toolCalls = listOf(ToolCall("tc_open", DeviceOpenAppTool.TOOL_NAME, """{"app":"bilibili"}""")))
+                        else -> ModelResponse("三项设备动作均已执行完成")
+                    }
+            }
+            val coordinator = TaskCoordinator(appContainer, scope, { _, _ -> provider }, { "fake" }, { tools })
+            val convId = newId()
+            assertTrue(coordinator.start(planTurn(convId, null, emptyList(), emptyList(), "依次拨号填号、代写短信、打开B站", emptyList(), "mock", "auto", true, permissionMode = AgentPermissionMode.ASK)))
+            val seenApprovals = mutableListOf<String>()
+            val deadline = System.currentTimeMillis() + 15_000
+            while (coordinator.busy(convId) && System.currentTimeMillis() < deadline) {
+                for (req in coordinator.pendingApprovals.value) {
+                    if (req.id !in seenApprovals) {
+                        seenApprovals += req.id
+                        coordinator.resolveApproval(req.id, com.example.dalyoko.data.local.ApprovalDecision.ALLOW_ONCE)
+                    }
+                }
+                kotlinx.coroutines.delay(40)
+            }
+            while (coordinator.busy(convId)) kotlinx.coroutines.delay(20)
+            assertEquals(3, seenApprovals.size)
+            val actions = recorded.map { it.action }
+            assertTrue(Intent.ACTION_DIAL in actions)
+            assertTrue(Intent.ACTION_SENDTO in actions)
+            assertTrue(Intent.ACTION_MAIN in actions)
+            assertTrue(recorded.none { it.action == "android.intent.action.CALL" })
+            val toolRows = db.messageDao().getByConversation(convId).filter { it.role == MessageRoles.TOOL }
+            assertEquals(3, toolRows.size)
+            assertTrue(toolRows.all { !it.content.startsWith("ERROR:") })
+            assertEquals(setOf("tc_dial", "tc_sms", "tc_open"), toolRows.map { it.toolCallId }.toSet())
+        } finally {
+            scope.cancel()
+            db.close()
+            dir.deleteRecursively()
         }
     }
 

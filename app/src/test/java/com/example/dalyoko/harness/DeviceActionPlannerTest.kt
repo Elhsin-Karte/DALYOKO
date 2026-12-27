@@ -94,6 +94,7 @@ class DeviceActionPlannerTest {
     fun newDeviceToolsHaveDeviceRiskAndNeverAutoApprove() {
         val tools = listOf(
             DeviceOpenAppTool(), DeviceSetReminderTool(), DeviceSaveNoteTool(), DeviceComposeMessageTool(),
+            DeviceDialTool(), DeviceComposeSmsTool(),
         )
         val auto = ExecutionPolicy(requestedMode = AgentPermissionMode.AUTO_EDIT, taskMode = true)
         val ask = ExecutionPolicy(requestedMode = AgentPermissionMode.ASK, taskMode = true)
@@ -123,5 +124,28 @@ class DeviceActionPlannerTest {
         assertTrue(DeviceActionPlanner.summaryFor(DeviceComposeMessageTool.TOOL_NAME, """{"app":"微信","text":"在吗","recipient":"Allen"}""")!!.contains("不自动代发"))
         assertTrue(DeviceActionPlanner.summaryFor(DeviceComposeMessageTool.TOOL_NAME, """{"app":"微信","text":"在吗","recipient":"Allen"}""")!!.contains("Allen"))
         assertNull(DeviceActionPlanner.summaryFor("files_read", "{}"))
+    }
+
+    @Test
+    fun dialAndSmsParsersValidateNumbersAndRejectUssdOrLetters() {
+        val d = DeviceActionPlanner.parseDial("""{"number":"+86 138-0013-8000"}""")
+        assertEquals("+8613800138000", d.cleanNumber)
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceActionPlanner.parseDial("""{"number":"*100#"}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceActionPlanner.parseDial("""{"number":"abc123"}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DeviceActionPlanner.parseDial("""{"number":"1"}""")
+        }
+
+        val s = DeviceActionPlanner.parseSmsDraft("""{"text":"复诊提醒","number":"13800138000"}""")
+        assertEquals("13800138000", s.number)
+        val sNoNum = DeviceActionPlanner.parseSmsDraft("""{"text":"复诊提醒"}""")
+        assertNull(sNoNum.number)
+        assertTrue(DeviceActionPlanner.summaryFor(DeviceDialTool.TOOL_NAME, """{"number":"13800138000"}""")!!.contains("绝不自动拨出"))
+        assertTrue(DeviceActionPlanner.summaryFor(DeviceComposeSmsTool.TOOL_NAME, """{"text":"你好"}""")!!.contains("绝不自动发送"))
+        assertTrue(SampleTexts.NOTE_TEMPLATES.all { it.second.isNotBlank() && it.third.length > 30 })
     }
 }

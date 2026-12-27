@@ -18,6 +18,8 @@ object ToolCatalog {
             DeviceSetReminderTool(),
             DeviceSaveNoteTool(),
             DeviceComposeMessageTool(),
+            DeviceDialTool(),
+            DeviceComposeSmsTool(),
             AskUserQuestionTool(),
             SkillReadTool(),
         )

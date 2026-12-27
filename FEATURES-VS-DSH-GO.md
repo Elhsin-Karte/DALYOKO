@@ -145,7 +145,7 @@
 
 | 对比项 | DSH-GO | DALYOKO | 评价与差异说明 |
 | :--- | :--- | :--- | :--- |
-| **运行时构成与存储开销** | Flutter UI + 需额外部署 Ubuntu rootfs + Node 24 + DSH 依赖树（解压后目录 **640MB+**，与压缩 APK 口径不同） | 纯 Kotlin 原生单 APK **24.26 MB（23.14 MiB）**（压缩安装包口径），开箱即用，无需额外下载 Linux/Node 运行时 | **DALYOKO 部署更轻**：无运行时下载解压与冷启动拉起本机服务开销（不以 APK 大小与解压目录大小直接比倍数） |
+| **运行时构成与存储开销** | Flutter UI + 需额外部署 Ubuntu rootfs + Node 24 + DSH 依赖树（解压后目录 **640MB+**，与压缩 APK 口径不同） | 纯 Kotlin 原生单 APK **23.96 MB（22.85 MiB）**（压缩安装包口径），开箱即用，无需额外下载 Linux/Node 运行时 | **DALYOKO 部署更轻**：无运行时下载解压与冷启动拉起本机服务开销（不以 APK 大小与解压目录大小直接比倍数） |
 | **Agent 后端数量** | 3 后端：DSH、Claude Agent SDK、Codex app-server（基于调研 HEAD `9a2c6fe`） | 自研 Kotlin 循环接三类模型 API：DeepSeek、OpenAI 兼容（自定义 HTTPS baseUrl）、Anthropic Claude `/v1/messages` + 本地离线演示 | **路线不同、各有侧重**：DSH-GO 复用完整 Coding Agent 产品后端；DALYOKO 模型 API 接入更灵活（可自定义任意 OpenAI 兼容中转/Claude 端点），但 Agent 循环为自研轻量循环 |
 | **免 Key 本地体验（非端侧推理）** | 需本机 Node/DSH 起来，模型仍需 Key 或已配置后端 | 内置本地脚本化离线演示 Provider + 3 组演示档案，免 Key 免网络体验 UI 与工具流程 | **DALYOKO 便于试用界面流程**：装完即可体验分支、公式、工具审批；**但离线演示不是端侧模型推理，不能替代真实模型能力** |
 | **运行中输入模式** | `SendMode { now, steer, queue, interrupt }` | 四模式齐备：发送 / ↳ Steer / ⚡ 打断发送 / ↑ 排队 | **已追平**。DSH-GO 的 steer 主要依赖上游 DSH `PromptMode.steer`；DALYOKO 在自研循环里实现了**流式采样抢占 + partial 草稿落库保留** |
@@ -165,7 +165,7 @@
 | **Slash 命令来源与扩展** | 合并 `host / app / skill / plugin` 四类来源（优先级 `app > host > plugin > skill`），中文别名 + 打分 | 10 个本地内置命令 + `skills/*/SKILL.md` 自动生成的技能 Slash 命令（不遮蔽内置命令，本地展开纯文本提示） | **内置技能扩展已追平可用性**；插件动态命令源仍依赖 DSH-GO 宿主生态 |
 | **AGENTS.md 与技能体系** | 依托上游 DSH / Claude Code 原生加载 AGENTS.md 与 Skills | ✅ 任务/PLAN 注入 `AGENTS.md` + `<available-skills>` 目录，`skill_read` 只读工具加载正文，Slash 技能展开 | **已追平本地文件型技能与项目约定加载**（不含远程插件市场） |
 | **插件 / MCP / 子代理生态** | ✅ 依托上游 DSH / Claude SDK / Codex 支持插件、MCP、技能、子代理等 | 🟡 原生内置只读子代理 `task`（白名单 `files_list`/`files_read`、并发上限 2、内存循环不落子消息）；无 MCP client 与第三方插件市场 | **子代理基础能力已补齐**（且天然限定只读、无审批绕过风险）；**MCP 与开放插件生态仍是 DSH-GO 最大优势之一** |
-| **手机原生能力集成** | 移动端 App 集成（本机 Web 服务、文件等） | 原生 Android Intent 工具（`device_open_url` 打开浏览器/App、`device_share_text` 系统分享）+ 工作区文件管理器直接导出分享 | **DALYOKO 更贴合 Android 原生交互** |
+| **手机原生能力集成与跨应用辅助** | 移动端 App 集成（本机 Web 服务、文件等） | 原生 Android Intent 工具体系（`device_open_url`、`device_share_text`，新增 `device_open_app` 按名称/包名拉起本机 App、`device_set_reminder` 系统闹钟/日历、`device_save_note` 本地备份+剪贴板+备忘录分享、`device_compose_message` 文案带入微信选联系人页、`device_dial` 只填号不代拨、`device_compose_sms` 短信代写预填不代发）+ 免模型直达「跨应用与提醒」页 + 设备动作逐次确认 | **DALYOKO 更贴合 Android 原生交互且不碰灰产代点**：全部走公开 Intent/Sharesheet，最后拨打/发送由人确认，规避行业模拟点击风控 |
 | **数学公式与学术排版** | 常规 Markdown 渲染（Flutter 侧 Markdown/KaTeX 组件） | 离线打包 65 个 KaTeX 资源 + 像素级行内基线对齐 + 表格/高亮/代码高亮 | **DALYOKO 更适合读化学/数学/论文内容** |
 | **发送快照与免确认直发** | 各后端原生 prompt 入队/steer 语义（发消息即发送） | 默认发消息即直接执行（不逐条弹确认卡）；内部发送快照 + 自动 `admit`/`admitForExecution` 一致性校验，漂移项自动 `PAUSED`；队列项绑定 `previousRunId` 防跨分支误续发 | **两者日常发送体验一致（即发即走）**，DALYOKO 在底层多一层快照一致性防漂移保护且不增加点击负担 |
 | **人民币预算与逐尝试账本** | 各后端自带用量展示/计费事件 | `BudgetGate` HTTP 层逐次尝试原子预留与幂等结算、共享预算池、价格快照与自定义单价、待核对/未定价/严格模式、无正文 CSV 导出、预算耗尽三选 | **DALYOKO 成本护栏更细**：覆盖重试/子代理/摘要等每次真实请求；但客户端预算不等于供应商账单 |
@@ -178,7 +178,7 @@
 ## 四、结论：DALYOKO 已经超越 / 追平 / 仍落后的地方
 
 ### 已经追平或超越 DSH-GO 的点
-1. **免部署重运行时与秒开**：单 APK 24.26 MB（23.14 MiB，压缩安装包口径），无需下载/解压 Ubuntu/Node 运行时（解压后 640MB+，两种体积口径不直接比较），冷启动不拉起本机 Web 服务与回环通信。
+1. **免部署重运行时与秒开**：单 APK 23.96 MB（22.85 MiB，压缩安装包口径），无需下载/解压 Ubuntu/Node 运行时（解压后 640MB+，两种体积口径不直接比较），冷启动不拉起本机 Web 服务与回环通信。
 2. **运行中插话（Steer）闭环质量**：不仅有 `steer` 入口，而且流式采样可抢占、partial 草稿无损落库、迟到插话不丢、`tool_calls` 取消配对严格完整。
 3. **防陈旧与发送前快照保护（不牺牲直发流畅度）**：`permissionModeRevision` 防误批旧计划；发送快照固定服务商/端点/模型/附件哈希/分支锚点并自动准入校验，变化即自动 `PAUSED`，用户日常发消息无需多点一次确认。
 4. **多分支树的产品化体验**：气泡内 `< n/n >`、分支图、并排 Token + LCS 行级分支对比、分支导出，比 DSH-GO 的线性日志 `session/fork` 更直观。
@@ -197,26 +197,25 @@
 
 ---
 
-## 五、当前质量基线（截至 2026-12-27，V5 + V5.1 + V6 + V7 全部实现并独立交付）
+## 五、当前质量基线（截至 2026-12-27，V7.1：V5–V7 + 跨应用设备能力 + 提问卡防卡死修复）
 
-- **Room 数据库版本**：**v8**（`MIGRATION_1_2` … `MIGRATION_7_8` 连续非破坏性迁移；v5 引入 `file_operations`、发送快照与队列，v6 引入预算账本三表，v7 引入 V6 上下文/草稿/持久队列六表，v8 引入 `trial_*` 五表）。正式包从 V6 原地 `adb install -r` 升级实测：`user_version` 7→8，24 个会话、126 条消息完整保留。
-- **JVM 单元测试**：**206 项，0 失败、0 错误、2 项既有条件跳过**（35 个测试类，含 V7 增量段编解码 `TrialSegmentCodecTest` 与共享预算池 HTTP 拦截 `TrialSharedBudgetGateTest`）。
-- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：**110 项全部通过（0 失败、0 错误、0 跳过）**（含 `V7AcceptanceInstrumentedTest` 4 项、`V6AcceptanceInstrumentedTest` 5 项、`DatabaseMigrationTest` 8 项全类）；早期打断草稿竞态修复用例另做 **30 次连续压测 30/30 通过**。
-- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint；新增 V6/V7 代码 0 Warning）。
-- **正式 APK（最新 V7，含 V5–V7 全部能力）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装验证数据保留）：`D:\Android\DALYOKO\app\build\outputs\apk\debug\app-debug.apk`
-  - 包名：`com.example.dalyoko`，大小：**24,262,318 字节**（约 23.14 MiB）
-  - 最新 SHA-256：`cf5786dedcd8e5deb6b6b2bb755a10c2a0c8b23cfa73c3c46929efa03bcb2e5a`
-  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.0.apk`
-- **V6 独立批次留档**（Room v7，按分批要求单独出包）：
-  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v6.0.apk`（23,634,323 字节，SHA-256 `7329b61f7a770051de30162306b7077a0c10a363f2e48306cc869fb341d1b950`）
-  - 注意：设备一旦安装 V7（Room v8）后不能直接覆盖装回 Room v7/v6 旧包（Room 禁止降级打开），详见 `REPORT-V7.md` 回退章节。
-- **结果边界**：代理测试全程离线，**未调用真实付费 API**（真实 API 未由代理测试）；MockWebServer 仅用于 JVM 单测；设备验证均在 **x86_64 模拟器**完成，**arm64 真机未由代理测试**；离线演示为本地脚本化合成数据，**不等于端侧推理或真实模型表现**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 未授权、未并入主包。
+- **Room 数据库版本**：**v8**（`MIGRATION_1_2` … `MIGRATION_7_8` 连续非破坏性迁移；V7.1 无 Schema 变更，V7.0↔V7.1 可互相 `adb install -r` 直接覆盖）。正式包覆盖安装实测 `user_version=8`，原有 24 个会话、126 条消息完整保留。
+- **JVM 单元测试**：**213 项，0 失败、0 错误、2 项既有条件跳过**（36 个测试类，含 V7 增量段/共享预算与 V7.1 `DeviceActionPlannerTest`）。
+- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：核心逻辑全量 **121 项全部通过（0 失败、0 错误、0 跳过）**；其后仅做等价 `toUri` 风格清理、首屏应用预览行数与 Manifest `SET_ALARM` 普通权限补齐三处微调，最终代码重跑 `DeviceBridgeInstrumentedTest` 全类 **6 项全部通过**（精确口径见 `REPORT-V7.1.md` 第 6 节）。
+- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint；新增代码 0 Warning）。
+- **正式 APK（最新 V7.1，含 V5–V7 与跨应用能力、提问卡修复）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装验证数据保留）：
+  - 包名：`com.example.dalyoko`，大小：**23,962,971 字节**（约 22.85 MiB）
+  - 最新 SHA-256：`a0e4cd32eb7345b826f9e03941d762bfb61982c1a39f36ca5a49ce725ba59d86`
+  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.1.apk`（设备内安装包哈希与归档一致）
+  - 前序留档：`DALYOKO-v7.0.apk`（Room v8，可直接互覆盖）、`DALYOKO-v6.0.apk`（Room v7，不能覆盖到已升 v8 的设备）
+- **结果边界**：代理测试全程离线，**未调用真实付费 API**（真实 API 未由代理测试）；MockWebServer 仅用于 JVM 单测；设备验证均在 **x86_64 模拟器**完成，**arm64 真机未由代理测试**；离线演示为本地脚本化合成数据，**不等于端侧推理或真实模型表现**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 未授权、未并入主包（电脑 DSH 仅做只读网络与鉴权探测，见 `DSH-CONNECTION-PROBE-2026-12-27.md`）。
 - 相关报告与截图：
-  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V7.md`（V7 分支试做交付报告与 `v7/` 正式包走查截图）
+  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V7.1.md`（V7.1 跨应用设备能力、提问卡防卡死修复与 `v7_1/` 正式包走查截图）
+  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\MOBILE-AGENT-RESEARCH-2026-12.md`（2026 年底手机 Agent 用户需求、生态墙与监管调研及路线图建议）
+  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DSH-CONNECTION-PROBE-2026-12-27.md`（手机连电脑 DSH 实测报告与安全接入方案）
+  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V7.md`（V7 分支试做交付报告与 `v7/` 截图）
   - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V6.md`（V6 可编辑上下文与持久队列交付报告与 `v6/` 截图）
   - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V5.1.md`（V5.1 预算账本、Schema 热修、取消逐条确认直发、文件超链接、文档工坊交付证据）
-  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V5.0.md`（V5.0 三档策略、发送快照、可靠文件撤销，Room v5 交付报告）
-  - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\REPORT-V4.md`（V4 多服务商 + 4 项原生能力交付报告）
 
 ---
 

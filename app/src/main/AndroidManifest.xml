@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Normal permission auto-granted at install (no runtime prompt), required by AlarmClock.ACTION_SET_ALARM handlers. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <!-- Package visibility for launching user apps, sharing text to notes/messengers, and setting alarms.
          No QUERY_ALL_PACKAGES and no exact-alarm or accessibility permissions are requested. -->
@@ -29,6 +31,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="DALЁKO"
         android:supportsRtl="true"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.DALYOKO">
         <activity
             android:name=".MainActivity"

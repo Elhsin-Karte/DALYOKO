@@ -119,3 +119,58 @@ class DeviceComposeMessageTool(
 
     companion object { const val TOOL_NAME = "device_compose_message" }
 }
+
+class DeviceDialTool(
+    private val bridgeProvider: () -> DeviceBridge = { DeviceBridge(AppContextHolder.require()) },
+) : Tool {
+    override val spec = ToolSpec(
+        name = TOOL_NAME,
+        description = "打开系统拨号界面并填入电话号码（ACTION_DIAL），只填号绝不自动拨打，由用户亲手点拨号键。",
+        parametersJson = """
+            {
+              "type": "object",
+              "properties": {
+                "number": {"type": "string", "description": "电话号码，支持数字、前导 + 和分隔空格/短横线，如 13800138000"}
+              },
+              "required": ["number"],
+              "additionalProperties": false
+            }
+        """.trimIndent(),
+        risk = ToolRisk.DEVICE,
+    )
+
+    override suspend fun execute(argumentsJson: String): String {
+        val req = DeviceActionPlanner.parseDial(argumentsJson)
+        return bridgeProvider().openDial(req.cleanNumber)
+    }
+
+    companion object { const val TOOL_NAME = "device_dial" }
+}
+
+class DeviceComposeSmsTool(
+    private val bridgeProvider: () -> DeviceBridge = { DeviceBridge(AppContextHolder.require()) },
+) : Tool {
+    override val spec = ToolSpec(
+        name = TOOL_NAME,
+        description = "短信代写与预填：把写好的短信内容填入系统短信 App 的发送页（可选收件人号码），文案同时复制到剪贴板；绝不自动发送，由用户点发送。",
+        parametersJson = """
+            {
+              "type": "object",
+              "properties": {
+                "text": {"type": "string", "description": "代写好的短信正文"},
+                "number": {"type": "string", "description": "可选收件人手机号；不填则打开短信新消息页由用户自己填收件人"}
+              },
+              "required": ["text"],
+              "additionalProperties": false
+            }
+        """.trimIndent(),
+        risk = ToolRisk.DEVICE,
+    )
+
+    override suspend fun execute(argumentsJson: String): String {
+        val req = DeviceActionPlanner.parseSmsDraft(argumentsJson)
+        return bridgeProvider().composeSms(req)
+    }
+
+    companion object { const val TOOL_NAME = "device_compose_sms" }
+}

@@ -27,6 +27,10 @@ data class ComposeMessageRequest(
     val mode: String,
 )
 
+data class DialRequest(val rawNumber: String, val cleanNumber: String)
+
+data class SmsDraftRequest(val number: String?, val text: String)
+
 object DeviceActionPlanner {
     val PACKAGE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
     val MEMO_KEYWORDS = setOf("备忘录", "笔记", "便签", "memo", "notes", "note")
@@ -183,7 +187,43 @@ object DeviceActionPlanner {
         return ComposeMessageRequest(app, text, recipient, mode)
     }
 
+    fun cleanPhoneNumber(raw: String, optional: Boolean = false): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() && optional) return null
+        require(trimmed.length <= 40) { "电话号码格式过长" }
+        val clean = trimmed.filter { it !in setOf(' ', '-', '(', ')', '\t') }
+        require(clean.matches(Regex("^\\+?\\d{2,20}$"))) {
+            "电话号码格式不正确（仅支持数字、前导 +、空格/短横线；不支持星号井号或字母）：$trimmed"
+        }
+        return clean
+    }
+
+    fun parseDial(jsonText: String): DialRequest {
+        val obj = ToolArguments.parseObject(jsonText)
+        val raw = obj.string("number").orEmpty()
+        val clean = cleanPhoneNumber(raw) ?: throw IllegalArgumentException("电话号码不能为空")
+        return DialRequest(raw.trim(), clean)
+    }
+
+    fun parseSmsDraft(jsonText: String): SmsDraftRequest {
+        val obj = ToolArguments.parseObject(jsonText)
+        val number = cleanPhoneNumber(obj.string("number").orEmpty(), optional = true)
+        val text = obj.string("text")?.trim().orEmpty()
+        require(text.isNotEmpty()) { "短信文案 text 不能为空" }
+        require(text.length <= 10_000) { "短信文案过长（最多 10,000 字）" }
+        return SmsDraftRequest(number, text)
+    }
+
     fun summaryFor(toolName: String, argumentsJson: String): String? = when (toolName) {
+        DeviceDialTool.TOOL_NAME -> runCatching {
+            val r = parseDial(argumentsJson)
+            "打开拨号键盘填入号码：${r.cleanNumber}（绝不自动拨出，需你点拨号键）"
+        }.getOrNull()
+
+        DeviceComposeSmsTool.TOOL_NAME -> runCatching {
+            val r = parseSmsDraft(argumentsJson)
+            "短信代写预填（收件人：${r.number ?: "待你填写"}，文案 ${r.text.length} 字，绝不自动发送）：${r.text.take(50)}"
+        }.getOrNull()
         DeviceOpenAppTool.TOOL_NAME -> runCatching {
             val r = parseOpenApp(argumentsJson)
             "打开应用：${r.app}" + if (r.path != null) "（页面：${r.path}）" else ""
@@ -227,6 +267,44 @@ object DeviceActionPlanner {
 }
 
 object SampleTexts {
+    val NOTE_TEMPLATES: List<Triple<String, String, String>> = listOf(
+        Triple(
+            "就医备忘模板",
+            "复诊备忘",
+            """复诊备忘
+一、时间：____ 月 ____ 日（周__）__ : __，提前 15 分钟到院签到。
+二、医院 / 院区 / 科室：
+三、接诊医生：
+四、必带物品：身份证、医保卡/电子医保码、既往病历与检查报告、正在吃的药清单。
+五、本次想问医生的 3 个问题：
+  1. 
+  2. 
+  3. 
+六、注意事项与医嘱记录：""",
+        ),
+        Triple(
+            "购物清单模板",
+            "购物清单",
+            """购物清单
+□ 必需品 1：
+□ 必需品 2：
+□ 日用品：
+预算上限：¥
+备注：货比三家，超过预算先确认。""",
+        ),
+        Triple(
+            "事项提醒模板",
+            "今日重点事项",
+            """今日重点事项
+1. 
+2. 
+3. 
+
+截止时间：今天 __ : __
+需要准备的东西：""",
+        ),
+    )
+
     const val TENG_WANG_GE_XU_TITLE = "滕王阁序"
 
     const val TENG_WANG_GE_XU: String = """豫章故郡，洪都新府。星分翼轸，地接衡庐。襟三江而带五湖，控蛮荆而引瓯越。物华天宝，龙光射牛斗之墟；人杰地灵，徐孺下陈蕃之榻。雄州雾列，俊采星驰。台隍枕夷夏之交，宾主尽东南之美。都督阎公之雅望，棨戟遥临；宇文新州之懿范，襜帷暂驻。十旬休假，胜友如云；千里逢迎，高朋满座。腾蛟起凤，孟学士之词宗；紫电青霜，王将军之武库。家君作宰，路出名区；童子何知，躬逢胜饯。
