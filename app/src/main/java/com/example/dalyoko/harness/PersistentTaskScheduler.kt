@@ -23,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -114,6 +115,9 @@ class PersistentTaskScheduler(
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val explicitlyStopped = ConcurrentHashMap.newKeySet<String>()
 
+    private fun isCurrentJob(taskId: String, self: Job): Boolean =
+        synchronized(activeJobs) { activeJobs[taskId] === self }
+
     fun observeAll(): Flow<List<ScheduledTaskEntity>> = db.scheduledTaskDao().observeAll()
     fun observeByConversation(conversationId: String): Flow<List<ScheduledTaskEntity>> =
         db.scheduledTaskDao().observeByConversation(conversationId)
@@ -164,6 +168,7 @@ class PersistentTaskScheduler(
         val now = System.currentTimeMillis()
         for (t in rows) {
             if (t.state != ScheduleStates.RUNNING) continue
+            if (activeJobs.containsKey(t.id)) continue
             val run = t.lastRunId?.let { runId -> db.agentRunDao().get(runId) }
             if (run != null && run.status == RunStatuses.COMPLETED) {
                 val resultNode = db.messageDao().getByConversation(t.conversationId)
@@ -185,12 +190,13 @@ class PersistentTaskScheduler(
     }
 
     suspend fun confirmAndRun(taskId: String): Boolean {
-        if (activeJobs[taskId]?.isActive == true) return false
         val currentState = db.scheduledTaskDao().get(taskId)?.state ?: return false
         if (currentState !in setOf(ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET, ScheduleStates.INTERRUPTED, ScheduleStates.RESULT_REVIEW)) return false
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            val self: Job = coroutineContext.job
             try {
                 val task = mutex.withLock {
+                    if (!isCurrentJob(taskId, self)) return@withLock null
                     val t = db.scheduledTaskDao().get(taskId) ?: return@withLock null
                     if (t.state !in setOf(
                             ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET,
@@ -198,6 +204,7 @@ class PersistentTaskScheduler(
                         )
                     ) return@withLock null
                     explicitlyStopped.remove(taskId)
+                    // Keep lastRunId null while RUNNING: crash recovery must never attach an older run's COMPLETED result.
                     db.scheduledTaskDao().updateState(taskId, ScheduleStates.RUNNING, "用户确认后正在执行", null, null, System.currentTimeMillis())
                     t
                 } ?: return@launch
@@ -206,7 +213,7 @@ class PersistentTaskScheduler(
                     executor(task)
                 } catch (c: CancellationException) {
                     withContext(NonCancellable) {
-                        if (db.scheduledTaskDao().get(taskId)?.state == ScheduleStates.RUNNING) {
+                        if (isCurrentJob(taskId, self) && db.scheduledTaskDao().get(taskId)?.state == ScheduleStates.RUNNING) {
                             db.scheduledTaskDao().updateState(
                                 taskId, ScheduleStates.INTERRUPTED, "任务已取消/停止，不会自动继续扣费", null, null, System.currentTimeMillis(),
                             )
@@ -218,6 +225,7 @@ class PersistentTaskScheduler(
                 }
 
                 withContext(NonCancellable) {
+                    if (!isCurrentJob(taskId, self)) return@withContext
                     val cur = db.scheduledTaskDao().get(taskId) ?: return@withContext
                     if (taskId in explicitlyStopped || cur.state == ScheduleStates.INTERRUPTED) return@withContext
                     val now = System.currentTimeMillis()
@@ -237,11 +245,18 @@ class PersistentTaskScheduler(
                     }
                 }
             } finally {
-                activeJobs.remove(taskId)
+                activeJobs.remove(taskId, self)
             }
         }
-        val prev = activeJobs.putIfAbsent(taskId, job)
-        if (prev != null && prev.isActive) {
+        val registered = synchronized(activeJobs) {
+            if (activeJobs.containsKey(taskId)) {
+                false
+            } else {
+                activeJobs[taskId] = job
+                true
+            }
+        }
+        if (!registered) {
             job.cancel()
             return false
         }
@@ -251,16 +266,20 @@ class PersistentTaskScheduler(
 
     suspend fun stopTask(taskId: String) {
         explicitlyStopped.add(taskId)
-        val task = db.scheduledTaskDao().get(taskId) ?: return
-        db.scheduledTaskDao().updateState(
-            taskId, ScheduleStates.INTERRUPTED, "已手动停止，不会自动继续扣费", task.lastRunId, task.lastResultNodeId, System.currentTimeMillis(),
-        )
-        runCatching { stopper(task.conversationId) }
-        activeJobs[taskId]?.cancel()
+        val active = activeJobs.remove(taskId)
+        val task = db.scheduledTaskDao().get(taskId)
+        if (task != null) {
+            db.scheduledTaskDao().updateState(
+                taskId, ScheduleStates.INTERRUPTED, "已手动停止，不会自动继续扣费", task.lastRunId, task.lastResultNodeId, System.currentTimeMillis(),
+            )
+            runCatching { stopper(task.conversationId) }
+        }
+        active?.cancel()
     }
 
     suspend fun deleteTask(taskId: String) {
-        activeJobs[taskId]?.cancel()
+        explicitlyStopped.add(taskId)
+        activeJobs.remove(taskId)?.cancel()
         db.scheduledTaskDao().deleteById(taskId)
     }
 

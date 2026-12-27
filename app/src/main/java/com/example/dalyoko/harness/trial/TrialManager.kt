@@ -128,6 +128,7 @@ class TrialManager(
 ) {
     private val budgetDao: BudgetDao get() = db.budgetDao()
     private val adoptMutex = Mutex()
+    private val branchLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val cardGenerator = TrialResultCardGenerator(db, trialResultRootProvider)
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -342,7 +343,12 @@ class TrialManager(
         if (srcKey == "demo") demoWorkspaceProvider() else baseWorkspaceProvider()
 
     /** Run one branch in its own exclusive sandbox from the frozen baseline; never writes DELETED or touches uncopied originals. */
-    suspend fun executeBranch(groupId: String, branchId: String): TrialBranchEntity = withContext(Dispatchers.IO) {
+    suspend fun executeBranch(groupId: String, branchId: String): TrialBranchEntity {
+        val lock = branchLocks.getOrPut(branchId) { Mutex() }
+        return lock.withLock { executeBranchInternal(groupId, branchId) }
+    }
+
+    private suspend fun executeBranchInternal(groupId: String, branchId: String): TrialBranchEntity = withContext(Dispatchers.IO) {
         val group = db.trialGroupDao().get(groupId) ?: throw IllegalArgumentException("试做组不存在")
         var branch = db.trialBranchDao().get(branchId) ?: throw IllegalArgumentException("试做分支不存在")
         if (branch.groupId != groupId) throw IllegalArgumentException("分支不属于指定试做组，已拒绝跨组执行")

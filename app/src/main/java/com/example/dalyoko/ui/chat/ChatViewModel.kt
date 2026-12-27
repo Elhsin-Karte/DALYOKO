@@ -37,9 +37,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-class ChatViewModel(private val container: AppContainer, private val id: String, private val fresh: Boolean) : ViewModel() {
+class ChatViewModel(
+    private val container: AppContainer,
+    private val id: String,
+    private val fresh: Boolean,
+    coordinatorOverride: TaskCoordinator? = null,
+) : ViewModel() {
     private val repo = container.repository
-    private val coordinator = container.taskCoordinator
+    private val coordinator = coordinatorOverride ?: container.taskCoordinator
     private val snapshotManager get() = container.sendSnapshotManager
     private val sharing = SharingStarted.WhileSubscribed(5000)
     val conversation = repo.observeConversation(id).stateIn(viewModelScope, sharing, null)
@@ -78,6 +83,18 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
     val budgetPreview = MutableStateFlow<CostEstimatePreview?>(null)
     val budgetBlock = MutableStateFlow<BudgetExceededException?>(null)
     private var prewarmedSummary: String? = null
+
+    private data class UncommittedSend(
+        val runId: String,
+        val text: String,
+        val drafts: List<AttachmentEntity>,
+        val snapshotId: String,
+        val fromQueue: Boolean,
+        val queueRowId: String,
+        val queuePosition: Long,
+        val queueCreatedAt: Long,
+    )
+    private val uncommittedSends = java.util.concurrent.ConcurrentHashMap<String, UncommittedSend>()
 
     private data class BudgetPreviewInputs(
         val draft: String, val path: List<MessageEntity>, val profile: ProviderProfile, val maxOut: Int, val scopeLimit: Int?
@@ -182,6 +199,11 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
                     }
                 }
                 wasRunning = isRunning
+            }
+        }
+        viewModelScope.launch {
+            coordinator.tasks.map { it[id] }.collect { st ->
+                if (st != null && !st.running && st.outcome != null) maybeRecoverUncommitted(st)
             }
         }
         viewModelScope.launch {
@@ -391,9 +413,78 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
             localError.value = "本次无法发送，请检查内容长度或正在运行的任务。"
             return false
         }
+        val startedRunId = coordinator.tasks.value[id]?.runId
         withContext(Dispatchers.IO) { snapshotManager.dequeueOnly(snapshotId) }
-        scheduleQueueCleanup(snapshotId, execPlan)
+        scheduleQueueCleanup(snapshotId, execPlan, startedRunId)
+        registerUncommittedRun(
+            text = if (execPlan.insertUser) execPlan.user.content else "",
+            drafts = if (execPlan.insertUser) execPlan.selectedFiles.filter { it.messageId == execPlan.user.id && it.localPath != null } else emptyList(),
+            snapshotId = snapshotId,
+            fromQueue = fromQueue,
+            runIdHint = startedRunId,
+        )
         return true
+    }
+
+    private suspend fun registerUncommittedRun(
+        text: String,
+        drafts: List<AttachmentEntity>,
+        snapshotId: String,
+        fromQueue: Boolean,
+        runIdHint: String?,
+    ) {
+        val stNow = coordinator.tasks.value[id] ?: return
+        val runId = runIdHint ?: stNow.runId
+        val q = if (fromQueue) {
+            withContext(Dispatchers.IO) {
+                runCatching { container.database.queuedSendDao().getBySnapshot(snapshotId) }.getOrNull()
+            }
+        } else null
+        uncommittedSends[runId] = UncommittedSend(
+            runId = runId, text = text, drafts = drafts, snapshotId = snapshotId,
+            fromQueue = fromQueue, queueRowId = q?.id ?: snapshotId,
+            queuePosition = q?.position ?: System.currentTimeMillis(), queueCreatedAt = q?.createdAt ?: System.currentTimeMillis(),
+        )
+        val latest = coordinator.tasks.value[id]
+        if (latest != null && latest.runId == runId) maybeRecoverUncommitted(latest)
+    }
+
+    private fun maybeRecoverUncommitted(st: TaskState) {
+        if (st.saved || st.outcome == null) return
+        val pending = uncommittedSends.remove(st.runId) ?: return
+        viewModelScope.launch { handleUncommittedFailure(pending, st) }
+    }
+
+    private suspend fun handleUncommittedFailure(pending: UncommittedSend, st: TaskState) {
+        val reason = (st.error ?: "提交前校验未通过").take(140)
+        if (pending.fromQueue) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    container.database.queuedSendDao().insert(
+                        QueuedSendEntity(
+                            id = pending.queueRowId, snapshotId = pending.snapshotId, conversationId = id,
+                            position = pending.queuePosition, createdAt = pending.queueCreatedAt,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    snapshotManager.markPaused(
+                        pending.snapshotId,
+                        "消息未写入会话（$reason），已退回队列不会丢失；确认分支与权限后点「复核发送」",
+                    )
+                }
+            }
+        }
+        withContext(Dispatchers.Main) {
+            if (!pending.fromQueue) {
+                if (draft.value.isBlank()) draft.value = pending.text
+                if (staged.value.isEmpty()) staged.value = pending.drafts
+            }
+            localError.value = if (pending.fromQueue) {
+                "排队消息未能写入会话，已退回队列并暂停自动重发（原因：$reason）"
+            } else {
+                "消息未能写入会话，已恢复草稿与附件（原因：$reason）"
+            }.take(280)
+        }
     }
 
     fun stopAndKeepBudgetResults() {
@@ -573,7 +664,9 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
                 try {
                     coordinator.stop(id)
                     if (!awaitNotBusy()) {
-                        localError.value = "正在停止当前任务，请稍后再试。"
+                        if (draft.value.isBlank()) draft.value = text
+                        if (staged.value.isEmpty()) staged.value = files
+                        localError.value = "正在停止当前任务，请稍后再试（草稿与附件已保留）。"
                         return@withLock
                     }
                     val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
@@ -730,8 +823,16 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
             }
             val started = withContext(Dispatchers.IO) { coordinator.start(plan) }
             if (started) {
+                val startedRunId = coordinator.tasks.value[id]?.runId
                 withContext(Dispatchers.IO) { snapshotManager.dequeueOnly(snap.id) }
-                scheduleQueueCleanup(snap.id, plan)
+                scheduleQueueCleanup(snap.id, plan, startedRunId)
+                registerUncommittedRun(
+                    text = plan.user.content,
+                    drafts = plan.selectedFiles.filter { it.messageId == plan.user.id && it.localPath != null },
+                    snapshotId = snap.id,
+                    fromQueue = true,
+                    runIdHint = startedRunId,
+                )
             } else {
                 withContext(Dispatchers.IO) {
                     snapshotManager.markPaused(snap.id, "自动续发冲突或内容过长，请手动确认发送")
@@ -745,19 +846,23 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
         }
     }
 
-    private fun scheduleQueueCleanup(snapshotId: String, plan: TurnPlan) {
+    private fun scheduleQueueCleanup(snapshotId: String, plan: TurnPlan, expectedRunId: String? = null) {
         val dirs = plan.files.mapNotNull { a ->
             a.localPath?.let { File(it).canonicalFile.parentFile }
         }.distinct().filter { it.parentFile?.name == "queued-drafts" }
         if (dirs.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val runId = coordinator.tasks.value[id]?.runId
+            val runId = expectedRunId ?: coordinator.tasks.value[id]?.runId
+            var committed = false
             for (i in 0 until 100) {
                 val st = coordinator.tasks.value[id]
-                if (st != null && st.runId == runId && (st.saved || !st.running)) break
+                if (st != null && st.runId == runId && (st.saved || !st.running)) {
+                    committed = st.saved
+                    break
+                }
                 delay(200)
             }
-            dirs.forEach { runCatching { it.deleteRecursively() } }
+            if (committed) dirs.forEach { runCatching { it.deleteRecursively() } }
         }
     }
 
@@ -1064,29 +1169,95 @@ class ChatViewModel(private val container: AppContainer, private val id: String,
         val text = draft.value
         val files = staged.value
         if (text.isBlank() && files.isEmpty()) { localError.value = "草稿为空，无法加入持久队列"; return }
-        draft.value = ""
-        staged.value = emptyList()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val chat = repo.getConversation(id)
-                container.persistentTaskScheduler.enqueue(
-                    conversationId = id, draftText = text,
-                    title = text.take(24).ifBlank { "附件任务" },
-                    attachmentRefsJson = v6Json.encodeToString(files.map { it.id }),
-                    branchLeafId = chat?.currentLeafId,
-                    providerProfileId = activeProfile.value.id,
-                    model = chat?.modelId ?: defaultModel.value,
-                    permissionMode = permissionMode.value.storageKey,
-                    initialState = ScheduleStates.PENDING_CONFIRM,
-                )
-                withContext(Dispatchers.Main) { uiMessage.emit("已加入持久化调度队列（待确认）：离开聊天页与重启均保留，确认后才会执行扣费") }
+        val batchId = UUID.randomUUID().toString()
+        val modeStorageKey = permissionMode.value.storageKey
+        val profileId = activeProfile.value.id
+        val modelForTask = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val chat = repo.getConversation(id)
+                    val root = File(container.context.filesDir, "scheduled-drafts").canonicalFile
+                    val batchDir = File(root, batchId).canonicalFile
+                    require(batchDir.parentFile == root) { "持久任务附件目录无效" }
+                    if (files.isNotEmpty()) batchDir.mkdirs()
+                    val refsJson = kotlinx.serialization.json.buildJsonArray {
+                        for (a in files) {
+                            val src = a.localPath?.let { File(it) }
+                            require(src != null && src.isFile) { "附件不存在或已失效：${a.fileName}" }
+                            val dest = File(batchDir, a.id)
+                            src.copyTo(dest, overwrite = false)
+                            require(dest.isFile && dest.length() == src.length()) { "附件持久复制不完整：${a.fileName}" }
+                            add(
+                                kotlinx.serialization.json.buildJsonObject {
+                                    put("kind", kotlinx.serialization.json.JsonPrimitive("durable"))
+                                    put("id", kotlinx.serialization.json.JsonPrimitive(a.id))
+                                    put("fileName", kotlinx.serialization.json.JsonPrimitive(a.fileName))
+                                    put("mimeType", kotlinx.serialization.json.JsonPrimitive(a.mimeType ?: "application/octet-stream"))
+                                    put("sizeBytes", kotlinx.serialization.json.JsonPrimitive(dest.length()))
+                                    put("localPath", kotlinx.serialization.json.JsonPrimitive(dest.absolutePath))
+                                    put("isImage", kotlinx.serialization.json.JsonPrimitive(a.isImage))
+                                },
+                            )
+                        }
+                    }.toString()
+                    container.persistentTaskScheduler.enqueue(
+                        conversationId = id, draftText = text,
+                        title = text.take(24).ifBlank { "附件任务" },
+                        attachmentRefsJson = refsJson,
+                        branchLeafId = chat?.currentLeafId,
+                        providerProfileId = profileId,
+                        model = modelForTask,
+                        permissionMode = modeStorageKey,
+                        initialState = ScheduleStates.PENDING_CONFIRM,
+                    )
+                }
+                if (draft.value == text) draft.value = ""
+                if (staged.value == files) {
+                    staged.value = emptyList()
+                    withContext(Dispatchers.IO) {
+                        val draftRoot = File(container.context.cacheDir, "drafts").canonicalFile
+                        files.forEach { a ->
+                            val orig = a.localPath?.let { runCatching { File(it).canonicalFile }.getOrNull() }
+                            if (orig != null && orig.parentFile == draftRoot) runCatching { orig.delete() }
+                        }
+                    }
+                }
+                uiMessage.emit("已加入持久化调度队列（待确认）：离开聊天页与重启均保留，确认后才会执行扣费")
+            } catch (cancel: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
+                }
+                throw cancel
+            } catch (e: Exception) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
+                }
+                localError.value = "加入持久队列失败（草稿与附件已保留）：${e.message?.take(160) ?: "未知错误"}"
             }
         }
     }
 
     fun confirmScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.persistentTaskScheduler.confirmAndRun(taskId) } }
     fun stopScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.persistentTaskScheduler.stopTask(taskId) } }
-    fun deleteScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.persistentTaskScheduler.deleteTask(taskId) } }
+    fun deleteScheduledTask(taskId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val task = container.persistentTaskScheduler.get(taskId)
+            container.persistentTaskScheduler.deleteTask(taskId)
+            if (task != null) {
+                runCatching {
+                    val root = File(container.context.filesDir, "scheduled-drafts").canonicalFile
+                    val arr = v6Json.parseToJsonElement(task.attachmentRefsJson) as? kotlinx.serialization.json.JsonArray
+                    arr?.forEach { el ->
+                        val obj = el as? kotlinx.serialization.json.JsonObject ?: return@forEach
+                        val lp = (obj["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return@forEach
+                        val f = runCatching { File(lp).canonicalFile }.getOrNull() ?: return@forEach
+                        if (f.parentFile?.parentFile == root) runCatching { f.parentFile?.deleteRecursively() }
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCleared() {
         prewarmJob?.cancel()

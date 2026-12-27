@@ -2,7 +2,7 @@
 
 DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
 
-当前源码基线：**V7.1 试做安全修复版**（Room v9，2026-12-27 北京时间；含 V5–V7、文档工坊、设备桥接与提问卡防卡死修复及 `KIMI-DALYOKO-V7.1-V8.md` 的 P0/P1 试做修复）。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，V7.1 修复详情见 [REPORT-V7.1-FIX.md](REPORT-V7.1-FIX.md)，历史开发方案见 [KIMI-DALYOKO-V5-V7.md](KIMI-DALYOKO-V5-V7.md)。
+当前源码基线：**V7.1 试做安全修复 + 深度 Debug 修复版**（Room v9，2026-12-27 北京时间；含 V5–V7、文档工坊、设备桥接、提问卡防卡死、`KIMI-DALYOKO-V7.1-V8.md` 的 P0/P1 试做修复，以及调度并发/旧结果冒充/持久任务附件与提交前草稿队列丢失修复）。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，试做修复见 [REPORT-V7.1-FIX.md](REPORT-V7.1-FIX.md)，本轮 Debug 报告见 [REPORT-DEBUG-2026-12-27.md](REPORT-DEBUG-2026-12-27.md)，历史开发方案见 [KIMI-DALYOKO-V5-V7.md](KIMI-DALYOKO-V5-V7.md)。
 
 ## 已有能力
 
@@ -72,16 +72,16 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 验证状态
 
-V7.1 试做安全修复版（Room v8→v9 非破坏迁移）验证记录：
+V7.1 试做安全修复 + 深度 Debug 修复版（Room v9）验证记录：
 
 - JVM 单元测试：**213 项，0 失败、0 错误、2 项既有条件跳过**；
-- 隔离包设备仪器测试：核心逻辑干净全量 **136 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64；其后仅一处界面摘要文案微调并重跑目标 UI 测试 4/4 通过，详见 `REPORT-V7.1-FIX.md`）；
+- 隔离包设备仪器测试：干净全量 **147 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64，详见 `REPORT-DEBUG-2026-12-27.md`）；
 - Lint：**0 Error**（40 Warning、1 Hint）；
-- Room 迁移验证覆盖至 v9（含新增 `v8→v9` 旧试做保留与无可靠基准写回锁定测试）；正式包 `adb install -r` 从 Room v8 原地升至 v9 实测旧会话与消息零丢失；**Room v9 不可直接降级覆盖装回 Room v8 旧包**；
-- TDD 证据：9 个复现用例修复前 **9/9 失败**（红灯证据已归档），修复后扩至 14 项全过；
-- 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer，未调用真实付费 API；arm64 物理真机未由代理测试。
+- Room 版本保持 v9（无新迁移）：正式包在 Room v9 上 `adb install -r` 覆盖安装实测 `user_version=9`、26 会话、141 消息零变动；**已升 v9 的设备不可直接降级覆盖装回 Room v8（V7.1/V7.0）旧包**；
+- TDD 证据：本轮 10 个真实缺陷复现断言修复前全部 RED（另 1 个并发守护前后均通过），修复后新增 11 个测试全部 GREEN；上一轮 V7.1 试做修复 9 个红灯复现 + 14 项安全测试亦包含在 147 项内全部通过；
+- 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer（仅 JVM），未调用真实付费 API；arm64 物理真机未由代理测试。
 
-完整报告与截图、APK 归档保留在本机 `app/build/manual/overnight-2026-12-25/`，本仓库内报告为根目录 `REPORT-V7.1-FIX.md`；构建产物和截图不纳入 Git。
+完整报告与截图、APK 归档保留在本机 `app/build/manual/overnight-2026-12-25/`（最新归档 `DALYOKO-v7.1-fix2-room9.apk`），本仓库内报告为根目录 `REPORT-DEBUG-2026-12-27.md` 与 `REPORT-V7.1-FIX.md`；构建产物和截图不纳入 Git。
 
 ## 已知边界
 

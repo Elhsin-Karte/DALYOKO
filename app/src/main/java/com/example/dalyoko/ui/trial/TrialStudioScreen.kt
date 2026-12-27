@@ -34,6 +34,7 @@ import com.example.dalyoko.data.local.TrialResultFormats
 import com.example.dalyoko.data.local.TrialStatuses
 import com.example.dalyoko.harness.trial.AdoptOutcome
 import com.example.dalyoko.harness.trial.TrialCompareReport
+import com.example.dalyoko.harness.trial.TrialManager
 import com.example.dalyoko.harness.trial.TrialResultVerifier
 import com.example.dalyoko.harness.trial.TrialVerificationItem
 import java.io.File
@@ -206,17 +207,17 @@ fun TrialStudioScreen(
 }
 
 @Composable
-private fun TrialGroupDetail(
+internal fun TrialGroupDetail(
     container: AppContainer,
     groupId: String,
     modifier: Modifier,
     busy: Boolean,
     setBusy: (Boolean) -> Unit,
     onOpenConversation: (String) -> Unit,
+    manager: TrialManager = container.trialManager,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val manager = remember { container.trialManager }
 
     val branches by manager.observeBranches(groupId).collectAsState(initial = emptyList())
     val adoptions by manager.observeAdoptions(groupId).collectAsState(initial = emptyList())
@@ -250,15 +251,18 @@ private fun TrialGroupDetail(
         }
     }
 
+    var actionJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
     fun runAction(label: String, block: suspend () -> Unit) {
         if (busy) return
         setBusy(true)
-        scope.launch {
+        val j = scope.launch {
             try { block() }
             catch (c: kotlinx.coroutines.CancellationException) { throw c }
             catch (e: Exception) { toast(context, "$label 失败：${e.message ?: "未知错误"}") }
-            finally { setBusy(false) }
+            finally { setBusy(false); actionJob = null }
         }
+        actionJob = j
     }
 
     Column(modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -288,7 +292,18 @@ private fun TrialGroupDetail(
             FilterChip(tab == "files", { tab = "files" }, { Text("文件差异与采用") })
             FilterChip(tab == "cards", { tab = "cards" }, { Text("结果卡 (${cards.size})") })
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (busy) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LinearProgressIndicator(Modifier.weight(1f))
+                OutlinedButton(
+                    onClick = {
+                        actionJob?.cancel()
+                        toast(context, "正在停止试做并清理沙盒…")
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("停止当前试做") }
+            }
+        }
 
         val r = report
         if (r == null) {

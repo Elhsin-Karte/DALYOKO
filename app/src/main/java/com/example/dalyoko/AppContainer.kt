@@ -183,6 +183,11 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     private suspend fun executeScheduledTask(task: com.example.dalyoko.data.local.ScheduledTaskEntity): com.example.dalyoko.harness.TaskRunOutcome {
         val cid = task.conversationId
+        if (taskCoordinator.busy(cid)) {
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "当前会话正有任务运行，未切换分支或重复启动",
+            )
+        }
         val initialConv = database.conversationDao().get(cid)
             ?: return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "任务所属会话已不存在，保留待核对状态",
@@ -199,17 +204,54 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         val conv = database.conversationDao().get(cid) ?: initialConv
         val allRows = repository.getAllMessages(cid)
         val allFiles = database.attachmentDao().getByConversation(cid)
-        val refs = runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(task.attachmentRefsJson).let { el ->
-                if (el is kotlinx.serialization.json.JsonArray) el.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } else emptyList()
+        val durableRoot = java.io.File(context.filesDir, "scheduled-drafts").canonicalFile
+        val refsArr = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(task.attachmentRefsJson) as? kotlinx.serialization.json.JsonArray
+        }.getOrNull()
+        val chosenDrafts = ArrayList<com.example.dalyoko.data.local.AttachmentEntity>()
+        val missingRefs = ArrayList<String>()
+        if (refsArr != null) {
+            for (el in refsArr) {
+                when (el) {
+                    is kotlinx.serialization.json.JsonPrimitive -> {
+                        val found = allFiles.firstOrNull { it.id == el.content }
+                        if (found != null) chosenDrafts += found else missingRefs += el.content
+                    }
+                    is kotlinx.serialization.json.JsonObject -> {
+                        val name = (el["fileName"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "附件"
+                        val path = (el["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                        val size = (el["sizeBytes"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: -1L
+                        val isImg = (el["isImage"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
+                        val mime = (el["mimeType"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "application/octet-stream"
+                        val f = path?.let { runCatching { java.io.File(it).canonicalFile }.getOrNull() }
+                        val inside = f != null && f.path.startsWith(durableRoot.path + java.io.File.separator)
+                        if (f == null || !inside || !f.isFile || (size >= 0L && f.length() != size)) {
+                            missingRefs += name
+                        } else {
+                            val attId = (el["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                                ?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
+                            chosenDrafts += com.example.dalyoko.data.local.AttachmentEntity(
+                                id = attId, conversationId = cid, messageId = "", fileId = attId,
+                                fileName = name, mimeType = mime, sizeBytes = f.length(), localPath = f.absolutePath,
+                                isImage = isImg, createdAt = System.currentTimeMillis(),
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
             }
-        }.getOrDefault(emptyList())
-        val chosenFiles = if (refs.isEmpty()) emptyList() else allFiles.filter { it.id in refs }
+        }
+        if (missingRefs.isNotEmpty()) {
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
+                reason = "任务附件缺失或路径无效（${missingRefs.take(3).joinToString("、")}），未静默丢弃附件执行，请核对后重试",
+            )
+        }
         val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
         val basePlan = try {
             com.example.dalyoko.harness.planTurn(
                 id = cid, conversation = conv, all = allRows, attachments = allFiles,
-                text = task.draftText, drafts = chosenFiles,
+                text = task.draftText, drafts = chosenDrafts,
                 model = task.model.ifBlank { activeProfile.value.defaultModel },
                 thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
                 permissionMode = mode, providerProfileId = task.providerProfileId,
@@ -239,19 +281,35 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             } ?: false
         } catch (c: kotlinx.coroutines.CancellationException) {
             taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
             throw c
         }
-        val run = runId?.let { database.agentRunDao().get(it) }
-        val finalRun = run ?: database.agentRunDao().observeAll().let { flow ->
-            flow.first().filter { it.conversationId == cid }.maxByOrNull { it.startedAt }
-        }
-        if (!finished && taskCoordinator.busy(cid)) {
+        if (!finished) {
             taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(15_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
             return com.example.dalyoko.harness.TaskRunOutcome(
-                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = "执行超时未确认完成，已转结果待核对，不自动重跑",
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = "执行超时未确认完成，已停止并转结果待核对，不自动重跑",
             )
         }
-        val status = finalRun?.status
+        val finalRun = runId?.let { database.agentRunDao().get(it) }
+        if (finalRun == null) {
+            val taskState = taskCoordinator.tasks.value[cid]
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, null,
+                reason = "本次运行未生成持久化记录（${taskState?.error ?: "提交前校验未通过"}），结果待核对；绝不冒用历史运行结果",
+            )
+        }
+        val status = finalRun.status
         return when {
             status == com.example.dalyoko.data.local.RunStatuses.COMPLETED -> {
                 val nodeId = database.messageDao().getByConversation(cid)
@@ -261,10 +319,10 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             }
             status == com.example.dalyoko.data.local.RunStatuses.CANCELLED || status == com.example.dalyoko.data.local.RunStatuses.INTERRUPTED ->
                 com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.INTERRUPTED, runId, reason = "任务运行被取消或中断")
-            status == com.example.dalyoko.data.local.RunStatuses.FAILED && finalRun?.error?.contains("预算") == true ->
+            status == com.example.dalyoko.data.local.RunStatuses.FAILED && finalRun.error?.contains("预算") == true ->
                 com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.BUDGET_EXCEEDED, runId, reason = finalRun.error)
             else -> com.example.dalyoko.harness.TaskRunOutcome(
-                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = finalRun?.error ?: "运行结果待核对，不自动重跑扣费",
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = finalRun.error ?: "运行结果待核对，不自动重跑扣费",
             )
         }
     }
