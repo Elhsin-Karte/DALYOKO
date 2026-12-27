@@ -146,6 +146,13 @@ class TaskCoordinator(
         return job.start()
     }
 
+    private fun isWritePathWithinAllowlist(call: ToolCall, ws: WorkspaceFiles, allow: Set<String>): Boolean =
+        runCatching {
+            val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
+            val canonical = ws.canonicalRelativePath(raw)
+            canonical in allow
+        }.getOrDefault(false)
+
     private suspend fun step(id: String, run: String, kind: String, title: String, detail: String = "") {
         db.agentRunDao().addStep(RunStepEntity(newId(), run, kind, title, detail.take(400), now()))
         update(id) { it.copy(step = title) }
@@ -215,6 +222,9 @@ class TaskCoordinator(
                 if (!initialDemo && customWs == null) tool else when (tool.spec.name) {
                     "files_list" -> FileListTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     "files_read" -> FileReadTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    "files_glob" -> FileGlobTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    "files_grep" -> FileGrepTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    "files_read_range" -> FileReadRangeTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     "files_write" -> FileWriteTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     FileEditTool.TOOL_NAME -> FileEditTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     SkillReadTool.TOOL_NAME -> if (customWs != null) tool else SkillReadTool(WorkspaceSkills { WorkspaceFiles.demoWorkspace() })
@@ -253,6 +263,12 @@ class TaskCoordinator(
                 ToolRegistry(scopedCandidates),
                 ApprovalHandler { call, spec ->
                     if (plan.toolWhitelist != null && call.name !in plan.toolWhitelist) false
+                    else if (plan.writePathAllowlist != null && (call.name == "files_write" || call.name == FileEditTool.TOOL_NAME) &&
+                        !isWritePathWithinAllowlist(call, customWs ?: if (initialDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace(), plan.writePathAllowlist)
+                    ) {
+                        step(id, run, "APPROVAL", "补缺仅限写入未交付项，已拦截对其它文件的修改", call.name)
+                        false
+                    }
                     else if (call.name == AskUserQuestionTool.TOOL_NAME && questionDeclined.get()) {
                         step(id, run, "APPROVAL", "已按你的选择跳过提问，本轮不再重复弹卡", spec.name)
                         false
@@ -418,6 +434,9 @@ class TaskCoordinator(
                     }
                 }.onFailure { status = RunStatuses.INTERRUPTED }
                 update(id) { it.copy(outcome = status, error = safeError ?: if (status == RunStatuses.INTERRUPTED) "保存状态失败" else null) }
+                if (saved && runCatching { db.runAcceptanceDao().getSpec(run) != null }.getOrDefault(false)) {
+                    runCatching { container.runAcceptanceManager.verifyRun(run) }
+                }
             }
         }
     }

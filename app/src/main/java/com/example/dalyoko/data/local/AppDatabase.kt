@@ -38,8 +38,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TrialBaselineEntity::class,
         TrialBaselineFileEntity::class,
         TrialAttemptEntity::class,
+        RunAcceptanceSpecEntity::class,
+        RunExpectedArtifactEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -69,6 +71,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun trialBaselineDao(): TrialBaselineDao
     abstract fun trialBaselineFileDao(): TrialBaselineFileDao
     abstract fun trialAttemptDao(): TrialAttemptDao
+    abstract fun runAcceptanceDao(): RunAcceptanceDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -654,6 +657,59 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `run_acceptance_specs` (
+                        `runId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `statusLabel` TEXT NOT NULL,
+                        `expectedCount` INTEGER NOT NULL,
+                        `deliveredCount` INTEGER NOT NULL,
+                        `providerProfileId` TEXT NOT NULL,
+                        `model` TEXT NOT NULL,
+                        `permissionMode` TEXT NOT NULL,
+                        `budgetPoolKey` TEXT NOT NULL,
+                        `inputSeed` TEXT NOT NULL,
+                        `preferDemo` INTEGER NOT NULL,
+                        `workspaceRootPath` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`runId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_run_acceptance_specs_conversationId` ON `run_acceptance_specs` (`conversationId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `run_expected_artifacts` (
+                        `id` TEXT NOT NULL,
+                        `runId` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `format` TEXT NOT NULL,
+                        `conditionJson` TEXT NOT NULL,
+                        `deliveryChannel` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `detail` TEXT NOT NULL,
+                        `actualSha256` TEXT,
+                        `actualSizeBytes` INTEGER NOT NULL,
+                        `consecutiveFailures` INTEGER NOT NULL,
+                        `lastAttemptFingerprint` TEXT,
+                        `externalOpenedAt` INTEGER,
+                        `userConfirmedAt` INTEGER,
+                        `evidenceJson` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_run_expected_artifacts_runId` ON `run_expected_artifacts` (`runId`)")
+            }
+        }
+
         val defaultWorkspaceCallback: RoomDatabase.Callback = object : RoomDatabase.Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
@@ -673,7 +729,7 @@ abstract class AppDatabase : RoomDatabase() {
                 context.applicationContext,
                 AppDatabase::class.java,
                 databaseName,
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .addCallback(defaultWorkspaceCallback)
                 .build()
     }

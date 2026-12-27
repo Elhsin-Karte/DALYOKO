@@ -197,18 +197,18 @@
 
 ---
 
-## 五、当前质量基线（截至 2026-12-27，三轮 Debug + 性能优化版：Room v9）
+## 五、当前质量基线（截至 2026-12-27，V5–V8 全部实现版：Room v10）
 
-- **Room 数据库版本**：**v9**（仅新增 `@Query` 只读查询方法，无表结构/索引变更、无新迁移）。正式包在 Room v9 上 `adb install -r` 覆盖安装并冷启动实测 `user_version=9`、26 会话与 141 消息零丢失；**已升 v9 的设备不能再直接降级覆盖装回 Room v8（V7.1/V7.0）旧包**。
+- **Room 数据库版本**：**v10**（`MIGRATION_9_10` 新增 `run_acceptance_specs`、`run_expected_artifacts` 两张验收表，`CREATE TABLE/INDEX IF NOT EXISTS` 非破坏迁移）。正式包在模拟器上从 Room v9 `adb install -r` 原地升至 v10 并冷启动实测 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不能再直接降级覆盖装回 Room v9/v8（V7.1/V7.0 等）旧包**。
 - **JVM 单元测试**：**213 项，0 失败、0 错误、2 项既有条件跳过**（36 个测试类）。
-- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：干净全量 **156 项全部通过（0 失败、0 错误、0 跳过）**。累计性能实测：5,000 条账本下 `previewEstimate` 由 **77.36ms → 1.15ms**（全表拉取归零）；取会话最新 run 由全表物化 **43.83ms → 约 0.5ms**；大上下文含 4 张 20 万字符 base64 图的 `InputEstimator.estimate` 由 **46.66ms → 6.46ms（约 7.2 倍且数值公式零漂移）**（详见根目录 `REPORT-R3-DEBUG-PERF-2026-12-27.md`）。
-- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint；未改 Manifest、零新增权限、零新增 Gradle 依赖）。
-- **正式 APK（最新第三轮 Debug + 性能版，Room v9）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装并冷启动核对）：
-  - 包名：`com.example.dalyoko`，大小：**24,061,275 字节**（约 22.95 MiB）
-  - 最新 SHA-256：`6684bc239c9d5c9dc58a9395b0defda705d06ac846102a76fc6ca3dfd6c668c8`
-  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.1-r3-room9.apk`（设备内安装包哈希与归档一致）
-  - 前序留档：`DALYOKO-v7.1-perf-room9.apk`、`DALYOKO-v7.1-fix2-room9.apk`、`DALYOKO-v7.1-fix-room9.apk`（Room v9）；`DALYOKO-v7.1.apk`、`DALYOKO-v7.0.apk`（Room v8，不能覆盖到已升 v9 的设备）；`DALYOKO-v6.0.apk`（Room v7）
-- **V8 边界**：老大 `KIMI-DALYOKO-V7.1-V8.md` 第三节的 V8（成果验收「部分完成」、`files_glob`/`files_grep`/`files_read_range`）**本轮未实施**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 未授权、未并入主包。
+- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：干净全量 **170 项全部通过（0 失败、0 错误、0 跳过）**。V8 在 120 文件合成项目上实测：`files_glob`/`files_grep` 定位准确率与召回率全部 **100%**，发送字节量由逐个全读 **263,205 B → 3,494 B（减少 98.67%）**；TDD 修复前 12/12 行为断言红灯，实现后全绿（详见根目录 `REPORT-V8.md`）。
+- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint，新增代码 0 Warning；未改 Manifest、零新增权限、零新增 Gradle 依赖）。
+- **正式 APK（V5–V8 版，Room v10）**（不带 `-PisolatedTest=true` 构建，已 `adb install -r` 覆盖安装并实测 v9→v10 迁移）：
+  - 包名：`com.example.dalyoko`，大小：**24,159,579 字节**（约 23.04 MiB）
+  - 最新 SHA-256：`3f2fbd737a47b897c9971450fb3fbdba466d44753e04fa45d31d3b442b44e195`
+  - 归档副本：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v8.0-room10.apk`（设备内安装包哈希与归档一致）
+  - 前序留档（Room v9，已升 v10 的设备**不能**直接覆盖装回）：`DALYOKO-v7.1-r3-room9.apk`、`DALYOKO-v7.1-perf-room9.apk`、`DALYOKO-v7.1-fix2-room9.apk`；`DALYOKO-v7.1.apk`（Room v8）；`DALYOKO-v6.0.apk`（Room v7）
+- **V8 与可选引擎边界**：老大 `KIMI-DALYOKO-V7.1-V8.md` 第三节 **V8 已实施并交付**（成果验收「部分完成 · 1/2」与独立持久化、内容条件与可点证据、外部应用待用户确认、用户触发只补缺失项与两次同参失败熔断、三个原生只读检索工具）；按老大要求**暂缓 Linux、跨应用控屏、插件市场与多代理扩张**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 及付费对照评测仍需 arm64 真机条件与用户单独明确授权。
 - **结果边界**：代理测试全程离线，**未调用真实付费 API**（真实 API 未由代理测试）；MockWebServer 仅用于 JVM 单测；设备验证均在 **x86_64 模拟器**完成，**arm64 真机走查未测**（详见 `REPORT-V7.1-FIX.md` 第六节）；离线演示为本地脚本化合成数据，**不等于端侧推理或真实模型表现**。
 - 相关报告与截图：
   - `D:\Android\DALYOKO\REPORT-V7.1-FIX.md`（老大 V7.1 任务书修复报告，仓库内已提交；本机副本与证据在 `app/build/manual/overnight-2026-12-25/v7_1_fix/` 与 `REPORT-V7.1-FIX.md`）

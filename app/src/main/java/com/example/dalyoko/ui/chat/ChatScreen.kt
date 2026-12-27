@@ -72,6 +72,7 @@ fun ChatScreen(
     val contextRatio by vm.contextRatio.collectAsStateWithLifecycle()
     val showContextBanner by vm.showContextBanner.collectAsStateWithLifecycle()
     val budgetPreview by vm.budgetPreview.collectAsStateWithLifecycle()
+    val latestV8Spec by remember(conversationId) { container.runAcceptanceManager.observeLatestSpec(conversationId) }.collectAsState(initial = null)
     val previewScopeLimit by vm.previewScopeLimit.collectAsStateWithLifecycle()
     val budgetBlock by vm.budgetBlock.collectAsStateWithLifecycle()
     val scheduledTasks by vm.scheduledTasks.collectAsStateWithLifecycle()
@@ -189,6 +190,10 @@ fun ChatScreen(
                         { Text("草稿加入持久队列（重启可恢复）") },
                         { sheet = ""; vm.enqueueCurrentDraftToPersistentSchedule() },
                         enabled = draft.isNotBlank() || staged.isNotEmpty(),
+                    )
+                    DropdownMenuItem(
+                        { Text("成果验收与补缺（预期/部分完成）") },
+                        { sheet = "runAcceptance" },
                     )
                     DropdownMenuItem(
                         { Text(if (demoMode) "关闭离线演示模式" else "开启离线演示模式（免密钥）") },
@@ -429,6 +434,20 @@ fun ChatScreen(
                     }
                 }
             }
+            latestV8Spec?.let { vs ->
+                TextButton(
+                    onClick = { sheet = "runAcceptance" },
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 2.dp).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        "成果验收：${vs.statusLabel} · 未交付 ${vs.expectedCount - vs.deliveredCount} 项（点击查看原因与补缺）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (vs.status == RunAcceptanceStatuses.VERIFIED_ALL) androidx.compose.ui.graphics.Color(0xFF1B7A3D) else MaterialTheme.colorScheme.primary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             BudgetSummaryBar(
                 preview = budgetPreview, scopeLimit = previewScopeLimit, maxOutputTokens = maxOutputBudget,
                 onScopeLimitChange = { vm.previewScopeLimit.value = it },
@@ -623,6 +642,9 @@ fun ChatScreen(
             dismissButton = { TextButton({ sheet = "" }) { Text("取消") } })
     }
     if (sheet == "contextEditor") ContextEditorSheet(vm, onClose = { sheet = "" })
+    if (sheet == "runAcceptance") {
+        RunAcceptanceSheet(container, conversationId, task?.runId, onClose = { sheet = "" })
+    }
     budgetBlock?.let { block ->
         BudgetChoiceDialog(
             error = block,

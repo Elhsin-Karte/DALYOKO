@@ -101,6 +101,52 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         )
     }
 
+    val runAcceptanceManager: com.example.dalyoko.harness.RunAcceptanceManager by lazy {
+        com.example.dalyoko.harness.RunAcceptanceManager(
+            db = database,
+            workspaceProvider = { preferDemo ->
+                if (preferDemo) com.example.dalyoko.harness.WorkspaceFiles.demoWorkspace()
+                else com.example.dalyoko.harness.WorkspaceFiles.appWorkspace()
+            },
+            runMissingExecutor = { plan -> executeMissingItemsRun(plan) },
+        )
+    }
+
+    private suspend fun executeMissingItemsRun(plan: com.example.dalyoko.harness.TurnPlan): com.example.dalyoko.harness.MissingRunExecOutcome {
+        val cid = plan.conversationId
+        if (!taskCoordinator.start(plan)) {
+            return com.example.dalyoko.harness.MissingRunExecOutcome("FAILED", error = "补缺启动被拒绝（当前会话已有任务运行或内容过长）")
+        }
+        val runId = taskCoordinator.tasks.value[cid]?.runId
+        val finished = try {
+            kotlinx.coroutines.withTimeoutOrNull(600_000L) {
+                while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(300)
+                true
+            } ?: false
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
+            throw c
+        }
+        if (!finished) {
+            taskCoordinator.stop(cid)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                    while (taskCoordinator.busy(cid)) kotlinx.coroutines.delay(100)
+                    true
+                }
+            }
+            return com.example.dalyoko.harness.MissingRunExecOutcome("RESULT_UNKNOWN", runId, "补缺超时已停止，结果待核对，不自动重跑")
+        }
+        val run = runId?.let { database.agentRunDao().get(it) }
+        return com.example.dalyoko.harness.MissingRunExecOutcome(run?.status ?: "FAILED", runId, run?.error)
+    }
+
     val trialManager: com.example.dalyoko.harness.trial.TrialManager by lazy {
         com.example.dalyoko.harness.trial.TrialManager(
             db = database,

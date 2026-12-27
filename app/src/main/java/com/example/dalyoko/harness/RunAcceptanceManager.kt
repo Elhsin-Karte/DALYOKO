@@ -1,0 +1,504 @@
+package com.example.dalyoko.harness
+
+import androidx.room.withTransaction
+import com.example.dalyoko.data.local.AppDatabase
+import com.example.dalyoko.data.local.ArtifactDeliveryChannels
+import com.example.dalyoko.data.local.MessageRoles
+import com.example.dalyoko.data.local.RunAcceptanceSpecEntity
+import com.example.dalyoko.data.local.RunAcceptanceStatuses
+import com.example.dalyoko.data.local.RunArtifactStatuses
+import com.example.dalyoko.data.local.RunExpectedArtifactEntity
+import com.example.dalyoko.data.local.TrialResultFormats
+import com.example.dalyoko.harness.trial.TrialResultVerifier
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+internal data class ArtifactConditionDto(
+    val requiredSubstrings: List<String> = emptyList(),
+    val minChars: Int = 1,
+)
+
+data class ExpectedArtifactSpec(
+    val label: String,
+    val relativePath: String,
+    val format: String = formatForPath(relativePath),
+    val requiredSubstrings: List<String> = emptyList(),
+    val minChars: Int = 1,
+    val deliveryChannel: String = ArtifactDeliveryChannels.WORKSPACE_FILE,
+) {
+    companion object {
+        fun formatForPath(path: String): String = when {
+            path.endsWith(".md", true) || path.endsWith(".markdown", true) -> TrialResultFormats.MD
+            path.endsWith(".csv", true) -> TrialResultFormats.CSV
+            path.endsWith(".pdf", true) -> TrialResultFormats.PDF
+            path.endsWith(".json", true) -> "JSON"
+            else -> TrialResultFormats.TXT
+        }
+    }
+}
+
+data class AcceptanceSummary(
+    val spec: RunAcceptanceSpecEntity,
+    val items: List<RunExpectedArtifactEntity>,
+) {
+    val statusLabel: String get() = spec.statusLabel
+    val undeliveredItems: List<RunExpectedArtifactEntity> get() = items.filter { it.status != RunArtifactStatuses.DELIVERED }
+}
+
+data class MissingRunExecOutcome(
+    val runStatus: String,
+    val runId: String? = null,
+    val error: String? = null,
+)
+
+data class MissingRetryOutcome(
+    val executed: Boolean,
+    val stopped: Boolean,
+    val reason: String,
+    val summary: AcceptanceSummary,
+    val retryRunId: String? = null,
+)
+
+/**
+ * V8 acceptance and user-triggered missing-item retry.
+ * Run execution status lives in agent_runs and is never mutated here; acceptance has its own tables.
+ * Local verification reuses TrialResultVerifier and never calls any model.
+ */
+class RunAcceptanceManager(
+    private val db: AppDatabase,
+    private val workspaceProvider: (preferDemo: Boolean) -> WorkspaceFiles,
+    private val runMissingExecutor: suspend (TurnPlan) -> MissingRunExecOutcome,
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val retryMutex = Mutex()
+
+    companion object {
+        val RETRY_TOOL_WHITELIST: Set<String> = setOf(
+            "files_list", "files_read", "files_glob", "files_grep", "files_read_range", "files_write", "files_edit",
+        )
+    }
+
+    fun observeSpec(runId: String): Flow<RunAcceptanceSpecEntity?> = db.runAcceptanceDao().observeSpec(runId)
+    fun observeItems(runId: String): Flow<List<RunExpectedArtifactEntity>> = db.runAcceptanceDao().observeItems(runId)
+    fun observeLatestSpec(conversationId: String): Flow<RunAcceptanceSpecEntity?> =
+        db.runAcceptanceDao().observeLatestSpec(conversationId)
+
+    private fun workspaceFor(spec: RunAcceptanceSpecEntity): WorkspaceFiles {
+        val customRoot = spec.workspaceRootPath
+        if (!customRoot.isNullOrBlank()) return WorkspaceFiles(File(customRoot))
+        return workspaceProvider(spec.preferDemo)
+    }
+
+    private fun encodeCondition(spec: ExpectedArtifactSpec): String = json.encodeToString(
+        ArtifactConditionDto(spec.requiredSubstrings.filter { it.isNotBlank() }, spec.minChars.coerceAtLeast(0)),
+    )
+
+    private fun decodeCondition(raw: String): ArtifactConditionDto =
+        runCatching { json.decodeFromString(ArtifactConditionDto.serializer(), raw) }.getOrDefault(ArtifactConditionDto())
+
+    suspend fun declareExpectations(
+        runId: String,
+        specs: List<ExpectedArtifactSpec>,
+        userConfirmed: Boolean = true,
+        providerProfileId: String? = null,
+        model: String? = null,
+        permissionMode: String? = null,
+        budgetPoolKey: String? = null,
+        inputSeed: String? = null,
+        workspaceRootPath: String? = null,
+        preferDemo: Boolean = false,
+    ): AcceptanceSummary {
+        require(userConfirmed) { "预期成果必须经用户确认后才能保存" }
+        require(specs.size <= 50) { "单次预期成果数量不能超过 50 项" }
+        for (s in specs) {
+            require(s.relativePath.isNotBlank()) { "预期成果相对路径不能为空" }
+            require(s.deliveryChannel == ArtifactDeliveryChannels.WORKSPACE_FILE || s.deliveryChannel == ArtifactDeliveryChannels.EXTERNAL_APP) {
+                "不支持的交付渠道：${s.deliveryChannel}"
+            }
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val run = db.agentRunDao().get(runId)
+            val existingSpec = db.runAcceptanceDao().getSpec(runId)
+            val cid = run?.conversationId ?: existingSpec?.conversationId
+                ?: throw IllegalArgumentException("未找到运行记录 runId=$runId，预期成果必须关联真实 run")
+            val resolvedWorkspaceRoot = workspaceRootPath ?: existingSpec?.workspaceRootPath
+            val specEntity = RunAcceptanceSpecEntity(
+                runId = runId,
+                conversationId = cid,
+                status = RunAcceptanceStatuses.NO_EXPECTATIONS,
+                statusLabel = "核验中",
+                expectedCount = specs.size,
+                deliveredCount = 0,
+                providerProfileId = providerProfileId ?: existingSpec?.providerProfileId
+                    ?: run?.let { r -> db.messageDao().get(r.userMessageId)?.provider } ?: "deepseek",
+                model = model ?: existingSpec?.model ?: run?.modelId ?: "deepseek-flash",
+                permissionMode = permissionMode ?: existingSpec?.permissionMode ?: AgentPermissionMode.AUTO_EDIT.storageKey,
+                budgetPoolKey = budgetPoolKey ?: existingSpec?.budgetPoolKey
+                    ?: db.budgetDao().getByRun(runId).firstOrNull()?.poolKey ?: "run:$runId",
+                inputSeed = inputSeed ?: existingSpec?.inputSeed
+                    ?: run?.let { r -> db.messageDao().get(r.userMessageId)?.content } ?: "",
+                preferDemo = if (workspaceRootPath != null || existingSpec?.workspaceRootPath != null) false else preferDemo || (existingSpec?.preferDemo == true),
+                workspaceRootPath = resolvedWorkspaceRoot,
+                createdAt = existingSpec?.createdAt ?: now,
+                updatedAt = now,
+            )
+            val oldItems = db.runAcceptanceDao().getItems(runId)
+            val oldByKey = oldItems.associateBy { it.relativePath + "|" + it.deliveryChannel }
+            db.runAcceptanceDao().deleteItemsForRun(runId)
+            val newItems = specs.map { s ->
+                val key = s.relativePath + "|" + s.deliveryChannel
+                val old = oldByKey[key]
+                RunExpectedArtifactEntity(
+                    id = old?.id ?: UUID.randomUUID().toString(),
+                    runId = runId,
+                    label = s.label.ifBlank { s.relativePath },
+                    relativePath = s.relativePath,
+                    format = s.format.uppercase(),
+                    conditionJson = encodeCondition(s),
+                    deliveryChannel = s.deliveryChannel,
+                    status = "PENDING_CHECK",
+                    detail = "待本地核验",
+                    actualSha256 = null,
+                    actualSizeBytes = 0L,
+                    // New user confirmation resets failure streak while keeping external user-confirm history
+                    consecutiveFailures = 0,
+                    lastAttemptFingerprint = old?.lastAttemptFingerprint,
+                    externalOpenedAt = old?.externalOpenedAt,
+                    userConfirmedAt = old?.userConfirmedAt,
+                    evidenceJson = "[]",
+                    updatedAt = now,
+                )
+            }
+            db.runAcceptanceDao().upsertSpec(specEntity)
+            db.runAcceptanceDao().upsertItems(newItems)
+        }
+        return verifyRun(runId)
+    }
+
+    suspend fun verifyRun(runId: String): AcceptanceSummary = withContext(Dispatchers.IO) {
+        val spec = db.runAcceptanceDao().getSpec(runId)
+            ?: throw IllegalArgumentException("运行 $runId 未声明预期成果")
+        val currentItems = db.runAcceptanceDao().getItems(runId)
+        val ws = runCatching { workspaceFor(spec) }.getOrNull()
+        val now = System.currentTimeMillis()
+
+        val evaluated = currentItems.map { item ->
+            evaluateItem(item, spec, ws, now)
+        }
+        val summaryPair = computeSummaryState(evaluated)
+        db.withTransaction {
+            db.runAcceptanceDao().upsertItems(evaluated)
+            db.runAcceptanceDao().upsertSpec(
+                spec.copy(
+                    status = summaryPair.first,
+                    statusLabel = summaryPair.second,
+                    expectedCount = evaluated.size,
+                    deliveredCount = evaluated.count { it.status == RunArtifactStatuses.DELIVERED },
+                    updatedAt = now,
+                ),
+            )
+        }
+        AcceptanceSummary(
+            spec = spec.copy(
+                status = summaryPair.first, statusLabel = summaryPair.second,
+                expectedCount = evaluated.size,
+                deliveredCount = evaluated.count { it.status == RunArtifactStatuses.DELIVERED },
+                updatedAt = now,
+            ),
+            items = evaluated,
+        )
+    }
+
+    private fun computeSummaryState(items: List<RunExpectedArtifactEntity>): Pair<String, String> {
+        val total = items.size
+        val delivered = items.count { it.status == RunArtifactStatuses.DELIVERED }
+        val pendingConfirm = items.count { it.status == RunArtifactStatuses.PENDING_USER_CONFIRM }
+        return when {
+            total == 0 -> RunAcceptanceStatuses.NO_EXPECTATIONS to "未声明预期成果"
+            delivered == total -> RunAcceptanceStatuses.VERIFIED_ALL to "全部达标 · $delivered/$total"
+            delivered > 0 -> RunAcceptanceStatuses.PARTIAL to "部分完成 · $delivered/$total"
+            pendingConfirm > 0 -> RunAcceptanceStatuses.PENDING_USER_CONFIRM to "待用户确认 · 0/$total"
+            else -> RunAcceptanceStatuses.NOT_DELIVERED to "未交付 · 0/$total"
+        }
+    }
+
+    private fun evidenceJson(item: RunExpectedArtifactEntity, detail: String): String =
+        """[{"label":"打开证据文件","kind":"workspace_file","path":${jsonStr(item.relativePath)}},{"label":"来源运行","kind":"run","runId":${jsonStr(item.runId)},"detail":${jsonStr(detail.take(160))}}]"""
+
+    private fun jsonStr(s: String): String = kotlinx.serialization.json.JsonPrimitive(s).toString()
+
+    private fun sha256File(file: File): String? = runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }.getOrNull()
+
+    private fun evaluateItem(
+        item: RunExpectedArtifactEntity,
+        spec: RunAcceptanceSpecEntity,
+        ws: WorkspaceFiles?,
+        now: Long,
+    ): RunExpectedArtifactEntity {
+        if (item.deliveryChannel == ArtifactDeliveryChannels.EXTERNAL_APP) {
+            val confirmed = item.userConfirmedAt != null
+            val detail = when {
+                confirmed -> "用户已确认外部应用交付"
+                item.externalOpenedAt != null -> "外部应用编辑页已打开，待用户确认交付（不会自动判为已交付）"
+                else -> "外部应用交付待打开编辑页并由用户确认"
+            }
+            val targetFile = ws?.let { w -> runCatching { w.resolve(item.relativePath) }.getOrNull() }
+            val sha = if (confirmed && targetFile != null && targetFile.isFile) sha256File(targetFile) else item.actualSha256
+            return item.copy(
+                status = if (confirmed) RunArtifactStatuses.DELIVERED else RunArtifactStatuses.PENDING_USER_CONFIRM,
+                detail = detail,
+                actualSha256 = sha,
+                actualSizeBytes = if (targetFile != null && targetFile.isFile) targetFile.length() else item.actualSizeBytes,
+                evidenceJson = evidenceJson(item, detail),
+                updatedAt = now,
+            )
+        }
+
+        val file: File? = ws?.let { w -> runCatching { w.resolve(item.relativePath) }.getOrNull() }
+        if (ws == null || file == null) {
+            val detail = "工作区不可用或路径非法/超出沙盒：${item.relativePath.take(120)}"
+            return item.copy(
+                status = RunArtifactStatuses.MISSING, detail = detail,
+                actualSha256 = null, actualSizeBytes = 0L, evidenceJson = evidenceJson(item, detail), updatedAt = now,
+            )
+        }
+        val check = runCatching { TrialResultVerifier.checkFile(file, item.format) }.getOrNull()
+            ?: TrialResultVerifier.CheckOutcome(false, false, false, "文件检查异常")
+
+        val detail: String
+        val status: String
+        if (!check.exists || !check.readable) {
+            status = RunArtifactStatuses.MISSING
+            detail = check.detail
+        } else if (!check.formatValid) {
+            status = RunArtifactStatuses.FORMAT_INVALID
+            detail = check.detail
+        } else {
+            // File readable and format-valid is not enough: verify user-specified content conditions locally.
+            val cond = decodeCondition(item.conditionJson)
+            val isPdf = item.format.equals("PDF", ignoreCase = true)
+            var failReason: String? = null
+            if (!isPdf) {
+                val bytes = runCatching { file.readBytes() }.getOrNull()
+                if (bytes == null || bytes.size > 4 * 1024 * 1024) {
+                    failReason = "内容读取失败或超过内容核验上限"
+                } else {
+                    val text = String(bytes, Charsets.UTF_8)
+                    val missing = cond.requiredSubstrings.filter { !text.contains(it) }
+                    when {
+                        missing.isNotEmpty() -> failReason = "内容条件未达标：缺少关键词 ${missing.joinToString("、") { it.take(40) }}"
+                        text.length < cond.minChars -> failReason = "内容条件未达标：正文长度 ${text.length} 少于要求的最少字符 ${cond.minChars}"
+                    }
+                }
+            }
+            if (failReason != null) {
+                status = RunArtifactStatuses.CONTENT_UNQUALIFIED
+                detail = failReason
+            } else {
+                status = RunArtifactStatuses.DELIVERED
+                detail = if (isPdf) "${check.detail}；格式与页面检查通过" else "${check.detail}；内容条件通过"
+            }
+        }
+        val hash = if (check.exists && check.readable) sha256File(file) else null
+        val size = if (check.exists) file.length() else 0L
+        return item.copy(
+            status = status, detail = detail, actualSha256 = hash, actualSizeBytes = size,
+            evidenceJson = evidenceJson(item, detail), updatedAt = now,
+        )
+    }
+
+    suspend fun markExternalPageOpened(itemId: String): AcceptanceSummary {
+        val item = db.runAcceptanceDao().getItem(itemId) ?: throw IllegalArgumentException("预期成果项不存在：$itemId")
+        require(item.deliveryChannel == ArtifactDeliveryChannels.EXTERNAL_APP) { "仅外部应用交付项支持标记外部编辑页" }
+        val now = System.currentTimeMillis()
+        db.runAcceptanceDao().updateItem(
+            item.copy(
+                externalOpenedAt = now,
+                status = if (item.userConfirmedAt != null) item.status else RunArtifactStatuses.PENDING_USER_CONFIRM,
+                detail = if (item.userConfirmedAt != null) item.detail else "外部应用编辑页已打开，待用户确认交付",
+                updatedAt = now,
+            ),
+        )
+        return verifyRun(item.runId)
+    }
+
+    suspend fun confirmExternalItem(itemId: String, confirmed: Boolean): AcceptanceSummary {
+        val item = db.runAcceptanceDao().getItem(itemId) ?: throw IllegalArgumentException("预期成果项不存在：$itemId")
+        require(item.deliveryChannel == ArtifactDeliveryChannels.EXTERNAL_APP) { "仅外部应用交付项支持外部交付确认" }
+        val now = System.currentTimeMillis()
+        db.runAcceptanceDao().updateItem(
+            item.copy(
+                userConfirmedAt = if (confirmed) now else null,
+                status = if (confirmed) RunArtifactStatuses.DELIVERED else RunArtifactStatuses.PENDING_USER_CONFIRM,
+                updatedAt = now,
+            ),
+        )
+        return verifyRun(item.runId)
+    }
+
+    suspend fun retryMissingItems(runId: String, userTriggered: Boolean = true): MissingRetryOutcome {
+        require(userTriggered) { "只补缺失项只能由用户显式触发，不允许自动重跑" }
+        return retryMutex.withLock { retryMissingLocked(runId) }
+    }
+
+    private suspend fun retryMissingLocked(runId: String): MissingRetryOutcome {
+        val before = verifyRun(runId)
+        val spec = before.spec
+        val missingWorkspace = before.items.filter {
+            it.deliveryChannel == ArtifactDeliveryChannels.WORKSPACE_FILE && it.status != RunArtifactStatuses.DELIVERED
+        }
+        if (missingWorkspace.isEmpty()) {
+            return MissingRetryOutcome(
+                executed = false, stopped = false,
+                reason = "当前没有可由补缺补齐的缺失工作区文件（外部应用项需用户确认交付，或无缺失项）",
+                summary = before,
+            )
+        }
+
+        val fingerprint = computeAttemptFingerprint(spec, missingWorkspace)
+        val eligible = missingWorkspace.filterNot {
+            it.consecutiveFailures >= 2 && it.lastAttemptFingerprint == fingerprint
+        }
+        if (eligible.isEmpty()) {
+            val labels = missingWorkspace.joinToString("、") { it.label }
+            return MissingRetryOutcome(
+                executed = false, stopped = true,
+                reason = "已停止补缺：相同参数连续两次失败且输入未变（$labels）。请修改预期要求或补充资料后再试，不会继续扣费重试",
+                summary = before,
+            )
+        }
+
+        val ws = runCatching { workspaceFor(spec) }.getOrNull()
+        val allowPaths = eligible.mapNotNull { item -> ws?.let { w -> runCatching { w.canonicalRelativePath(item.relativePath) }.getOrNull() } }.toSet()
+        if (allowPaths.isEmpty()) {
+            return MissingRetryOutcome(false, true, "缺失项路径超出工作区沙盒，已拒绝补缺", before)
+        }
+
+        val prompt = buildString {
+            append("【用户触发补缺：只补未通过验收的缺失文件】\n")
+            append("只创建或修正下面列出的未交付文件，严禁修改任何其它文件（已交付文件禁止改动）。\n")
+            eligible.forEachIndexed { idx, item ->
+                val cond = decodeCondition(item.conditionJson)
+                append(idx + 1).append(". 相对路径：").append(item.relativePath)
+                    .append(" ｜名称：").append(item.label)
+                    .append(" ｜格式：").append(item.format)
+                    .append(" ｜必须包含关键词：").append(cond.requiredSubstrings.joinToString("、"))
+                    .append(" ｜最少字符：").append(cond.minChars)
+                    .append(" ｜上次未达标原因：").append(item.detail.take(140)).append('\n')
+            }
+            append("写完后用一句话简述补齐结果。")
+        }
+
+        val modeEnum = AgentPermissionMode.fromStorage(spec.permissionMode)
+        val conv = db.conversationDao().get(spec.conversationId)
+            ?: return MissingRetryOutcome(false, true, "原会话已不存在，未启动补缺", before)
+        val allRows = db.messageDao().getByConversation(spec.conversationId)
+        val allFiles = db.attachmentDao().getByConversation(spec.conversationId)
+        val basePlan = try {
+            planTurn(
+                id = spec.conversationId, conversation = conv, all = allRows, attachments = allFiles,
+                text = prompt, drafts = emptyList(), model = spec.model, thinking = "off",
+                taskMode = modeEnum != AgentPermissionMode.CHAT,
+                permissionMode = modeEnum, providerProfileId = spec.providerProfileId,
+            )
+        } catch (e: Exception) {
+            return MissingRetryOutcome(false, true, "补缺上下文校验未通过：${e.message ?: "分支冲突"}", before)
+        }
+        val plan = basePlan.copy(
+            budgetPoolKey = spec.budgetPoolKey,
+            customWorkspaceRoot = spec.workspaceRootPath,
+            writePathAllowlist = allowPaths,
+            toolWhitelist = RETRY_TOOL_WHITELIST,
+        )
+
+        val execOutcome = try {
+            runMissingExecutor(plan)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            MissingRunExecOutcome("FAILED", error = e.message ?: "补缺执行异常")
+        }
+
+        return withContext(NonCancellable) {
+            val verified = verifyRun(runId)
+            val beforeById = before.items.associateBy { it.id }
+            val now = System.currentTimeMillis()
+            val updatedItems = verified.items.map { fresh ->
+                val attempted = eligible.any { it.id == fresh.id }
+                if (!attempted) return@map fresh
+                if (fresh.status == RunArtifactStatuses.DELIVERED) {
+                    fresh.copy(consecutiveFailures = 0, lastAttemptFingerprint = fingerprint, updatedAt = now)
+                } else {
+                    val prev = beforeById[fresh.id]
+                    val nextCount = if (prev?.lastAttemptFingerprint == fingerprint) (prev.consecutiveFailures + 1) else 1
+                    val extra = if (nextCount >= 2) "；相同参数连续两次失败且输入未变，已停止继续补缺" else ""
+                    fresh.copy(
+                        consecutiveFailures = nextCount,
+                        lastAttemptFingerprint = fingerprint,
+                        detail = (fresh.detail.removeSuffix("；相同参数连续两次失败且输入未变，已停止继续补缺") + extra),
+                        updatedAt = now,
+                    )
+                }
+            }
+            val pair = computeSummaryState(updatedItems)
+            val newSpec = verified.spec.copy(
+                status = pair.first, statusLabel = pair.second,
+                expectedCount = updatedItems.size,
+                deliveredCount = updatedItems.count { it.status == RunArtifactStatuses.DELIVERED },
+                updatedAt = now,
+            )
+            db.withTransaction {
+                db.runAcceptanceDao().upsertItems(updatedItems)
+                db.runAcceptanceDao().upsertSpec(newSpec)
+            }
+            val finalSummary = AcceptanceSummary(newSpec, updatedItems)
+            val attemptedNowFailing = updatedItems.filter { it.id in eligible.map { e -> e.id }.toSet() && it.status != RunArtifactStatuses.DELIVERED }
+            val stoppedNow = attemptedNowFailing.any { it.consecutiveFailures >= 2 }
+            val reason = when {
+                attemptedNowFailing.isEmpty() -> "缺失项已全部补齐并通过本地验收（${finalSummary.statusLabel}）"
+                stoppedNow -> "部分缺失项相同参数连续两次失败且输入未变，已停止继续补缺：" + attemptedNowFailing.filter { it.consecutiveFailures >= 2 }.joinToString("、") { it.label }
+                else -> "本轮补缺结束，本地核验结果：${finalSummary.statusLabel}（未达标：${attemptedNowFailing.joinToString("、") { it.label }}）"
+            }
+            MissingRetryOutcome(
+                executed = true, stopped = stoppedNow, reason = reason,
+                summary = finalSummary, retryRunId = execOutcome.runId,
+            )
+        }
+    }
+
+    private fun computeAttemptFingerprint(spec: RunAcceptanceSpecEntity, items: List<RunExpectedArtifactEntity>): String {
+        val raw = buildString {
+            append(spec.providerProfileId).append('|').append(spec.model).append('|').append(spec.permissionMode).append('\n')
+            append("inputSeed:").append(spec.inputSeed).append('\n')
+            items.sortedBy { it.relativePath }.forEach { item ->
+                append(item.relativePath).append('|').append(item.format).append('|').append(item.conditionJson).append('\n')
+            }
+        }
+        return MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+}

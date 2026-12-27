@@ -32,7 +32,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -53,7 +53,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV1Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -68,12 +68,12 @@ class DatabaseMigrationTest {
     }
 
     @Test
-    fun freshDatabaseIsVersionNineAndSeedsDefaultWorkspace() = runBlocking(Dispatchers.IO) {
+    fun freshDatabaseIsVersionTenAndSeedsDefaultWorkspace() = runBlocking(Dispatchers.IO) {
         val name = "dalyoko-fresh-${UUID.randomUUID()}.db"
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             verifyDefaultWorkspace(database)
 
             database.conversationDao().insert(
@@ -142,7 +142,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             val dao = database.fileSnapshotDao()
@@ -182,7 +182,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             database.fileSnapshotDao().insertIgnore(
@@ -258,7 +258,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             assertEquals(LegacyDatabaseFixture.V2_ANSWER_CONTENT, database.messageDao().get("m2")!!.content)
             assertEquals(2, database.messageDao().getByConversation("c1").size)
@@ -562,7 +562,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool", limitMicros = 500000L, maxRequests = 20, createdAt = 1L, updatedAt = 1L),
@@ -594,7 +594,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool-8", limitMicros = 300000L, maxRequests = 10, createdAt = 1L, updatedAt = 1L),
@@ -646,7 +646,7 @@ class DatabaseMigrationTest {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(9, userVersion(database))
+            assertEquals(10, userVersion(database))
             // Old data preserved
             assertEquals("v8遗留试做组", database.trialGroupDao().get("g8")!!.title)
             assertEquals("v8 分支A的完整成果摘要", database.trialBranchDao().get("b8A")!!.resultSummary)
@@ -682,6 +682,37 @@ class DatabaseMigrationTest {
             database?.close()
             LegacyDatabaseFixture.delete(context, name)
             wsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migratesV9ToV10KeepsRunBudgetAndAcceptanceTablesStartEmpty() = runBlocking(Dispatchers.IO) {
+        val name = "dalyoko-migration-v9-" + UUID.randomUUID().toString() + ".db"
+        LegacyDatabaseFixture.createV9(context, name)
+        val rawDb = android.database.sqlite.SQLiteDatabase.openDatabase(context.getDatabasePath(name).absolutePath, null, 0)
+        try {
+            rawDb.execSQL("INSERT INTO conversations (id, title, currentLeafId, modelId, createdAt, updatedAt, workspaceId) VALUES ('c9', 'v9会话保留', 'u9', 'deepseek-flash', 1, 1, 'default')")
+            rawDb.execSQL("INSERT INTO messages (id, conversationId, parentId, role, content, source, createdAt, status) VALUES ('u9', 'c9', NULL, 'USER', 'v9 提问正文', 'HARNESS', 1, 'COMPLETED')")
+            rawDb.execSQL("INSERT INTO agent_runs (id, conversationId, userMessageId, status, modelId, startedAt, finishedAt, taskMode) VALUES ('r9', 'c9', 'u9', 'COMPLETED', 'deepseek-flash', 1, 2, 1)")
+            rawDb.execSQL("INSERT INTO budget_pools (poolKey, limitMicros, maxRequests, createdAt, updatedAt) VALUES ('pool-r9', 3000000, 40, 1, 1)")
+            rawDb.execSQL("INSERT INTO usage_ledger_entries (attemptId, logicalRequestId, poolKey, workspaceKey, kind, providerProfileId, providerLabel, baseUrl, endpointHost, model, currency, pricingStatus, settlementState, reservedCostMicros, maxTokensReserved, dayKey, createdAt, updatedAt) VALUES ('att9', 'lr9', 'pool-r9', 'default', 'MAIN', 'deepseek', 'DeepSeek', 'https://api.deepseek.com', 'api.deepseek.com', 'deepseek-flash', 'CNY', 'PRICED', 'SETTLED', 0, 1024, '2026-12-27', 1, 1)")
+        } finally {
+            rawDb.close()
+        }
+        var database: AppDatabase? = null
+        try {
+            database = AppDatabase.build(context, name)
+            assertEquals(10, userVersion(database))
+            assertEquals("v9会话保留", database.conversationDao().get("c9")!!.title)
+            assertEquals("v9 提问正文", database.messageDao().get("u9")!!.content)
+            assertEquals("COMPLETED", database.agentRunDao().get("r9")!!.status)
+            assertEquals("pool-r9", database.budgetDao().getPool("pool-r9")!!.poolKey)
+            assertEquals("SETTLED", database.budgetDao().getEntry("att9")!!.settlementState)
+            assertNull(database.runAcceptanceDao().getSpec("r9"))
+            assertTrue(database.runAcceptanceDao().getItems("r9").isEmpty())
+        } finally {
+            database?.close()
+            LegacyDatabaseFixture.delete(context, name)
         }
     }
 

@@ -36,6 +36,7 @@ data class TurnPlan(
     val toolWhitelist: Set<String>? = null,
     val budgetPoolKey: String? = null,
     val customWorkspaceRoot: String? = null,
+    val writePathAllowlist: Set<String>? = null,
 ) {
     val user get() = path.last()
     val selected: List<MessageEntity> = historyLimit?.let { limit ->
