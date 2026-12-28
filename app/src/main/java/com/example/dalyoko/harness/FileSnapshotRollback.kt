@@ -435,7 +435,13 @@ class FileRollbackManager(
                             errors.add("$canonical: $conflictReason，已保留当前文件")
                         } else {
                             if (snapshot.existedBefore) {
-                                ws.restoreBytes(canonical, snapshot.content ?: ByteArray(0))
+                                val preImage = snapshot.content
+                                    ?: throw IOException("快照原始字节缺失（existedBefore=true 但 content 为空），已拒绝写入空内容覆盖原文件")
+                                ws.restoreBytes(canonical, preImage)
+                                val restoredHash = ws.readBytesIfExists(canonical)?.let { sha256HexBytes(it) }
+                                if (restoredHash != preImageHash) {
+                                    throw IOException("回滚写入后哈希与快照不一致，已保留记录待人工核对")
+                                }
                                 restored++
                             } else {
                                 ws.deleteFile(canonical)
@@ -503,6 +509,9 @@ class FileRollbackManager(
         val canonical = ws.canonicalRelativePath(relativePath)
         val snapshot = db.fileSnapshotDao().getForPath(runId, canonical)
             ?: throw IllegalArgumentException("未找到该路径的本轮快照")
+        if (snapshot.existedBefore && snapshot.content == null) {
+            throw IOException("快照原始字节缺失，无法恢复原文件副本")
+        }
         for (attempt in 1..1000) {
             val candidate = ws.canonicalRelativePath(rollbackCopyCandidate(canonical, attempt))
             val created = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, candidate).withLock {

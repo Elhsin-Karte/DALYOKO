@@ -19,6 +19,9 @@ fun decodeToolCalls(value: String?): List<ToolCall> {
     }.getOrDefault(emptyList())
 }
 
+fun decodeToolCallsStrict(value: String): List<ToolCall> =
+    messageJson.decodeFromString<List<ToolCall>>(value)
+
 fun MessageEntity.toAgentMessage(): AgentMessage = AgentMessage(
     role = when (role) {
         MessageRoles.USER -> AgentRole.USER

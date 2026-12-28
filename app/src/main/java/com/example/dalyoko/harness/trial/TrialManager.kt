@@ -444,6 +444,8 @@ class TrialManager(
             } catch (e: Exception) {
                 execResult = BranchExecResult(TrialStatuses.FAILED, summary = "", error = e.message ?: "试做运行异常")
             }
+        } catch (c: CancellationException) {
+            cancelled = true
         } catch (e: Exception) {
             fatalPreparationError = e.message ?: "试做运行前准备失败"
         }

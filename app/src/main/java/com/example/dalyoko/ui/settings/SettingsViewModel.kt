@@ -23,7 +23,11 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setDefaultModel(modelId: String) {
         viewModelScope.launch {
-            container.settingsStore.setDefaultModel(modelId)
+            try {
+                container.settingsStore.setDefaultModel(modelId)
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(container.context, e.message ?: "默认模型保存失败", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 

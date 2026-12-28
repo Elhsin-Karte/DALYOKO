@@ -42,7 +42,11 @@ class ChatViewModel(
     private val id: String,
     private val fresh: Boolean,
     coordinatorOverride: TaskCoordinator? = null,
+    private val draftStoreOverride: com.example.dalyoko.harness.PersistentDraftStore? = null,
 ) : ViewModel() {
+    private val draftStore get() = draftStoreOverride ?: container.persistentDraftStore
+    private val draftRestoreDone = MutableStateFlow(false)
+    private val draftSaveMutex = Mutex()
     private val repo = container.repository
     private val coordinator = coordinatorOverride ?: container.taskCoordinator
     private val snapshotManager get() = container.sendSnapshotManager
@@ -227,19 +231,30 @@ class ChatViewModel(
             }
         }
         viewModelScope.launch {
-            runCatching {
-                val saved = withContext(Dispatchers.IO) { container.persistentDraftStore.load(draftStorageKey) }
-                if (saved != null) {
-                    if (draft.value.isBlank() && saved.text.isNotBlank()) draft.value = saved.text
-                    val restoredStaged = withContext(Dispatchers.IO) { container.persistentDraftStore.loadStaged(draftStorageKey) }
-                    if (staged.value.isEmpty() && restoredStaged.isNotEmpty()) staged.value = restoredStaged
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        draftStore.load(draftStorageKey)?.let { row ->
+                            row.text to com.example.dalyoko.harness.PersistentDraftStore.deserializeStaged(row.stagedJson)
+                        }
+                    }.getOrNull()
                 }
+                if (loaded != null) {
+                    // Non-suspending consecutive assignments on Main: combine never observes a half-restored pair.
+                    if (draft.value.isBlank() && loaded.first.isNotBlank()) draft.value = loaded.first
+                    if (staged.value.isEmpty() && loaded.second.isNotEmpty()) staged.value = loaded.second
+                }
+            } finally {
+                draftRestoreDone.value = true
             }
         }
         viewModelScope.launch {
+            draftRestoreDone.first { it }
             @OptIn(kotlinx.coroutines.FlowPreview::class)
             combine(draft, staged) { d, st -> d to st }.debounce(250).collect { (d, st) ->
-                withContext(Dispatchers.IO) { runCatching { container.persistentDraftStore.save(draftStorageKey, d, st, null) } }
+                draftSaveMutex.withLock {
+                    withContext(Dispatchers.IO) { runCatching { draftStore.save(draftStorageKey, d, st, null) } }
+                }
             }
         }
     }
@@ -248,8 +263,12 @@ class ChatViewModel(
     fun flushDraftToDisk() {
         val d = draft.value
         val st = staged.value
-        container.appScope.launch(kotlinx.coroutines.NonCancellable) {
-            runCatching { container.persistentDraftStore.save(draftStorageKey, d, st, null) }
+        container.appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            draftSaveMutex.withLock {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    runCatching { draftStore.save(draftStorageKey, d, st, null) }
+                }
+            }
         }
     }
 

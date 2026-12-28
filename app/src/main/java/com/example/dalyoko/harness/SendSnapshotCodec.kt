@@ -39,8 +39,13 @@ private val codecJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
 fun encodeAttachmentStamps(stamps: List<AttachmentStamp>): String = codecJson.encodeToString(stamps)
 
+fun decodeAttachmentStampsOrThrow(encoded: String): List<AttachmentStamp> {
+    require(encoded.isNotBlank()) { "附件清单数据为空字符串（格式损坏）" }
+    return codecJson.decodeFromString<List<AttachmentStamp>>(encoded)
+}
+
 fun decodeAttachmentStamps(encoded: String): List<AttachmentStamp> =
-    if (encoded.isBlank()) emptyList() else runCatching { codecJson.decodeFromString<List<AttachmentStamp>>(encoded) }.getOrDefault(emptyList())
+    if (encoded.isBlank()) emptyList() else runCatching { decodeAttachmentStampsOrThrow(encoded) }.getOrDefault(emptyList())
 
 fun AttachmentEntity.toStamp(computeHash: Boolean = true): AttachmentStamp {
     val path = localPath

@@ -170,6 +170,13 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
     for (entity in selected) {
         currentCoroutineContext().ensureActive()
         if (!taskMode && (entity.role == MessageRoles.TOOL || entity.toolCallsJson != null)) continue
+        val strictToolCalls = if (entity.toolCallsJson.isNullOrBlank()) null else try {
+            decodeToolCallsStrict(entity.toolCallsJson)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            throw IllegalArgumentException("历史消息中的工具调用记录损坏（消息 ${entity.id.take(8)}），已停止发送以防丢失工具调用或工具结果上下文", e)
+        }
         val parts = byMessage[entity.id].orEmpty()
         if (parts.isEmpty() && entity.content.isBlank() && entity.toolCallsJson == null && entity.role != MessageRoles.TOOL) continue
         val blocks = if (parts.isEmpty()) null else buildJsonArray {
@@ -193,6 +200,7 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
             }
         }
         result += entity.toAgentMessage().copy(contentBlocks = blocks,
+            toolCalls = strictToolCalls ?: emptyList(),
             reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "")
     }
     val paired = result.withStrictToolPairing()

@@ -195,7 +195,13 @@ class SendSnapshotManager(private val container: AppContainer) {
                 db.sendSnapshotDao().upsert(snap.copy(resultLeafId = targetLeaf, expectedLeaf = targetLeaf, updatedAt = now()))
             }
         }
-        val stamps = decodeAttachmentStamps(snap.attachmentManifestJson)
+        val stamps = try {
+            decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return@withContext "附件清单数据损坏，已暂停发送以防漏发附件（请重新添加附件后再发送）"
+        }
         for (stamp in stamps) {
             val path = stamp.localPath
             if (path != null) {
@@ -249,7 +255,7 @@ class SendSnapshotManager(private val container: AppContainer) {
         val chat = db.conversationDao().get(snap.conversationId)
         val allRows = db.messageDao().getByConversation(snap.conversationId)
         val allFiles = db.attachmentDao().getByConversation(snap.conversationId)
-        val stamps = decodeAttachmentStamps(snap.attachmentManifestJson)
+        val stamps = decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)
         val drafts = stamps.map { it.toDraftAttachment(snap.conversationId) }
             .filter { d -> allFiles.none { it.id == d.id } }
         val permission = AgentPermissionMode.fromStorage(snap.permissionMode)

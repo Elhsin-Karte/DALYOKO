@@ -19,7 +19,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-private val Context.dataStore by preferencesDataStore(name = "dalyoko_settings")
+internal val Context.dataStore by preferencesDataStore(name = "dalyoko_settings")
 
 class SettingsStore(private val context: Context) {
     private val defaultModelKey = stringPreferencesKey("default_model")
@@ -96,6 +96,16 @@ class SettingsStore(private val context: Context) {
             .map { it.copy(isCustom = true) }
     }
 
+    private fun decodePriceRulesForWrite(raw: String?): List<com.example.dalyoko.data.budget.PriceRule> {
+        if (raw == null) return emptyList()
+        if (raw.isBlank()) throw IllegalArgumentException("自定义价目规则数据为空字符串（异常值），已拒绝覆盖写入以保护原有规则")
+        try {
+            return json.decodeFromString<List<com.example.dalyoko.data.budget.PriceRule>>(raw).map { it.copy(isCustom = true) }
+        } catch (e: Exception) {
+            throw IllegalArgumentException("自定义价目规则数据已损坏，已拒绝本次修改以免清空原有规则（原数据未改动）", e)
+        }
+    }
+
     suspend fun budgetConfigSnapshot(): com.example.dalyoko.data.budget.BudgetGateConfig {
         val prefs = context.dataStore.data.first()
         val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
@@ -156,14 +166,14 @@ class SettingsStore(private val context: Context) {
         val fx = runCatching { java.math.BigDecimal(rule.fxRateToCny) }.getOrNull()
         require(fx != null && fx > java.math.BigDecimal.ZERO) { "汇率必须为正数" }
         context.dataStore.edit { prefs ->
-            val list = decodePriceRules(prefs[customPriceRulesKey]).filter { it.ruleId != rule.ruleId } + rule.copy(isCustom = true)
+            val list = decodePriceRulesForWrite(prefs[customPriceRulesKey]).filter { it.ruleId != rule.ruleId } + rule.copy(isCustom = true)
             prefs[customPriceRulesKey] = json.encodeToString(list)
         }
     }
 
     suspend fun deleteCustomPriceRule(ruleId: String) {
         context.dataStore.edit { prefs ->
-            val list = decodePriceRules(prefs[customPriceRulesKey]).filter { it.ruleId != ruleId }
+            val list = decodePriceRulesForWrite(prefs[customPriceRulesKey]).filter { it.ruleId != ruleId }
             prefs[customPriceRulesKey] = json.encodeToString(list)
         }
     }
@@ -250,14 +260,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setDefaultModel(modelId: String) {
         context.dataStore.edit { prefs ->
-            prefs[defaultModelKey] = modelId
             val activeId = prefs[activeProviderIdKey] ?: DEEPSEEK_PROFILE_ID
-            if (activeId != DEEPSEEK_PROFILE_ID) {
-                val custom = decodeCustom(prefs[providerProfilesKey]).map {
+            val custom = if (activeId != DEEPSEEK_PROFILE_ID) {
+                decodeCustomForWrite(prefs[providerProfilesKey]).map {
                     if (it.id == activeId) it.copy(defaultModel = modelId) else it
                 }
-                prefs[providerProfilesKey] = json.encodeToString(custom)
-            }
+            } else null
+            prefs[defaultModelKey] = modelId
+            if (custom != null) prefs[providerProfilesKey] = json.encodeToString(custom)
         }
     }
 
@@ -272,7 +282,7 @@ class SettingsStore(private val context: Context) {
         require(normalized.label.isNotBlank()) { "服务商名称不能为空" }
         require(normalized.defaultModel.isNotBlank()) { "默认模型不能为空" }
         context.dataStore.edit { prefs ->
-            val existing = decodeCustom(prefs[providerProfilesKey]).filter { it.id != normalized.id }
+            val existing = decodeCustomForWrite(prefs[providerProfilesKey]).filter { it.id != normalized.id }
             prefs[providerProfilesKey] = json.encodeToString(existing + normalized)
             if ((prefs[activeProviderIdKey] ?: DEEPSEEK_PROFILE_ID) == normalized.id) {
                 prefs[defaultModelKey] = normalized.defaultModel
@@ -283,7 +293,7 @@ class SettingsStore(private val context: Context) {
     suspend fun deleteProviderProfile(profileId: String) {
         require(profileId != DEEPSEEK_PROFILE_ID) { "内置 DeepSeek 服务不可删除" }
         context.dataStore.edit { prefs ->
-            prefs[providerProfilesKey] = json.encodeToString(decodeCustom(prefs[providerProfilesKey]).filter { it.id != profileId })
+            prefs[providerProfilesKey] = json.encodeToString(decodeCustomForWrite(prefs[providerProfilesKey]).filter { it.id != profileId })
             if (prefs[activeProviderIdKey] == profileId) {
                 prefs[activeProviderIdKey] = DEEPSEEK_PROFILE_ID
                 prefs[defaultModelKey] = BUILT_IN_DEEPSEEK_PROFILE.defaultModel
@@ -329,6 +339,18 @@ class SettingsStore(private val context: Context) {
         return runCatching { json.decodeFromString<List<ProviderProfile>>(raw) }.getOrDefault(emptyList())
             .filter { it.id != DEEPSEEK_PROFILE_ID }
             .distinctBy { it.id }
+    }
+
+    private fun decodeCustomForWrite(raw: String?): List<ProviderProfile> {
+        if (raw == null) return emptyList()
+        if (raw.isBlank()) throw IllegalArgumentException("自定义服务商配置为空字符串（异常值），已拒绝覆盖写入以保护原有配置")
+        try {
+            return json.decodeFromString<List<ProviderProfile>>(raw)
+                .filter { it.id != DEEPSEEK_PROFILE_ID }
+                .distinctBy { it.id }
+        } catch (e: Exception) {
+            throw IllegalArgumentException("自定义服务商配置数据已损坏，已拒绝本次修改以免清空全部服务商（原数据未改动）", e)
+        }
     }
 
     private fun mergeProfiles(raw: String?): List<ProviderProfile> =

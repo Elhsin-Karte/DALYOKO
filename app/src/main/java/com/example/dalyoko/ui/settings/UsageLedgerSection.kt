@@ -165,7 +165,15 @@ fun UsageLedgerSection(container: AppContainer) {
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
-                TextButton(onClick = { scope.launch { settings.deleteCustomPriceRule(r.ruleId) } }) { Text("删除") }
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            settings.deleteCustomPriceRule(r.ruleId)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, e.message ?: "删除单价规则失败", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }) { Text("删除") }
             }
         }
         OutlinedButton(onClick = { addRuleOpen = true }, modifier = Modifier.fillMaxWidth()) { Text("添加自定义单价") }
