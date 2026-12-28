@@ -79,7 +79,7 @@ V5–V8 + V7.2–V8.3 加固版（Room v11）验证记录：
 - Lint：**0 Error**（40 Warning、1 Hint，与既有精确基线一致，本轮改动零新增警告）；
 - Room 非破坏升 **v11**（`MIGRATION_10_11` 仅 `ALTER TABLE` 可空列与回填 `originalSha256`/`originalSizeBytes`，无破坏性回退）：模拟器正式包未覆盖仍是旧版，正式库实测仍 `user_version=10` 且 26 会话、141 消息、39 条运行记录零变化；**源码升级装机后 Room 会升至 v11，此后设备不可直接降级覆盖装回 Room v10/v9 旧包**；
 - TDD 证据：V7.2–V8.2 各轮均先红后绿；**V8.3** 在写桩后实测 **27 个新测试方法修复前红灯**（JVM 8/8 全红在业务断言 + 设备 19 个目标测试全红，另 3 项防回归守卫先通过），修复后全绿；另覆盖评审第五节全部 8 类故障注入表与 3 类备份篡改/配额耗尽注入；
-- **APK 约定**：按用户 2026-12-27 要求，日常更新默认**不导出归档新 APK、不安装正式包**。本机最近归档 `DALYOKO-v7.2.1-room10.apk` 属于上一轮 V7.2.1（Room v10，**不含 V8.1/V8.2/V8.3 代码**），需要 Room v11 的 V8.3 APK 时请明确说「打包」或「打包并装机」；
+- **APK 约定**：日常更新默认不打包不装机，用户明确说「打包」时才构建归档。按用户 2026-12-28 要求已打包正式包（仅归档、未安装）：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v8.3-room11.apk`（Room v11，包名 `com.example.dalyoko`，大小 24,372,571 字节，SHA-256 `71cd9e5aafeec3a25f2a4ec814d0982a0ec32fef61f6fcee09b7fe21d95849df`，签名证书与既有正式留档一致可直接覆盖安装；旧留档 `DALYOKO-v7.2.1-room10.apk` 为 Room v10，设备升 v11 后不可降级覆盖装回）；
 - 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer（仅 JVM），未调用真实付费 API；arm64 物理真机未由代理测试。
 
 详细报告见根目录 `REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md`（上一轮报告 `REPORT-V8.2-EXECUTION-AND-MEMORY.md`）；证据日志保留在本机 `app/build/manual/overnight-2026-12-25/`，不纳入 Git。
