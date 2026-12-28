@@ -200,7 +200,28 @@ object TrialSegmentCodec {
      * disambiguates repeated blocks by line-level anchors and base line position, and refuses ambiguous candidates
      * unless user explicitly confirmed lenient append.
      */
-    fun applySegmentsToTarget(targetText: String, selected: List<ChangeSegment>, lenientAppend: Boolean = false): TargetApplyResult {
+    fun applySegmentsToTarget(
+        targetText: String,
+        selected: List<ChangeSegment>,
+        lenientAppend: Boolean = false,
+        targetModifiedFromBase: Boolean = false,
+    ): TargetApplyResult {
+        // Bug 20: legacy V7.1 records without exact line arrays cannot distinguish 0 lines vs 1 empty line / trailing newline;
+        // never write ambiguous legacy segments directly onto a user target file.
+        val unsafeLegacy = selected.filter { seg ->
+            seg.oldLines == null && (
+                seg.newText.isEmpty() || seg.newText.endsWith('\n') ||
+                    seg.oldText.isEmpty() || seg.oldText.endsWith('\n') ||
+                    seg.removedCount != seg.oldText.split('\n').size
+                )
+        }
+        if (unsafeLegacy.isNotEmpty()) {
+            return TargetApplyResult(
+                false, targetText,
+                "有 ${unsafeLegacy.size} 段历史差异记录缺少精确行数组且存在空行/尾换行行数歧义，已禁止直接写回目标（原件保持不变）；请改用整文件采用或重新运行试做生成新版差异",
+            )
+        }
+
         val working = splitKeep(targetText).toMutableList()
         val unmatched = ArrayList<ChangeSegment>()
         val ordered = selected.sortedWith(compareBy({ it.baseStartLine }, { it.index }))
@@ -208,7 +229,7 @@ object TrialSegmentCodec {
         for (seg in ordered) {
             val oldL = seg.resolvedOldLines()
             val newL = seg.resolvedNewLines()
-            val chosen = chooseSegmentPosition(working, seg, oldL, offsetShift)
+            val chosen = chooseSegmentPosition(working, seg, oldL, offsetShift, targetModifiedFromBase)
             if (chosen == null || chosen < 0 || chosen + oldL.size > working.size) {
                 unmatched.add(seg)
             } else {
@@ -233,6 +254,7 @@ object TrialSegmentCodec {
 
     private fun chooseSegmentPosition(
         working: List<String>, seg: ChangeSegment, oldL: List<String>, offsetShift: Int,
+        targetModifiedFromBase: Boolean = false,
     ): Int? {
         val isV2 = seg.oldLines != null
         // Before/after anchor: null means file-start/end boundary (for v2); legacy non-empty string fallback otherwise.
@@ -256,15 +278,31 @@ object TrialSegmentCodec {
         val exp = (seg.baseStartLine + offsetShift).coerceIn(0, expMax)
         val expBlockOk = if (oldL.size > working.size) false
             else working.subList(exp, exp + oldL.size) == oldL
-        if (expBlockOk && contextMatchesAt(exp)) return exp
 
-        // Full context + exact block match candidates: must be unique to avoid guessing among repeated positions.
+        // Full context + exact block match candidates.
         val ctxMatches = ArrayList<Int>()
         if (oldL.size <= working.size) {
             for (p in 0..(working.size - oldL.size)) {
                 if ((oldL.isEmpty() || working.subList(p, p + oldL.size) == oldL) && contextMatchesAt(p)) ctxMatches.add(p)
             }
         }
+
+        if (targetModifiedFromBase) {
+            // Bug 16: on a target already modified relative to base, local immediate anchors may repeat and exp is only an estimate.
+            // Never blindly return exp; require unique full-context position (or unique exact old block if context edited elsewhere).
+            if (ctxMatches.size == 1) return ctxMatches.first()
+            if (ctxMatches.size > 1) return null
+            if (oldL.isNotEmpty()) {
+                val blockMatches = ArrayList<Int>()
+                for (p in 0..(working.size - oldL.size)) {
+                    if (working.subList(p, p + oldL.size) == oldL) blockMatches.add(p)
+                }
+                if (blockMatches.size == 1) return blockMatches.first()
+            }
+            return null
+        }
+
+        if (expBlockOk && contextMatchesAt(exp)) return exp
         if (ctxMatches.size == 1) return ctxMatches.first()
         if (ctxMatches.size > 1) return null
 

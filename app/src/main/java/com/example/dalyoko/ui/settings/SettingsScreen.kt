@@ -25,8 +25,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -57,6 +59,7 @@ fun SettingsScreen(
     val subagentEnabled by container.settingsStore.subagentEnabled.collectAsStateWithLifecycle(initialValue = false)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var showIntegrityAudit by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -223,6 +226,16 @@ fun SettingsScreen(
 
             HorizontalDivider()
 
+            Text("数据安全与自检", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "主动只读检查消息树、附件文件、文件快照、预算结算、任务状态、差异记录与验收条件完整性；只生成报告，不自动修改数据。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(onClick = { showIntegrityAudit = true }) { Text("数据完整性自检（只读）") }
+
+            HorizontalDivider()
+
             Text("关于", style = MaterialTheme.typography.titleMedium)
             Text(
                 "DALЁKO · 手机工作台\n轻量引擎在本机运行，消息和已确认的附件由所选服务商模型 API 处理。",
@@ -230,6 +243,10 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+
+    if (showIntegrityAudit) {
+        DataIntegrityAuditDialog(container = container, onClose = { showIntegrityAudit = false })
     }
 }
 

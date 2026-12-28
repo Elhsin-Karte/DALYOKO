@@ -1026,6 +1026,17 @@ class TrialManager(
                     else TrialFormatChecks.strictUtf8(targetBytesBefore)
                         ?: return@withContext AdoptOutcome(false, message = "目标文件非严格 UTF-8 文本，不支持文本合入")
 
+                // Bug 15: preview left side uses actual target content (or explicit binary size/hash summary), never "" for whole-file adopt.
+                val targetPreviewBaseText: String = when {
+                    targetBytesBefore == null -> ""
+                    TrialFormatChecks.isUtf8Text(targetBytesBefore) -> TrialFormatChecks.strictUtf8(targetBytesBefore) ?: ""
+                    else -> "（采用前目标为二进制/非 UTF-8 文件：${targetBytesBefore.size} B，sha256=${sha256Hex(targetBytesBefore)}）"
+                }
+                // Bug 16: detect whether target already differs from frozen base so repeated-context placement never trusts exp blindly.
+                val frozenWsForMerge = frozenWorkspaceForGroupOrNull(baseline)
+                val frozenBaseBytes = frozenWsForMerge?.let { w -> runCatching { w.readBytesIfExists(relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
+                val targetModifiedFromBase = (targetBytesBefore?.let { sha256Hex(it) }) != (frozenBaseBytes?.let { sha256Hex(it) })
+
                 val afterBytes: ByteArray
                 var adoptNote = ""
                 if (segmentIndices == null) {
@@ -1041,12 +1052,15 @@ class TrialManager(
                     } catch (e: Exception) {
                         return@withContext AdoptOutcome(false, message = "差异段索引非法，已中止采用：${e.message}")
                     }
-                    val applied = TrialSegmentCodec.applySegmentsToTarget(targetTextBeforeStrict, srcSegs, lenientAppend = confirmConflict)
+                    val applied = TrialSegmentCodec.applySegmentsToTarget(
+                        targetTextBeforeStrict, srcSegs, lenientAppend = confirmConflict,
+                        targetModifiedFromBase = targetModifiedFromBase,
+                    )
                     if (!applied.ok) {
                         return@withContext AdoptOutcome(
                             false, conflict = true,
                             message = applied.reason ?: "按段合入冲突，未修改目标",
-                            conflictDiff = diffTextLines(targetTextBeforeStrict, applied.text),
+                            conflictDiff = diffTextLines(targetPreviewBaseText, if (applied.ok) applied.text else targetPreviewBaseText),
                         )
                     }
                     afterBytes = applied.text.toByteArray(Charsets.UTF_8)
@@ -1055,13 +1069,17 @@ class TrialManager(
                 val finalMessage = adoptNote
 
                 val diffPreviewText = when {
-                    segmentIndices == null -> TrialFormatChecks.strictUtf8(afterBytes) ?: "（二进制内容 ${afterBytes.size} B，sha256=${postHashLabel(afterBytes)}）"
+                    segmentIndices == null -> TrialFormatChecks.strictUtf8(afterBytes)
+                        ?: "（采用后来源为二进制内容：${afterBytes.size} B，sha256=${sha256Hex(afterBytes)}）"
                     else -> {
                         val srcSegs = segmentIndices.filter { it in allSourceSegs.indices }.map { allSourceSegs[it] }
-                        TrialSegmentCodec.applySegmentsToTarget(targetTextBeforeStrict, srcSegs, lenientAppend = true).text
+                        TrialSegmentCodec.applySegmentsToTarget(
+                            targetTextBeforeStrict, srcSegs, lenientAppend = true,
+                            targetModifiedFromBase = targetModifiedFromBase,
+                        ).text
                     }
                 }
-                val diffPreview = diffTextLines(targetTextBeforeStrict, diffPreviewText)
+                val diffPreview = diffTextLines(targetPreviewBaseText, diffPreviewText)
 
                 if (baseChanged && !confirmConflict) {
                     return@withContext AdoptOutcome(
@@ -1077,9 +1095,9 @@ class TrialManager(
                 val preHash = targetBytesBefore?.let { sha256Hex(it) }
                 val existingTarget = if (targetBranch != null) db.trialFileChangeDao().getForPath(targetBranch.id, relativePath) else null
                 val preHunksJson = existingTarget?.segmentsJson ?: "NONE"
-                // Keep BLOB size well below Android CursorWindow limits; raw bytes back branch undo when <= 1 MiB.
-                val preBytesForUndo = if (targetBranch == null) targetBytesBefore
-                    else targetBytesBefore?.takeIf { it.size <= 1024 * 1024 }
+                // Bug 14: store small preBytes (<=512 KiB) in DB to stay far below CursorWindow (~2 MiB) limits, and ALWAYS
+                // persist a verified disk backup `before.bin` for every non-null pre-image (any size, branch or workspace).
+                val preBytesForUndo = targetBytesBefore?.takeIf { it.size <= 512 * 1024 }
 
                 val changeRow: TrialFileChangeEntity? = if (targetBranch != null) {
                     val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
@@ -1090,6 +1108,21 @@ class TrialManager(
                     )
                 } else null
 
+                if (targetBytesBefore != null) {
+                    val backupOk = try {
+                        writeAdoptionPreImageBackup(adoptionId, targetBytesBefore, preHash ?: sha256Hex(targetBytesBefore))
+                    } catch (e: Exception) {
+                        false
+                    }
+                    if (!backupOk) {
+                        deleteAdoptionPreImageBackup(adoptionId)
+                        return@withContext AdoptOutcome(
+                            false,
+                            message = "采用前原文件撤销备份写入或回读哈希校验失败，已拒绝采用，目标原件保持不变",
+                        )
+                    }
+                }
+
                 // PREPARED undo record is persisted in DB BEFORE touching target files/change rows.
                 val entityPrepared = TrialAdoptionEntity(
                     id = adoptionId, groupId = sourceBranch.groupId, sourceBranchId = sourceBranchId,
@@ -1099,7 +1132,15 @@ class TrialManager(
                     appliedIndicesJson = segmentIndices?.joinToString(",") ?: "ALL",
                     status = TrialAdoptionStatuses.PREPARED, createdAt = now,
                 )
-                db.trialAdoptionDao().upsert(entityPrepared)
+                try {
+                    db.trialAdoptionDao().upsert(entityPrepared)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    withContext(kotlinx.coroutines.NonCancellable) { deleteAdoptionPreImageBackup(adoptionId) }
+                    throw ce
+                } catch (e: Exception) {
+                    deleteAdoptionPreImageBackup(adoptionId)
+                    return@withContext AdoptOutcome(false, message = "采用撤销记录落库失败，已拒绝采用并清理临时备份，目标原件未改动")
+                }
                 adoptBeforeWriteHook?.invoke(adoptionId)
 
                 try {
@@ -1119,6 +1160,8 @@ class TrialManager(
                     }
                     adoptAfterWriteBeforeCommitHook?.invoke(adoptionId)
                     db.trialAdoptionDao().upsert(entityPrepared.copy(status = TrialAdoptionStatuses.ACTIVE))
+                    // Small pre-images are already stored in DB preBytes; keep disk backup only when DB preBytes omitted (large files).
+                    if (preBytesForUndo != null) deleteAdoptionPreImageBackup(adoptionId)
                     val modeText = if (segmentIndices == null) "整文件采用" else "按段采用（${segmentIndices.size} 段）"
                     AdoptOutcome(true, adoptionId = adoptionId, message = finalMessage + "已完成$modeText → $targetLabel；可随时撤销恢复")
                 } catch (c: kotlinx.coroutines.CancellationException) {
@@ -1162,58 +1205,143 @@ class TrialManager(
         )
     }
 
+    // ---- Verified pre-image backup storage on disk (Room v10 schema unchanged; avoids multi-MiB CursorWindow BLOB limits) ----
+
+    private fun adoptionBackupRootDir(): File = File(trialResultRootProvider(), "adoption-backups")
+
+    private fun adoptionBackupDirFor(adoptionId: String): File {
+        require(adoptionId.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "非法 adoptionId" }
+        val root = adoptionBackupRootDir().canonicalFile
+        val d = File(root, adoptionId).canonicalFile
+        if (!d.path.startsWith(root.path + File.separator)) throw IllegalArgumentException("撤销备份目录越界")
+        return d
+    }
+
+    private fun writeAdoptionPreImageBackup(adoptionId: String, bytes: ByteArray, expectedHash: String): Boolean = runCatching {
+        val dir = adoptionBackupDirFor(adoptionId)
+        dir.mkdirs()
+        val target = File(dir, "before.bin").canonicalFile
+        val tmp = File(dir, "before.bin.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+        val back = target.readBytes()
+        back.contentEquals(bytes) && sha256Hex(back) == expectedHash
+    }.getOrDefault(false)
+
+    private fun readVerifiedPreImageBackup(entity: TrialAdoptionEntity): ByteArray? = runCatching {
+        if (entity.preHash == null) return@runCatching null
+        val root = adoptionBackupRootDir().canonicalFile
+        val f = File(adoptionBackupDirFor(entity.id), "before.bin").canonicalFile
+        if (!f.path.startsWith(root.path + File.separator) || !f.isFile) return@runCatching null
+        val bytes = f.readBytes()
+        if (sha256Hex(bytes) == entity.preHash) bytes else null
+    }.getOrNull()
+
+    private fun resolvePreImageBytesForUndo(entity: TrialAdoptionEntity): ByteArray? {
+        val b = entity.preBytes ?: readVerifiedPreImageBackup(entity) ?: return null
+        if (entity.preHash != null && sha256Hex(b) != entity.preHash) return null
+        return b
+    }
+
+    private fun deleteAdoptionPreImageBackup(adoptionId: String) {
+        runCatching { adoptionBackupDirFor(adoptionId).deleteRecursively() }
+    }
+
     private suspend fun restoreWorkspaceToPre(entity: TrialAdoptionEntity, ws: WorkspaceFiles): Boolean = runCatching {
-        val pre = entity.preBytes
-        if (pre != null) ws.restoreBytes(entity.relativePath, pre)
-        else if (entity.preHash == null) ws.deleteFile(entity.relativePath)
-        else return@runCatching false
+        if (entity.preHash == null) {
+            ws.deleteFile(entity.relativePath)
+            val checkAbsent = ws.readBytesIfExists(entity.relativePath)
+            return@runCatching checkAbsent == null
+        }
+        val pre = resolvePreImageBytesForUndo(entity) ?: return@runCatching false
+        ws.restoreBytes(entity.relativePath, pre)
         val check = ws.readBytesIfExists(entity.relativePath)
-        if (entity.preHash == null) check == null
-        else check != null && sha256Hex(check) == entity.preHash
+        check != null && sha256Hex(check) == entity.preHash
     }.getOrDefault(false)
 
     private suspend fun restoreBranchToPre(entity: TrialAdoptionEntity): Boolean = runCatching {
         val tid = entity.targetBranchId ?: return@runCatching false
         val branch = db.trialBranchDao().get(tid) ?: return@runCatching false
         val now = System.currentTimeMillis()
-        val preB = entity.preBytes
-        if (preB != null) {
-            persistSingleBranchSnapshotFile(tid, entity.relativePath, preB)
-            val baseline = db.trialBaselineDao().get(branch.groupId)
-            val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
-            val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(entity.relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
-            val liveWs = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
-            val rowBase = frozenBytes ?: runCatching { liveWs.readBytesIfExists(entity.relativePath) }.getOrNull()
-            val row = makeBranchChangeRow(
-                db.trialFileChangeDao().getForPath(tid, entity.relativePath)?.id ?: UUID.randomUUID().toString(),
-                tid, entity.relativePath, preB, rowBase, now,
-            )
-            db.trialFileChangeDao().upsert(row)
-        } else if (entity.preHunksJson == "NONE" || entity.preHash == null) {
+        val preHash = entity.preHash
+        val existingTarget = db.trialFileChangeDao().getForPath(tid, entity.relativePath)
+        // Capture snapshot dir once so write and verification touch the exact same directory.
+        val snapDir = branchSnapshotDir(tid).canonicalFile
+
+        if (preHash == null) {
+            // File absent on target before adopt: remove adopted snapshot first, verify absent, then clear change row.
+            val snapFile = File(snapDir, entity.relativePath).canonicalFile
+            if (!snapFile.path.startsWith(snapDir.path + File.separator)) return@runCatching false
+            if (snapFile.exists() && !snapFile.delete() && snapFile.exists()) return@runCatching false
             db.trialFileChangeDao().deleteForPath(tid, entity.relativePath)
-            runCatching { File(branchSnapshotDir(tid), entity.relativePath).delete() }
-        } else {
-            // Legacy branch adoption without raw preBytes: require valid historical segments before touching state.
-            TrialSegmentCodec.decodeOrThrow(entity.preHunksJson)
-            db.trialFileChangeDao().upsert(
-                TrialFileChangeEntity(
-                    id = UUID.randomUUID().toString(), branchId = tid, relativePath = entity.relativePath,
-                    changeType = TrialChangeTypes.MODIFIED,
-                    baseHash = runCatching { wsHashOrNull(branch.groupId, entity.relativePath) }.getOrNull() ?: entity.baseHashAtAdopt,
-                    segmentsJson = entity.preHunksJson, updatedAt = now,
-                ),
-            )
+            return@runCatching !snapFile.exists() && db.trialFileChangeDao().getForPath(tid, entity.relativePath) == null
         }
+
+        val baseline = db.trialBaselineDao().get(branch.groupId)
+        val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
+        val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(entity.relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
+        val liveWs = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
+        val rowBase = frozenBytes ?: runCatching { liveWs.readBytesIfExists(entity.relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull()
+        val existingRowId = existingTarget?.id ?: UUID.randomUUID().toString()
+
+        val preB = resolvePreImageBytesForUndo(entity)
+        if (preB != null) {
+            // 1) Write & verify raw snapshot bytes on disk BEFORE touching DB change rows.
+            persistSingleBranchSnapshotFile(tid, entity.relativePath, preB, snapDir)
+            val snapBack = readSnapshotFileInDir(snapDir, entity.relativePath)
+            if (snapBack == null || !snapBack.contentEquals(preB) || sha256Hex(snapBack) != preHash) return@runCatching false
+            // 2) Build change row preserving existing row PK (never inserts duplicate rows for same path).
+            val row = makeBranchChangeRow(existingRowId, tid, entity.relativePath, preB, rowBase, now)
+            db.trialFileChangeDao().upsert(row)
+            val after = resolveBranchFileContent(tid, entity.relativePath)
+            return@runCatching after != null && sha256Hex(after) == preHash
+        }
+
+        // Legacy record without preBytes and without disk backup: compute & verify candidate hash IN MEMORY before any write.
+        val baseBytes = rowBase ?: return@runCatching false
+        val candidateBytes = computeLegacyPreImageCandidate(entity, baseBytes) ?: return@runCatching false
+        if (sha256Hex(candidateBytes) != preHash) return@runCatching false
+
+        persistSingleBranchSnapshotFile(tid, entity.relativePath, candidateBytes, snapDir)
+        val snapBack = readSnapshotFileInDir(snapDir, entity.relativePath) ?: return@runCatching false
+        if (sha256Hex(snapBack) != preHash) return@runCatching false
+        val row = makeBranchChangeRow(existingRowId, tid, entity.relativePath, candidateBytes, baseBytes, now)
+        db.trialFileChangeDao().upsert(row)
         val after = resolveBranchFileContent(tid, entity.relativePath)
-        if (entity.preHash == null) after == null
-        else after != null && sha256Hex(after) == entity.preHash
+        after != null && sha256Hex(after) == preHash
     }.getOrDefault(false)
 
-    private suspend fun wsHashOrNull(groupId: String, rel: String): String? {
-        val baseline = db.trialBaselineDao().get(groupId)
-        val ws = frozenWorkspaceForGroupOrNull(baseline) ?: return null
-        val b = runCatching { ws.readBytesIfExists(rel, MAX_BASELINE_FILE_BYTES) }.getOrNull() ?: return null
-        return sha256Hex(b)
+    private fun readSnapshotFileInDir(snapDir: File, relativePath: String): ByteArray? = runCatching {
+        val root = snapDir.canonicalFile
+        val f = File(root, relativePath).canonicalFile
+        if (!f.path.startsWith(root.path + File.separator) || !f.isFile) return@runCatching null
+        f.readBytes()
+    }.getOrNull()
+
+    private fun computeLegacyPreImageCandidate(entity: TrialAdoptionEntity, baseBytes: ByteArray): ByteArray? {
+        if (!TrialFormatChecks.isUtf8Text(baseBytes)) return null
+        val baseText = TrialFormatChecks.strictUtf8(baseBytes) ?: return null
+        return try {
+            if (entity.preHunksJson == "NONE") baseBytes
+            else {
+                val segs = TrialSegmentCodec.decodeOrThrow(entity.preHunksJson)
+                if (segs.any { s -> s.oldLines == null && (s.newText.isEmpty() || s.oldText.isEmpty() || s.newText.endsWith('\n')) }) return null
+                TrialSegmentCodec.applyAllSegments(baseText, segs).toByteArray(Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun rollbackPreparedAdoption(entity: TrialAdoptionEntity): Boolean {
@@ -1227,15 +1355,29 @@ class TrialManager(
                 undoneAt = if (ok) System.currentTimeMillis() else null,
             ),
         )
+        if (ok) deleteAdoptionPreImageBackup(entity.id)
         return ok
     }
 
-    private fun persistSingleBranchSnapshotFile(branchId: String, relativePath: String, bytes: ByteArray) {
-        val dir = branchSnapshotDir(branchId).apply { mkdirs() }
+    private fun persistSingleBranchSnapshotFile(branchId: String, relativePath: String, bytes: ByteArray, targetDir: File = branchSnapshotDir(branchId)) {
+        val dir = targetDir.apply { mkdirs() }
         val f = File(dir, relativePath).canonicalFile
         if (!f.path.startsWith(dir.canonicalPath + File.separator)) throw IllegalArgumentException("分支持久副本路径越界")
         f.parentFile?.mkdirs()
-        f.writeBytes(bytes)
+        val tmp = File(f.parentFile, ".snap-${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(), f.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
     suspend fun undoAdoption(adoptionId: String): AdoptOutcome = adoptMutex.withLock {
@@ -1259,14 +1401,16 @@ class TrialManager(
                     if (curHash == entity.preHash && entity.status != TrialAdoptionStatuses.ACTIVE) {
                         // File already at pre-adopt bytes (e.g. crash before status flip): mark UNDONE idempotently.
                         db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                        deleteAdoptionPreImageBackup(entity.id)
                         return@withContext AdoptOutcome(true, adoptionId = entity.id, message = "文件已处于采用前内容，已幂等收尾撤销记录")
                     }
                     if (curHash != entity.postHash) {
                         return@withContext AdoptOutcome(false, conflict = true, message = "目标工作区文件在采用后又被改动（哈希不一致），为避免丢失新修改未自动覆盖")
                     }
                     val ok = restoreWorkspaceToPre(entity, ws)
-                    if (!ok) return@withContext AdoptOutcome(false, message = "撤销后字节校验未通过，记录已标记待核对")
+                    if (!ok) return@withContext AdoptOutcome(false, message = "撤销后字节校验未通过，未标记已撤销（保留撤销前备份供人工核对）")
                     db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                    deleteAdoptionPreImageBackup(entity.id)
                     AdoptOutcome(true, adoptionId = entity.id, message = "已撤销采用，目标内容已逐字节恢复（哈希校验一致）")
                 } else {
                     val targetBr = db.trialBranchDao().get(entity.targetBranchId)
@@ -1277,14 +1421,16 @@ class TrialManager(
                     val curHash = curBytes?.let { sha256Hex(it) }
                     if (curHash == entity.preHash && entity.status != TrialAdoptionStatuses.ACTIVE) {
                         db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                        deleteAdoptionPreImageBackup(entity.id)
                         return@withContext AdoptOutcome(true, adoptionId = entity.id, message = "分支文件已处于采用前内容，已幂等收尾撤销记录")
                     }
                     if (entity.postHash != null && curHash != entity.postHash) {
                         return@withContext AdoptOutcome(false, conflict = true, message = "目标分支文件在采用后又被修改，未自动覆盖")
                     }
                     val ok = restoreBranchToPre(entity)
-                    if (!ok) return@withContext AdoptOutcome(false, message = "分支撤销恢复后哈希校验未通过，未覆盖新修改")
+                    if (!ok) return@withContext AdoptOutcome(false, message = "分支撤销未能通过逐字节恢复与哈希校验，未标记已撤销（撤销前原文件备份仍保留，未篡改差异记录）")
                     db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                    deleteAdoptionPreImageBackup(entity.id)
                     AdoptOutcome(true, adoptionId = entity.id, message = "已撤销采用，分支文件已逐字节恢复（哈希校验一致）")
                 }
             }
@@ -1347,8 +1493,10 @@ class TrialManager(
                     readFailed -> db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.RESULT_REVIEW))
                     ad.postHash != null && ad.postHash == (curBytes?.let { sha256Hex(it) }) ->
                         db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.ACTIVE))
-                    ad.preHash == (curBytes?.let { sha256Hex(it) }) ->
+                    ad.preHash == (curBytes?.let { sha256Hex(it) }) -> {
                         db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = now))
+                        deleteAdoptionPreImageBackup(ad.id)
+                    }
                     else -> db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.RESULT_REVIEW))
                 }
             }

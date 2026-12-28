@@ -19,6 +19,7 @@ import com.example.dalyoko.data.local.ArtifactDeliveryChannels
 import com.example.dalyoko.data.local.RunAcceptanceStatuses
 import com.example.dalyoko.data.local.RunArtifactStatuses
 import com.example.dalyoko.harness.ExpectedArtifactSpec
+import com.example.dalyoko.harness.isRetryableWorkspaceArtifact
 import com.example.dalyoko.ui.files.WorkspaceFileActions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -66,6 +67,8 @@ private fun itemStatusText(item: com.example.dalyoko.data.local.RunExpectedArtif
     RunArtifactStatuses.FORMAT_INVALID -> "格式不合格"
     RunArtifactStatuses.CONTENT_UNQUALIFIED -> "内容不合格"
     RunArtifactStatuses.PENDING_USER_CONFIRM -> "待用户确认"
+    RunArtifactStatuses.CONTENT_UNVERIFIED -> "待人工核对正文"
+    RunArtifactStatuses.INVALID_CONDITION -> "条件损坏（禁止自动验收/补缺）"
     else -> item.status
 }
 
@@ -206,11 +209,24 @@ fun RunAcceptanceSheet(
                                     }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("确认已交付", style = MaterialTheme.typography.labelSmall) }
                                 }
                             }
+                            if (item.status == RunArtifactStatuses.CONTENT_UNVERIFIED) {
+                                Button(onClick = {
+                                    scope.launch { runCatching { manager.confirmWorkspaceContentItem(item.id, true) }.onFailure { actionError = it.message } }
+                                }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text("确认内容达标（已人工核对 PDF 正文）", style = MaterialTheme.typography.labelSmall)
+                                }
+                            } else if (item.format.equals("PDF", true) && item.status == RunArtifactStatuses.DELIVERED && item.userConfirmedAt != null) {
+                                OutlinedButton(onClick = {
+                                    scope.launch { runCatching { manager.confirmWorkspaceContentItem(item.id, false) }.onFailure { actionError = it.message } }
+                                }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text("撤销人工内容确认", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
                     }
                 }
 
-                val hasWorkspaceMissing = items.any { it.deliveryChannel == ArtifactDeliveryChannels.WORKSPACE_FILE && it.status != RunArtifactStatuses.DELIVERED }
+                val hasWorkspaceMissing = items.any { isRetryableWorkspaceArtifact(it) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = {
@@ -252,23 +268,20 @@ fun RunAcceptanceSheet(
                         enabled = externalPath.isNotBlank(),
                         onClick = {
                             val r = rid ?: return@OutlinedButton
-                            val cur = items.map {
-                                ExpectedArtifactSpec(
-                                    label = it.label, relativePath = it.relativePath, format = it.format,
-                                    deliveryChannel = it.deliveryChannel,
-                                )
-                            }
-                            val next = cur + ExpectedArtifactSpec(
-                                label = externalPath.substringAfterLast('/'), relativePath = externalPath,
-                                format = if (externalPath.endsWith(".md", true)) "MD" else "TXT",
-                                deliveryChannel = ArtifactDeliveryChannels.EXTERNAL_APP,
-                            )
+                            val path = externalPath.trim()
+                            if (path.isEmpty()) return@OutlinedButton
                             scope.launch {
-                                runCatching {
-                                    manager.declareExpectations(r, next, userConfirmed = true, preferDemo = curSpec.preferDemo)
-                                }.onFailure { actionError = it.message }
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching { manager.addExternalItem(r, path) }
+                                }
+                                res.onSuccess {
+                                    actionError = null
+                                    actionMsg = "已添加外部交付项（原有验收条件与失败历史保持不变）"
+                                    externalPath = ""
+                                }.onFailure {
+                                    actionError = it.message ?: "添加外部项失败"
+                                }
                             }
-                            externalPath = ""
                         },
                     ) { Text("添加外部项", style = MaterialTheme.typography.labelSmall) }
                 }

@@ -2,7 +2,7 @@
 
 DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
 
-当前源码基线：**V5–V8 已全部实现 + V7.2/V7.2.1 数据完整性加固版**（Room v10，2026-12-27 北京时间；含 V5–V7、V7.1 试做安全修复、V8 成果验收/部分完成/只补缺失项与 `files_glob`/`files_grep`/`files_read_range`、跨应用设备桥接、多轮 Debug 和性能优化、V7.2 差异算法/二进制原字节/采用原子事务与撤销恢复，以及 V7.2.1 配置/附件清单/工具调用损坏防清空、文件回滚字节核验与草稿并发串行化）。**Room 已升 v10（`MIGRATION_9_10` 非破坏迁移），不可直接降级覆盖装回 Room v9/v8 旧包**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新 V7.2.1 报告见 [REPORT-V7.2.1-DATA-INTEGRITY.md](REPORT-V7.2.1-DATA-INTEGRITY.md)，V7.2 报告见 [REPORT-V7.2-DATA-INTEGRITY.md](REPORT-V7.2-DATA-INTEGRITY.md)，V8 报告见 [REPORT-V8.md](REPORT-V8.md)。
+当前源码基线：**V5–V8 已全部实现 + V7.2/V7.2.1/V8.1 数据完整性与验收可靠性加固版**（Room v10，2026-12-28 北京时间；含 V5–V8 全部能力、V7.1/V7.2/V7.2.1 试做与配置/附件/草稿保护，以及 V8.1 验收外部项防覆盖、PDF 正文人工核对状态、损坏条件禁降级、超大二进制分支文件磁盘备份撤销、冲突预览原文、重复段多解防盲改、搜索真实 256 KiB 与列号居中片段、按项补缺熔断、分页 EOF 语义、验收事务 CAS 防并发覆盖与只读数据完整性自检）。**Room 已升 v10（`MIGRATION_9_10` 非破坏迁移），不可直接降级覆盖装回 Room v9/v8 旧包**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新报告见 [REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md](REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md)（其余 `REPORT-*.md` 在根目录）。
 
 ## 已有能力
 
@@ -72,16 +72,17 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 验证状态
 
-V5–V8 + V7.2/V7.2.1 数据完整性加固版（Room v10）验证记录：
+V5–V8 + V7.2/V7.2.1/V8.1 加固版（Room v10）验证记录：
 
 - JVM 单元测试：**219 项（37 个测试类），0 失败、0 错误、2 项既有条件跳过**（含差异穷举 4,761 对 + 随机 5,000 对往返、2,000 对冲突不改原件等性质测试）；
-- 隔离包设备仪器测试：干净全量 **186 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64），`DatabaseMigrationTest` **10/10** 通过；
-- Lint：**0 Error**（40 Warning、1 Hint）；
-- Room 保持 **v10**：正式包在模拟器 `adb install -r` 覆盖安装后实测 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不可直接降级覆盖装回 Room v9/v8 旧包**；
-- TDD 证据：V7.2 外部评审 10 项 + 自测 2 项全部先红后绿；V7.2.1 同型排查 8 项新测试修复前 8/8 确定性红灯（配置损坏被清空、附件清单损坏漏发、工具结果丢失、回滚写 0 字节、草稿慢加载被删/跨版本混拼/乱序覆盖），修复后 8/8 转绿；
+- 隔离包设备仪器测试：干净全量 **201 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64），`DatabaseMigrationTest` **10/10** 通过；
+- Lint：**0 Error**（40 Warning、1 Hint，精确基线）；
+- Room 保持 **v10**：正式库在模拟器核验 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不可直接降级覆盖装回 Room v9/v8 旧包**；
+- TDD 证据：V7.2（10+2 项）、V7.2.1（8 项）均先红后绿；V8.1 新增 15 个**跨模块集成测试**（真实 Room + 真实文件沙盒/冻结基准 + 真实 Manager + 真实 PDF 渲染页检 + Compose 按钮点击链路 + 真实并发重叠窗口）修复前 **15/15 全部红灯**，修复后全绿并通过干净全量；
+- **APK 约定**：按用户 2026-12-27 要求，日常更新默认**不导出归档新 APK、不安装正式包**。本机最近归档 `DALYOKO-v7.2.1-room10.apk` 属于上一轮 V7.2.1（**不含 V8.1 代码**），需要 V8.1 APK 时请明确说「打包」；
 - 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer（仅 JVM），未调用真实付费 API；arm64 物理真机未由代理测试。
 
-完整报告与截图、APK 归档保留在本机 `app/build/manual/overnight-2026-12-25/`（最新归档 `DALYOKO-v7.2.1-room10.apk`），本仓库内最新报告为根目录 `REPORT-V7.2.1-DATA-INTEGRITY.md`；构建产物和截图不纳入 Git。
+详细报告见根目录 `REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md`；证据日志与截图保留在本机 `app/build/manual/overnight-2026-12-25/`，不纳入 Git。
 
 ## 已知边界
 

@@ -187,16 +187,19 @@ class FileGrepTool(
         val envelopeReserve = 220 + basePath.length * 6 + query.length * 2
 
         scan@ for (rel in targetRels.sorted()) {
-            val preview = runCatching { ws.readText(rel, MAX_GREP_FILE_BYTES) }.getOrNull()
-            if (preview == null || preview.binary || preview.truncated) {
+            // Bug 17: read raw bytes up to exact 256 KiB cap instead of ws.readText which clamps to 64 KiB preview limit.
+            val bytes = runCatching { ws.readBytesIfExists(rel, MAX_GREP_FILE_BYTES.toLong()) }.getOrNull()
+            if (bytes == null || bytes.isEmpty() || !com.example.dalyoko.harness.trial.TrialFormatChecks.isUtf8Text(bytes)) {
                 skippedFiles++
                 continue
             }
-            val lines = preview.text.lineSequence()
+            val lines = String(bytes, Charsets.UTF_8).lineSequence()
             var lineNo = 0
             for (line in lines) {
                 lineNo++
                 val m = regex.find(line) ?: continue
+                val matchStart = m.range.first
+                val matchEnd = m.range.last + 1
                 val currentIdx = matchCounter++
                 if (currentIdx < offset) continue
                 if (itemsJson.size >= limit) {
@@ -204,8 +207,8 @@ class FileGrepTool(
                     truncated = true
                     break@scan
                 }
-                var snippet = line.trim().take(MAX_SNIPPET_CHARS)
-                var entryStr = matchEntryJson(rel, lineNo, snippet)
+                var snippet = centeredSnippet(line, matchStart, matchEnd, MAX_SNIPPET_CHARS)
+                var entryStr = matchEntryJson(rel, lineNo, snippet, matchStart + 1)
                 var entryBytes = entryStr.toByteArray(Charsets.UTF_8).size + 1
                 if (envelopeReserve + usedBytes + entryBytes > maxBytes) {
                     if (itemsJson.isNotEmpty()) {
@@ -213,12 +216,12 @@ class FileGrepTool(
                         truncated = true
                         break@scan
                     }
-                    // Single item larger than budget: shrink snippet until it fits (guarantees progress).
+                    // Single item larger than budget: shrink snippet around match until it fits (guarantees progress).
                     var chars = snippet.length
                     while (chars > 8 && envelopeReserve + usedBytes + entryBytes > maxBytes) {
                         chars = (chars * 3) / 4
-                        snippet = snippet.take(chars) + "…"
-                        entryStr = matchEntryJson(rel, lineNo, snippet)
+                        snippet = centeredSnippet(line, matchStart, matchEnd, chars)
+                        entryStr = matchEntryJson(rel, lineNo, snippet, matchStart + 1)
                         entryBytes = entryStr.toByteArray(Charsets.UTF_8).size + 1
                     }
                     if (envelopeReserve + usedBytes + entryBytes > maxBytes) {
@@ -248,11 +251,32 @@ class FileGrepTool(
         return result
     }
 
-    private fun matchEntryJson(rel: String, lineNo: Int, snippet: String): String = buildJsonObject {
+    private fun matchEntryJson(rel: String, lineNo: Int, snippet: String, column: Int): String = buildJsonObject {
         put("path", rel)
         put("line", lineNo)
+        put("column", column)
         put("text", snippet)
     }.toString()
+
+    /** Snippet of length <= maxChars centered on [matchStart, matchEnd) so the matched text is never sliced out when it fits. */
+    private fun centeredSnippet(line: String, matchStart: Int, matchEnd: Int, maxChars: Int): String {
+        val n = line.length
+        val mLen = (matchEnd - matchStart).coerceAtLeast(0)
+        if (maxChars <= 0) return ""
+        if (n <= maxChars) return line
+        val cap = maxChars.coerceAtMost(n)
+        if (cap >= mLen) {
+            val extra = cap - mLen
+            var s = (matchStart - extra / 3).coerceIn(0, n - cap)
+            if (s + cap < matchEnd) s = (matchEnd - cap).coerceIn(0, n - cap)
+            var body = line.substring(s, s + cap)
+            if (s < matchStart && s > 0) body = "…" + body.drop(1)
+            if (s + cap > matchEnd && s + cap < n) body = body.dropLast(1) + "…"
+            return body
+        }
+        val s2 = matchStart.coerceIn(0, n - cap)
+        return line.substring(s2, s2 + cap)
+    }
 
     companion object {
         const val TOOL_NAME = "files_grep"
@@ -312,7 +336,7 @@ class FileReadRangeTool(
         var lineNo = 0
         var lastConsumed = startLine - 1
         var hitFileEof = false
-        var rangeDone = false
+        var stoppedAfterPullWithoutAdd = false
 
         val reserveBytes = 140 + canonicalRel.toByteArray(Charsets.UTF_8).size * 2
 
@@ -320,6 +344,9 @@ class FileReadRangeTool(
 
         file.inputStream().bufferedReader(Charsets.UTF_8).use { br ->
             while (true) {
+                // Stop on limit/endLine BEFORE pulling another line so lastConsumed always tracks last returned line.
+                if (linesOut.size >= limit) break
+                if (endLine != null && lastConsumed >= endLine) break
                 val rawLine = br.readLine()
                 if (rawLine == null) {
                     hitFileEof = true
@@ -327,13 +354,6 @@ class FileReadRangeTool(
                 }
                 lineNo++
                 if (lineNo < startLine) continue
-                if (endLine != null && lineNo > endLine) {
-                    rangeDone = true
-                    break
-                }
-                if (linesOut.size >= limit || (endLine != null && lastConsumed >= endLine)) {
-                    break
-                }
                 var rendered = if (rawLine.length > MAX_SINGLE_LINE_CHARS) {
                     rawLine.take(MAX_SINGLE_LINE_CHARS) + "…[单行超${MAX_SINGLE_LINE_CHARS}字符已截断]"
                 } else rawLine
@@ -342,6 +362,8 @@ class FileReadRangeTool(
                 val currentUsed = linesOut.sumOf { JsonPrimitive(it).toString().toByteArray(Charsets.UTF_8).size + 1 }
                 if (reserveBytes + currentUsed + elemBytes > maxBytes) {
                     if (linesOut.isNotEmpty()) {
+                        // Line `lineNo` was pulled but not returned: it remains available at nextStartLine, so NOT file eof.
+                        stoppedAfterPullWithoutAdd = true
                         break
                     }
                     var keep = rendered.length
@@ -358,22 +380,24 @@ class FileReadRangeTool(
                 }
                 linesOut.add(formatted)
                 lastConsumed = lineNo
-                if (endLine != null && lastConsumed >= endLine) {
-                    rangeDone = true
-                    break
-                }
+            }
+            // Peek next line when stream is right after lastConsumed to report exact file EOF even when stopping at endLine/limit.
+            if (!hitFileEof && !stoppedAfterPullWithoutAdd) {
+                hitFileEof = br.readLine() == null
             }
         }
 
-        val eof = hitFileEof || rangeDone
+        // Bug 21: eof strictly means file end, and eof=true iff nextStartLine is null.
+        val eof = hitFileEof
         val nextStart = lastConsumed + 1
+        val reportedEnd = if (linesOut.isEmpty()) startLine - 1 else lastConsumed
         return buildJsonObject {
             put("path", canonicalRel)
             put("startLine", startLine)
-            put("endLine", lastConsumed)
+            put("endLine", reportedEnd)
             put("lines", buildJsonArray { linesOut.forEach { add(JsonPrimitive(it)) } })
             put("eof", eof)
-            put("nextStartLine", if (!hitFileEof) JsonPrimitive(nextStart) else JsonNull)
+            put("nextStartLine", if (!eof) JsonPrimitive(nextStart) else JsonNull)
             put("maxBytes", maxBytes)
         }.toString()
     }

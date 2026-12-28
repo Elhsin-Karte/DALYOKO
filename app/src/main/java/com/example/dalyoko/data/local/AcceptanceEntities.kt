@@ -18,6 +18,8 @@ object RunArtifactStatuses {
     const val FORMAT_INVALID = "FORMAT_INVALID"
     const val CONTENT_UNQUALIFIED = "CONTENT_UNQUALIFIED"
     const val PENDING_USER_CONFIRM = "PENDING_USER_CONFIRM"
+    const val CONTENT_UNVERIFIED = "CONTENT_UNVERIFIED"
+    const val INVALID_CONDITION = "INVALID_CONDITION"
 }
 
 object ArtifactDeliveryChannels {
