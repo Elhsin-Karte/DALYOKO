@@ -2,7 +2,7 @@
 
 DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
 
-当前源码基线：**V5–V8 已全部实现 + V7.2–V8.3 数据完整性、执行一致性、文件恢复与上下文可靠性加固版**（**Room v11**，2026-12-28 北京时间；含 V5–V8 全部能力、V8.1/V8.2 验收与执行环境一致性加固，以及 **V8.3 合并落地评审建议的 V8.3/V8.4/V8.5 全部 19 项新 Bug 修复**（Bug 42 在 V8.2 已修并补防回归）：回滚快照+操作记录原子事务、严格工作区解析禁回退默认目录、单文件回滚立即持久化与幂等重试、快照原始 SHA-256/长度校验、全文件哈希预览、新建文件禁恢复空副本并支持另选目录导出；最近完整轮助手回复与工具结果保留、长消息滑窗全覆盖分段与关键词-正文一致、110 万字级无中段省略分层摘要、预览与生成共享显式引用、负减少率显示「预计增加」、16 段硬上限三层拦截、演示本地摘要 0 模型调用统计；自检扩至 8 维度（跨会话父节点、O(n) 迭代环路检测、快照哈希深度/快速模式、一致性读事务）；新增 **`.dalyoko` 完整备份与验证恢复**（不含密钥、SHA-256 全条目校验、原子替换保护旧备份、合并/独立副本两种模式）与 **v7–v10→v11 跨版本迁移矩阵**）。**Room 由 v10 非破坏升级至 v11（`MIGRATION_10_11` 可空列与回填），一旦升级 v11 的设备不可直接降级覆盖装回 v10/v9 旧包**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新报告见 [REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md](REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md)（其余 `REPORT-*.md` 在根目录）。
+当前源码基线：**V5–V8 已全部实现 + V7.2–V8.3.1 数据完整性、执行一致性、回滚可靠性与上下文/备份可靠性加固版**（**Room v11**，2026-12-28 北京时间；含 V5–V8、V8.1/V8.2 与 V8.3 全部能力（Bug 1–53 修复、8 维一致性自检、迁移矩阵），并落地 **V8.3.1 第五轮评审 Bug 54–61 全部修复**：回滚读取失败绝不误判为文件已删除、目录/超 4 MiB/PENDING_REVIEW 不静默标记已回滚（真删除仍可幂等确认）；多分段长对话自动预热跳过截断摘要、`PrewarmedSummary` 完整覆盖+哈希+策略版本校验后才可复用、正式压缩含演示路径全量分片无中段省略；后台 `preserveBrowserLeaf` 运行全程不改用户浏览叶且仅条件恢复未触碰叶（用户中途切到 C 保持 C）；备份改为单一 Room 事务一致性快照 + 附件暂存副本版本核对、`AttachmentCoverage` 与 `COMPLETE/PARTIAL/INVALID/UNVERIFIED` 分级及缺失/远程清单可查、最终保存位置流式回读 SHA-256 比对（不可回读明确提示未回读验证）、恢复前孤立附件/叶指针/引用一致性校验、纳入检查点元数据 `context_checkpoints`（可选条目向后兼容 V8.3 备份）并重映射引用 ID、恢复清除 `remoteFileId` 并按服务商+账号 Key 指纹范围决定远程 ID 复用；统一命名「**聊天记录完整备份与恢复**」并精确说明凭据与范围边界；完成**百万字级全链路合成演练**（110 万字、5,000 初始消息、80 子分支、130 附件、200 哨兵，跨库独立副本+合并恢复与深度自检、再发送全部通过））。**Room 保持 v11（v10→v11 非破坏升级后不可直接降级覆盖装回 v10/v9 旧包）**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新报告见 [REPORT-V8.3.1-ROLLBACK-PREWARM-BACKUP.md](REPORT-V8.3.1-ROLLBACK-PREWARM-BACKUP.md)（上一轮 V8.3 报告 `REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md`，其余 `REPORT-*.md` 在根目录）。
 
 ## 已有能力
 
@@ -72,17 +72,18 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 验证状态
 
-V5–V8 + V7.2–V8.3 加固版（Room v11）验证记录：
+V5–V8 + V7.2–V8.3.1 加固版（Room v11）验证记录：
 
-- JVM 单元测试：**248 项（45 个测试类），0 失败、0 错误、2 项既有条件跳过**（含差异穷举 4,761 对 + 随机 5,000 对往返、2,000 对冲突不改原件等性质测试、预算对账/深 JSON/CSV/HTTP 上限测试，以及 V8.3 上下文完整性 8 项纯 JVM 测试）；
-- 隔离包设备仪器测试：干净全量 **247 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64 模拟器，2 GB RAM / 2 核），迁移测试 `DatabaseMigrationTest` **10/10** 与 `MigrationMatrixInstrumentedTest` **5/5** 合计 **15/15** 通过（覆盖 v1–v10 各起点升 v11、原始哈希回填与重复启动幂等）；
-- Lint：**0 Error**（40 Warning、1 Hint，与既有精确基线一致，本轮改动零新增警告）；
-- Room 非破坏升 **v11**（`MIGRATION_10_11` 仅 `ALTER TABLE` 可空列与回填 `originalSha256`/`originalSizeBytes`，无破坏性回退）：模拟器正式包未覆盖仍是旧版，正式库实测仍 `user_version=10` 且 26 会话、141 消息、39 条运行记录零变化；**源码升级装机后 Room 会升至 v11，此后设备不可直接降级覆盖装回 Room v10/v9 旧包**；
-- TDD 证据：V7.2–V8.2 各轮均先红后绿；**V8.3** 在写桩后实测 **27 个新测试方法修复前红灯**（JVM 8/8 全红在业务断言 + 设备 19 个目标测试全红，另 3 项防回归守卫先通过），修复后全绿；另覆盖评审第五节全部 8 类故障注入表与 3 类备份篡改/配额耗尽注入；
-- **APK 约定**：日常更新默认不打包不装机，用户明确说「打包」时才构建归档。按用户 2026-12-28 要求已打包正式包（仅归档、未安装）：`D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v8.3-room11.apk`（Room v11，包名 `com.example.dalyoko`，大小 24,372,571 字节，SHA-256 `71cd9e5aafeec3a25f2a4ec814d0982a0ec32fef61f6fcee09b7fe21d95849df`，签名证书与既有正式留档一致可直接覆盖安装；旧留档 `DALYOKO-v7.2.1-room10.apk` 为 Room v10，设备升 v11 后不可降级覆盖装回）；
+- JVM 单元测试：干净全量 **252 项（46 个测试类），0 失败、0 错误、2 项既有条件跳过**（含差异穷举/随机往返与冲突不改原件性质测试、预算对账/深 JSON/CSV/HTTP 上限测试，以及 V8.3 上下文完整性 8 项与 V8.3.1 缓存复用/覆盖纯逻辑 4 项 JVM 测试）；
+- 隔离包设备仪器测试：干净全量 **263 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64 模拟器，2 GB RAM / 2 核），迁移测试 `DatabaseMigrationTest` **10/10** 与 `MigrationMatrixInstrumentedTest` **5/5** 合计 **15/15** 通过（覆盖 v1–v10 各起点升 v11、原始哈希回填与重复启动幂等）；
+- Lint：干净 `lintDebug` **0 Error**（40 Warning、1 Hint，与既有精确基线一致，本轮改动零新增警告）；
+- **百万字全链路合成演练**（`V84MillionCharStressDrillInstrumentedTest`）：1,100,000 字正文、5,000 初始消息、80 子分支、200 编辑节点、130 附件、50 固定事实、100 引用、200 哨兵、20 检查点元数据，经编辑重生成、开启预热下的全量分片压缩（输入哨兵覆盖率 **100%**，预热窗口 0 次截断预热调用）、备份、全新库 `INDEPENDENT_COPY`（按 ID 映射图同构核验）与 `MERGE_ORIGINAL_IDS` 双恢复（5,004 条消息哈希与父子链 100% 匹配、102 分支可达、130 附件哈希全中）、8 维深度自检全 PASS 及恢复后再次发送成功；峰值 Java 堆约 **58.8 MB**（上限 192 MB）、峰值 PSS 约 **237.8 MB**；
+- Room 保持 **v11**（本轮无表结构变更、零新增迁移；V8.3 起 `MIGRATION_10_11` 仅可空列与回填）：模拟器正式包从未由代理覆盖安装，正式库经规范 WAL 副本核验仍 `user_version=10`、26 会话、141 消息；**一旦给设备安装并启动源码新版正式包，Room 会升至 v11，此后设备不可直接降级覆盖装回 Room v10/v9 旧包**；
+- TDD 证据：V7.2–V8.3 各轮均先红后绿；**V8.3.1** 在写桩后实测 **16 个目标测试方法修复前红灯**（JVM 1 项红在缓存策略业务断言 + 设备 15 项全部红在 `AssertionError`/`ComparisonFailure` 且无异常错误，另 4 项纯守卫先通过），修复后定向与干净全量全绿；12 项 T54–T61 验收条件全部覆盖；
+- **APK 约定**：日常更新默认不打包不装机，用户明确说「打包」时才构建归档。本机与 GitHub Release `v8.3-room11` 上的 `DALYOKO-v8.3-room11.apk` 是 **V8.3** 版本（Room v11，大小 24,372,571 字节，SHA-256 `71cd9e5aafeec3a25f2a4ec814d0982a0ec32fef61f6fcee09b7fe21d95849df`），**不包含本轮 V8.3.1 修复**；设备若已升 v11 库则不可覆盖装回旧 v10 留档 `DALYOKO-v7.2.1-room10.apk`。需要 V8.3.1 APK 时请明确说「打包」或「打包并更新 Release」；
 - 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer（仅 JVM），未调用真实付费 API；arm64 物理真机未由代理测试。
 
-详细报告见根目录 `REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md`（上一轮报告 `REPORT-V8.2-EXECUTION-AND-MEMORY.md`）；证据日志保留在本机 `app/build/manual/overnight-2026-12-25/`，不纳入 Git。
+详细报告见根目录 `REPORT-V8.3.1-ROLLBACK-PREWARM-BACKUP.md`（上一轮报告 `REPORT-V8.3-ROLLBACK-CONTEXT-BACKUP.md`）；证据日志保留在本机 `app/build/manual/overnight-2026-12-25/v831-2026-12-28/`，不纳入 Git。
 
 ## 已知边界
 

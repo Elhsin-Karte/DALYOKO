@@ -213,3 +213,30 @@ object ContextCompactor {
     const val CHECKPOINT_ACK =
         "我已完整读取上述上下文摘要，并将在后续回复中沿用其中的目标、约束与关键结论。请告诉我下一步需要做什么。"
 }
+
+data class PrewarmedSummary(
+    val text: String,
+    val coveredMessageIds: List<String>,
+    val sourceHash: String,
+    val strategyVersion: Int,
+    val completeCoverage: Boolean,
+)
+
+fun transcriptSourceHash(path: List<MessageEntity>): String {
+    val md = java.security.MessageDigest.getInstance("SHA-256")
+    for (m in path) {
+        md.update("${m.id}|${m.role}|${m.content}\n".toByteArray(Charsets.UTF_8))
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+fun canReusePrewarmedSummary(
+    entry: PrewarmedSummary?,
+    path: List<MessageEntity>,
+    expectedStrategyVersion: Int = CURRENT_SUMMARY_POLICY_VERSION,
+): Boolean = entry != null &&
+    entry.completeCoverage &&
+    entry.strategyVersion == expectedStrategyVersion &&
+    entry.coveredMessageIds == path.map { it.id } &&
+    entry.sourceHash == transcriptSourceHash(path) &&
+    entry.text.isNotBlank()

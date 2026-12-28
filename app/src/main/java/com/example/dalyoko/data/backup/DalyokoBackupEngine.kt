@@ -12,6 +12,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -27,6 +29,55 @@ import org.json.JSONObject
 
 enum class RestoreMode { MERGE_ORIGINAL_IDS, INDEPENDENT_COPY }
 
+enum class BackupStatus { COMPLETE, PARTIAL, INVALID, UNVERIFIED }
+
+data class AttachmentCoverage(
+    val totalRecords: Int,
+    val includedFiles: Int,
+    val missingLocalFiles: Int,
+    val remoteOnlyFiles: Int,
+    val unreadableFiles: Int,
+) {
+    val isComplete: Boolean get() = totalRecords == includedFiles &&
+        missingLocalFiles == 0 && remoteOnlyFiles == 0 && unreadableFiles == 0
+}
+
+data class MissingAttachmentInfo(
+    val id: String,
+    val fileName: String,
+    val category: String,
+    val reason: String,
+) {
+    companion object {
+        const val CATEGORY_MISSING_LOCAL = "MISSING_LOCAL"
+        const val CATEGORY_UNREADABLE = "UNREADABLE"
+        const val CATEGORY_REMOTE_ONLY = "REMOTE_ONLY"
+    }
+}
+
+fun formatAttachmentCoverageSummary(conversationCount: Int, messageCount: Int, cov: AttachmentCoverage): String {
+    val base = "已备份 $conversationCount 个会话、$messageCount 条消息和 ${cov.includedFiles}/${cov.totalRecords} 个附件。"
+    val parts = ArrayList<String>()
+    if (cov.missingLocalFiles > 0 || cov.unreadableFiles > 0) {
+        parts += when {
+            cov.unreadableFiles > 0 && cov.missingLocalFiles > 0 -> "${cov.missingLocalFiles} 个附件缺失、${cov.unreadableFiles} 个附件不可读"
+            cov.unreadableFiles > 0 -> "${cov.unreadableFiles} 个附件不可读"
+            else -> "${cov.missingLocalFiles} 个附件缺失"
+        }
+    }
+    if (cov.remoteOnlyFiles > 0) parts += "${cov.remoteOnlyFiles} 个远程附件未包含本地字节"
+    if (parts.isEmpty()) return base + "全部本地附件原始字节均已打包。"
+    return base + "另有 " + parts.joinToString("，") + "，备份仅保留其历史记录（部分备份 PARTIAL）。"
+}
+
+data class DestinationWriteResult(
+    val ok: Boolean,
+    val verifiedAtDestination: Boolean,
+    val reason: String = "",
+    val bytes: Long = 0L,
+    val sha256: String = "",
+)
+
 data class BackupVerification(
     val ok: Boolean,
     val reason: String = "",
@@ -34,6 +85,9 @@ data class BackupVerification(
     val messageCount: Int = 0,
     val attachmentCount: Int = 0,
     val checksumVerifiedEntries: Int = 0,
+    val coverage: AttachmentCoverage = AttachmentCoverage(0, 0, 0, 0, 0),
+    val status: BackupStatus = if (ok) BackupStatus.COMPLETE else BackupStatus.INVALID,
+    val missingAttachments: List<MissingAttachmentInfo> = emptyList(),
 )
 
 data class RestoreResult(
@@ -51,14 +105,18 @@ data class ExportResult(
     val bytes: Long = 0L,
     val conversationCount: Int = 0,
     val error: String = "",
+    val coverage: AttachmentCoverage = AttachmentCoverage(0, 0, 0, 0, 0),
+    val status: BackupStatus = BackupStatus.COMPLETE,
+    val missingAttachments: List<MissingAttachmentInfo> = emptyList(),
+    val sha256: String = "",
+    val messageCount: Int = 0,
 )
 
 /**
- * Portable .dalyoko (standard ZIP) full backup and verified restore engine.
- * - Exports conversations, full branch message trees, attachment metadata + content-addressed blobs, pins and references.
- * - NEVER exports API keys, SharedPreferences, keystore or credential stores.
- * - Writes to a unique .tmp file first, self-verifies, then atomically replaces target: quota/I/O failure never touches old backup or DB.
- * - verifyBackup checks every entry SHA-256/size, blob linkage, message parent same-conversation integrity and acyclic graph before any write.
+ * Portable .dalyoko (standard ZIP) chat-history backup and verified restore engine.
+ * Scope: conversations, full branch message trees, attachment metadata + available local bytes, pins, references,
+ * and checkpoint metadata (context_checkpoints). Workspace files, ledgers, schedules are out of scope.
+ * Credential store is never read; chat bodies and attachments are exported verbatim (user-pasted secrets in content would export).
  */
 class DalyokoBackupEngine(
     private val db: AppDatabase,
@@ -71,6 +129,7 @@ class DalyokoBackupEngine(
         private const val TABLE_ATT = "attachments"
         private const val TABLE_PINS = "context_pins"
         private const val TABLE_REFS = "context_references"
+        private const val TABLE_CK_META = "context_checkpoints"
         private val TABLE_FILES = linkedMapOf(
             TABLE_CONV to "tables/conversations.json",
             TABLE_MSG to "tables/messages.json",
@@ -78,8 +137,17 @@ class DalyokoBackupEngine(
             TABLE_PINS to "tables/context_pins.json",
             TABLE_REFS to "tables/context_references.json",
         )
+        // Optional on verify so older V8.3 backups without checkpoint meta remain restorable.
+        private val OPTIONAL_TABLE_FILES = linkedMapOf(
+            TABLE_CK_META to "tables/context_checkpoints.json",
+        )
+        private val ALL_EXPORT_TABLES = linkedMapOf<String, String>().apply {
+            putAll(TABLE_FILES)
+            putAll(OPTIONAL_TABLE_FILES)
+        }
         private val BLOB_NAME_REGEX = Regex("^blobs/[0-9a-f]{64}\\.bin$")
         private const val CHUNK = 64 * 1024
+        const val CREDENTIAL_NOTICE = "不读取应用凭据库。聊天正文及附件将按原内容导出，请妥善保管备份文件。"
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
@@ -95,10 +163,10 @@ class DalyokoBackupEngine(
                 if (n > 0) md.update(buf, 0, n)
             }
         }
-        return md.digest().joinToString("") { "%02x".format(it) }
+        return hexLower(md.digest())
     }
 
-    private class QuotaOutputStream(out: java.io.OutputStream, private val quotaBytes: Long?) : FilterOutputStream(out) {
+    private class QuotaOutputStream(out: OutputStream, private val quotaBytes: Long?) : FilterOutputStream(out) {
         private var total = 0L
         override fun write(b: Int) {
             total++
@@ -148,27 +216,24 @@ class DalyokoBackupEngine(
 
     private fun hexLower(digestBytes: ByteArray): String = digestBytes.joinToString("") { "%02x".format(it) }
 
-    private suspend fun queryTableRowsForConversations(table: String, convIds: List<String>): ByteArray = withContext(Dispatchers.IO) {
+    /** Non-suspend: MUST be called inside db.withTransaction on the transaction coroutine context. */
+    private fun queryTableRowsJsonLocked(table: String, convIds: List<String>): List<JSONObject> {
+        val combined = ArrayList<JSONObject>()
+        val sdb = db.openHelper.writableDatabase
         if (table == TABLE_CONV) {
-            val combined = ArrayList<org.json.JSONObject>()
-            val sdb = db.openHelper.writableDatabase
             for (cid in convIds) {
-                sdb.query("SELECT * FROM $table WHERE id = ?", arrayOf(cid)).use { c ->
-                    while (c.moveToNext()) {
-                        combined += cursorRowToJsonObject(c)
-                    }
+                sdb.query("SELECT * FROM $table WHERE id = ? ORDER BY createdAt ASC, rowid ASC", arrayOf(cid)).use { c ->
+                    while (c.moveToNext()) combined += cursorRowToJsonObject(c)
                 }
             }
-            return@withContext jsonObjectsToArrayBytes(combined)
-        }
-        val sdb = db.openHelper.writableDatabase
-        val combined = ArrayList<org.json.JSONObject>()
-        for (cid in convIds) {
-            sdb.query("SELECT * FROM $table WHERE conversationId = ? ORDER BY rowid ASC", arrayOf(cid)).use { c ->
-                while (c.moveToNext()) combined += cursorRowToJsonObject(c)
+        } else {
+            for (cid in convIds) {
+                sdb.query("SELECT * FROM $table WHERE conversationId = ? ORDER BY rowid ASC", arrayOf(cid)).use { c ->
+                    while (c.moveToNext()) combined += cursorRowToJsonObject(c)
+                }
             }
         }
-        return@withContext jsonObjectsToArrayBytes(combined)
+        return combined
     }
 
     private fun cursorRowToJsonObject(c: Cursor): JSONObject {
@@ -192,62 +257,162 @@ class DalyokoBackupEngine(
         return arr.toString().toByteArray(Charsets.UTF_8)
     }
 
+    private class TableSnapshot(
+        val chosenIds: List<String>,
+        val tableRows: Map<String, List<JSONObject>>,
+        val tableBytes: Map<String, ByteArray>,
+    )
+
+    private class BlobTask(val attId: String, val stagedFile: File, val sha: String, val size: Long, val entryName: String)
+
     suspend fun exportBackup(
         targetFile: File,
         conversationIds: Set<String>? = null,
         simulateQuotaBytes: Long? = null,
+        afterSnapshotReadHook: (suspend () -> Unit)? = null,
     ): ExportResult = withContext(Dispatchers.IO) {
         val parent = targetFile.absoluteFile.parentFile ?: throw IOException("备份目标路径无父目录")
         if (!parent.exists() && !parent.mkdirs()) throw IOException("无法创建备份输出目录：$parent")
         val tmpFile = File(parent, targetFile.name + ".partial-${UUID.randomUUID()}.tmp")
+        val stageDir = File(parent, ".stage-attachments-${UUID.randomUUID()}").apply { mkdirs() }
         val checksums = LinkedHashMap<String, Pair<String, Long>>()
-        var chosenIds = emptyList<String>()
         var exportedOk = false
         try {
-            val allIds = db.openHelper.writableDatabase.query("SELECT id FROM conversations ORDER BY createdAt ASC, rowid ASC", emptyArray<Any?>()).use { c ->
-                val list = ArrayList<String>()
-                while (c.moveToNext()) list += c.getString(0)
-                list
+            // Bug 59: read all tables inside ONE consistent Room read/write transaction at a single point in time.
+            val snapshot = db.withTransaction {
+                val allIds = db.openHelper.writableDatabase.query(
+                    "SELECT id FROM conversations ORDER BY createdAt ASC, rowid ASC", emptyArray<Any?>(),
+                ).use { c ->
+                    val list = ArrayList<String>()
+                    while (c.moveToNext()) list += c.getString(0)
+                    list
+                }
+                val chosen = if (conversationIds == null) allIds else allIds.filter { it in conversationIds }
+                val rowsMap = LinkedHashMap<String, List<JSONObject>>()
+                for ((table, _) in ALL_EXPORT_TABLES) {
+                    rowsMap[table] = queryTableRowsJsonLocked(table, chosen)
+                }
+                val bytesMap = LinkedHashMap<String, ByteArray>()
+                for ((table, entryName) in ALL_EXPORT_TABLES) {
+                    bytesMap[entryName] = jsonObjectsToArrayBytes(rowsMap[table].orEmpty())
+                }
+                TableSnapshot(chosen, rowsMap, bytesMap)
             }
-            chosenIds = if (conversationIds == null) allIds else allIds.filter { it in conversationIds }
 
-            val tableBytes = LinkedHashMap<String, ByteArray>()
-            for ((table, entryName) in TABLE_FILES) {
-                val bytes = queryTableRowsForConversations(table, chosenIds)
-                tableBytes[entryName] = bytes
-            }
+            // Fault-injection / concurrency test hook: runs AFTER DB snapshot transaction has committed.
+            afterSnapshotReadHook?.invoke()
 
-            data class BlobTask(val attId: String, val file: File, val sha: String, val size: Long, val entryName: String)
+            // Bug 56 + 59: stage stable copies of local attachment files outside transaction and verify version stability.
             val blobTasks = ArrayList<BlobTask>()
             val attBlobMap = JSONObject()
-            val attRowsArr = JSONArray(String(tableBytes[TABLE_FILES[TABLE_ATT]]!!, Charsets.UTF_8))
-            for (i in 0 until attRowsArr.length()) {
-                val row = attRowsArr.getJSONObject(i)
+            val missingList = ArrayList<MissingAttachmentInfo>()
+            var includedFiles = 0
+            var missingLocalFiles = 0
+            var remoteOnlyFiles = 0
+            var unreadableFiles = 0
+            val attRows = snapshot.tableRows[TABLE_ATT].orEmpty()
+            for (row in attRows) {
                 val attId = row.getString("id")
+                val fileName = row.optString("fileName", "attachment.bin").ifBlank { "attachment.bin" }
                 val lp = if (row.isNull("localPath")) null else row.optString("localPath", null)
-                val f = lp?.let { File(it) }
-                if (f != null && f.isFile) {
-                    val size = f.length()
-                    val sha = sha256File(f)
-                    val entryName = "blobs/$sha.bin"
-                    blobTasks += BlobTask(attId, f, sha, size, entryName)
-                    attBlobMap.put(attId, entryName)
-                } else {
+                val rfid = if (row.isNull("remoteFileId")) null else row.optString("remoteFileId", null)
+                if (lp.isNullOrBlank()) {
                     attBlobMap.put(attId, JSONObject.NULL)
+                    if (!rfid.isNullOrBlank()) {
+                        remoteOnlyFiles++
+                        missingList += MissingAttachmentInfo(attId, fileName, MissingAttachmentInfo.CATEGORY_REMOTE_ONLY, "仅有远程文件标识，无本地字节可打包")
+                    } else {
+                        missingLocalFiles++
+                        missingList += MissingAttachmentInfo(attId, fileName, MissingAttachmentInfo.CATEGORY_MISSING_LOCAL, "附件记录无本地路径，本地文件缺失")
+                    }
+                    continue
+                }
+                val f = File(lp)
+                when {
+                    !f.exists() -> {
+                        attBlobMap.put(attId, JSONObject.NULL)
+                        missingLocalFiles++
+                        missingList += MissingAttachmentInfo(attId, fileName, MissingAttachmentInfo.CATEGORY_MISSING_LOCAL, "本地附件文件不存在")
+                    }
+                    !f.isFile || Files.isSymbolicLink(f.toPath()) -> {
+                        attBlobMap.put(attId, JSONObject.NULL)
+                        unreadableFiles++
+                        missingList += MissingAttachmentInfo(attId, fileName, MissingAttachmentInfo.CATEGORY_UNREADABLE, "本地路径不是普通文件（目录或符号链接）")
+                    }
+                    else -> {
+                        val staged = File(stageDir, "$attId.part")
+                        val copied = runCatching {
+                            val lenBefore = f.length()
+                            val md = MessageDigest.getInstance("SHA-256")
+                            var total = 0L
+                            f.inputStream().buffered().use { input ->
+                                staged.outputStream().buffered().use { output ->
+                                    val buf = ByteArray(CHUNK)
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        if (n > 0) {
+                                            output.write(buf, 0, n)
+                                            md.update(buf, 0, n)
+                                            total += n
+                                        }
+                                    }
+                                }
+                            }
+                            val lenAfter = f.length()
+                            if (total != lenBefore || lenAfter != lenBefore) {
+                                throw IOException("附件在复制期间被并发修改（前后长度 $lenBefore/$lenAfter，复制 $total）")
+                            }
+                            Triple(staged, hexLower(md.digest()), total)
+                        }.getOrNull()
+                        if (copied != null) {
+                            includedFiles++
+                            val sha = copied.second
+                            val entryName = "blobs/$sha.bin"
+                            blobTasks += BlobTask(attId, copied.first, sha, copied.third, entryName)
+                            attBlobMap.put(attId, entryName)
+                        } else {
+                            runCatching { staged.delete() }
+                            attBlobMap.put(attId, JSONObject.NULL)
+                            unreadableFiles++
+                            missingList += MissingAttachmentInfo(attId, fileName, MissingAttachmentInfo.CATEGORY_UNREADABLE, "附件不可读或导出期间被修改，未打包其字节")
+                        }
+                    }
                 }
             }
+
+            val coverage = AttachmentCoverage(attRows.size, includedFiles, missingLocalFiles, remoteOnlyFiles, unreadableFiles)
+            val status = if (coverage.isComplete) BackupStatus.COMPLETE else BackupStatus.PARTIAL
+            val msgCount = snapshot.tableRows[TABLE_MSG]?.size ?: 0
+
+            val missingJson = JSONArray()
+            for (m in missingList) {
+                missingJson.put(JSONObject().put("id", m.id).put("fileName", m.fileName).put("category", m.category).put("reason", m.reason))
+            }
+            val covJson = JSONObject()
+                .put("totalRecords", coverage.totalRecords)
+                .put("includedFiles", coverage.includedFiles)
+                .put("missingLocalFiles", coverage.missingLocalFiles)
+                .put("remoteOnlyFiles", coverage.remoteOnlyFiles)
+                .put("unreadableFiles", coverage.unreadableFiles)
 
             val manifest = JSONObject()
                 .put("formatVersion", FORMAT_VERSION)
                 .put("createdAt", System.currentTimeMillis())
+                .put("backupScope", "CHAT_HISTORY")
                 .put("excludesCredentials", true)
+                .put("credentialNotice", CREDENTIAL_NOTICE)
                 .put("includesAttachments", true)
+                .put("attachmentStatus", status.name)
+                .put("attachmentCoverage", covJson)
+                .put("missingAttachments", missingJson)
                 .put("counts", JSONObject()
-                    .put("conversations", chosenIds.size)
-                    .put("messages", JSONArray(String(tableBytes[TABLE_FILES[TABLE_MSG]]!!, Charsets.UTF_8)).length())
-                    .put("attachments", attRowsArr.length())
-                    .put("contextPins", JSONArray(String(tableBytes[TABLE_FILES[TABLE_PINS]]!!, Charsets.UTF_8)).length())
-                    .put("contextRefs", JSONArray(String(tableBytes[TABLE_FILES[TABLE_REFS]]!!, Charsets.UTF_8)).length()))
+                    .put("conversations", snapshot.chosenIds.size)
+                    .put("messages", msgCount)
+                    .put("attachments", attRows.size)
+                    .put("contextPins", snapshot.tableRows[TABLE_PINS]?.size ?: 0)
+                    .put("contextRefs", snapshot.tableRows[TABLE_REFS]?.size ?: 0)
+                    .put("contextCheckpoints", snapshot.tableRows[TABLE_CK_META]?.size ?: 0))
                 .put("attachmentBlobs", attBlobMap)
             val manifestBytes = manifest.toString().toByteArray(Charsets.UTF_8)
 
@@ -255,13 +420,12 @@ class DalyokoBackupEngine(
             val zip = ZipOutputStream(QuotaOutputStream(fos, simulateQuotaBytes).buffered())
             try {
                 writeJsonEntry(zip, "manifest.json", manifestBytes, checksums)
-                for ((name, bytes) in tableBytes) writeJsonEntry(zip, name, bytes, checksums)
+                for ((name, bytes) in snapshot.tableBytes) writeJsonEntry(zip, name, bytes, checksums)
                 val writtenBlobs = HashSet<String>()
                 for (bt in blobTasks) {
                     if (!writtenBlobs.add(bt.sha)) continue
-                    // Dedup blob entry in zip: compute checksums once per unique entry.
                     if (checksums.containsKey(bt.entryName)) continue
-                    streamFileIntoZip(zip, bt.file, bt.entryName, bt.size, checksums)
+                    streamFileIntoZip(zip, bt.stagedFile, bt.entryName, bt.size, checksums)
                 }
                 val checksJson = JSONObject()
                 for ((k, v) in checksums) checksJson.put(k, JSONObject().put("sha256", v.first).put("sizeBytes", v.second))
@@ -274,22 +438,36 @@ class DalyokoBackupEngine(
                 runCatching { zip.close() }
             }
 
-            // Self-verify temporary file before touching any existing backup target.
+            // Self-verify temporary file (checksums + structural relations + coverage cross-check) before replacing target.
+            val tmpSha = sha256File(tmpFile)
+            val tmpLen = tmpFile.length()
             val selfCheck = verifyBackup(tmpFile)
             if (!selfCheck.ok) throw IOException("备份自校验未通过：${selfCheck.reason}")
+            if (selfCheck.coverage != coverage || selfCheck.status != status) {
+                throw IOException("备份自校验附件覆盖结论与导出记录不一致，已中止替换")
+            }
 
             try {
                 Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+            // Read back final local destination after move to verify bytes match temporary file.
+            val finalSha = sha256File(targetFile)
+            val finalLen = targetFile.length()
+            if (finalSha != tmpSha || finalLen != tmpLen) {
+                throw IOException("目标备份文件落盘后回读校验不一致，已中止")
+            }
             exportedOk = true
-            ExportResult(ok = true, filePath = targetFile.absolutePath, bytes = targetFile.length(), conversationCount = chosenIds.size)
+            ExportResult(
+                ok = true, filePath = targetFile.absolutePath, bytes = finalLen, conversationCount = snapshot.chosenIds.size,
+                coverage = coverage, status = status, missingAttachments = missingList, sha256 = finalSha, messageCount = msgCount,
+            )
         } catch (e: Exception) {
-            throw IOException("完整备份导出失败（原数据库与旧备份均未改动）：${e.message ?: e.javaClass.simpleName}", e)
+            throw IOException("聊天记录备份导出失败（原数据库与旧备份均未改动）：${e.message ?: e.javaClass.simpleName}", e)
         } finally {
-            if (!exportedOk && tmpFile.exists()) runCatching { tmpFile.delete() }
             if (tmpFile.exists()) runCatching { tmpFile.delete() }
+            runCatching { stageDir.deleteRecursively() }
         }
     }
 
@@ -302,6 +480,9 @@ class DalyokoBackupEngine(
         val msgCount: Int,
         val attCount: Int,
     )
+
+    private fun invalid(reason: String): Pair<BackupVerification, VerifiedBundle?> =
+        BackupVerification(false, reason = reason, status = BackupStatus.INVALID) to null
 
     private fun runSinglePassVerify(backupFile: File, collectSmall: Boolean): Pair<BackupVerification, VerifiedBundle?> {
         return try {
@@ -342,14 +523,16 @@ class DalyokoBackupEngine(
                         }
                         val bytes = baos.toByteArray()
                         computed[name] = sha256Hex(bytes) to bytes.size.toLong()
-                        if (collectSmall || name == "checksums.json" || name == "manifest.json") smallEntries[name] = bytes
+                        if (collectSmall || name == "checksums.json" || name == "manifest.json" || name.startsWith("tables/")) {
+                            smallEntries[name] = bytes
+                        }
                     }
                     zin.closeEntry()
                     entry = zin.nextEntry
                 }
             }
 
-            val checksBytes = smallEntries["checksums.json"] ?: return BackupVerification(false, reason = "缺少 checksums.json") to null
+            val checksBytes = smallEntries["checksums.json"] ?: return invalid("缺少 checksums.json")
             val checksObj = JSONObject(String(checksBytes, Charsets.UTF_8))
             val expected = HashMap<String, Pair<String, Long>>()
             val keys = checksObj.keys()
@@ -358,43 +541,43 @@ class DalyokoBackupEngine(
                 val o = checksObj.getJSONObject(k)
                 expected[k] = o.getString("sha256") to o.getLong("sizeBytes")
             }
-            // checksums.json intentionally does not list itself; every other entry must be listed exactly once.
             if (expected.keys != (computed.keys - "checksums.json")) {
                 val missing = expected.keys - computed.keys
-                return BackupVerification(false, reason = "ZIP 条目集合与校验清单不一致（缺失：${missing.take(3).joinToString(",")}）") to null
+                return invalid("ZIP 条目集合与校验清单不一致（缺失：${missing.take(3).joinToString(",")}）")
             }
             for ((k, exp) in expected) {
                 val got = computed[k]!!
                 if (got.first != exp.first || got.second != exp.second) {
-                    return BackupVerification(false, reason = "条目 $k SHA-256 或长度校验失败（备份字节已损坏或被篡改）") to null
+                    return invalid("条目 $k SHA-256 或长度校验失败（备份字节已损坏或被篡改）")
                 }
             }
-            val manifestBytes = smallEntries["manifest.json"] ?: return BackupVerification(false, reason = "缺少 manifest.json") to null
+            val manifestBytes = smallEntries["manifest.json"] ?: return invalid("缺少 manifest.json")
             val manifest = JSONObject(String(manifestBytes, Charsets.UTF_8))
             if (manifest.optInt("formatVersion", -1) != FORMAT_VERSION) {
-                return BackupVerification(false, reason = "不支持的备份格式版本") to null
+                return invalid("不支持的备份格式版本")
             }
             for (req in TABLE_FILES.values) {
-                if (!smallEntries.containsKey(req)) return BackupVerification(false, reason = "缺少数据表条目：$req") to null
+                if (!smallEntries.containsKey(req)) return invalid("缺少数据表条目：$req")
             }
             val convArr = JSONArray(String(smallEntries[TABLE_FILES[TABLE_CONV]]!!, Charsets.UTF_8))
             val msgArr = JSONArray(String(smallEntries[TABLE_FILES[TABLE_MSG]]!!, Charsets.UTF_8))
             val attArr = JSONArray(String(smallEntries[TABLE_FILES[TABLE_ATT]]!!, Charsets.UTF_8))
 
-            // Verify content-addressed blob mapping and attachment linkage.
             val attBlobs = manifest.optJSONObject("attachmentBlobs")
             val attIdsInTable = HashSet<String>()
             for (i in 0 until attArr.length()) attIdsInTable.add(attArr.getJSONObject(i).getString("id"))
+            val blobNameByAttId = HashMap<String, String?>(attArr.length() * 2)
             for (i in 0 until attArr.length()) {
                 val attId = attArr.getJSONObject(i).getString("id")
                 val blobName = attBlobs?.let { if (it.isNull(attId)) null else it.optString(attId, null) }
+                blobNameByAttId[attId] = blobName
                 if (blobName != null) {
                     if (!blobName.matches(BLOB_NAME_REGEX) || !computed.containsKey(blobName)) {
-                        return BackupVerification(false, reason = "附件 $attId 引用的 blob 缺失或名称非法：$blobName") to null
+                        return invalid("附件 $attId 引用的 blob 缺失或名称非法：$blobName")
                     }
                     val expectedHex = blobName.removePrefix("blobs/").removeSuffix(".bin")
                     if (computed[blobName]?.first != expectedHex) {
-                        return BackupVerification(false, reason = "附件 blob 内容与文件名哈希不一致：$attId") to null
+                        return invalid("附件 blob 内容与文件名哈希不一致：$attId")
                     }
                 }
             }
@@ -404,23 +587,35 @@ class DalyokoBackupEngine(
                 while (bit.hasNext()) blobMapKeys.add(bit.next())
             }
             for (k in blobMapKeys) {
-                if (k !in attIdsInTable) return BackupVerification(false, reason = "attachmentBlobs 映射引用了不存在的附件记录") to null
+                if (k !in attIdsInTable) return invalid("attachmentBlobs 映射引用了不存在的附件记录")
             }
 
-            // Message parent integrity (must be in same conversation, non-null parent exists) and cycle-free.
+            // Conversation IDs, message parent same-conversation integrity and acyclic graph.
+            val convIds = HashSet<String>()
+            for (i in 0 until convArr.length()) convIds.add(convArr.getJSONObject(i).getString("id"))
             val msgConv = HashMap<String, String>(msgArr.length() * 2)
             val parentOf = HashMap<String, String?>(msgArr.length() * 2)
             for (i in 0 until msgArr.length()) {
                 val o = msgArr.getJSONObject(i)
                 val id = o.getString("id")
-                msgConv[id] = o.getString("conversationId")
+                val cid = o.getString("conversationId")
+                if (cid !in convIds) return invalid("消息 $id 的所属会话 $cid 不在备份会话表内")
+                msgConv[id] = cid
                 parentOf[id] = if (o.isNull("parentId")) null else o.getString("parentId")
+            }
+            for (i in 0 until convArr.length()) {
+                val c = convArr.getJSONObject(i)
+                val cid = c.getString("id")
+                if (!c.isNull("currentLeafId")) {
+                    val leaf = c.getString("currentLeafId")
+                    if (msgConv[leaf] != cid) return invalid("会话 $cid 的 currentLeafId 悬空或跨会话：$leaf")
+                }
             }
             for ((id, pid) in parentOf) {
                 if (pid != null) {
                     val pc = msgConv[pid]
                     if (pc == null || pc != msgConv[id]) {
-                        return BackupVerification(false, reason = "备份内消息 $id 的父节点缺失或跨会话，拒绝恢复") to null
+                        return invalid("备份内消息 $id 的父节点缺失或跨会话，拒绝恢复")
                     }
                 }
             }
@@ -431,22 +626,192 @@ class DalyokoBackupEngine(
                 var cur: String? = start
                 while (cur != null && !done.contains(cur)) {
                     if (!localSeen.add(cur)) {
-                        return BackupVerification(false, reason = "备份内消息父链存在环路，拒绝恢复") to null
+                        return invalid("备份内消息父链存在环路，拒绝恢复")
                     }
                     cur = parentOf[cur]
                 }
                 done.addAll(localSeen)
             }
 
+            // Attachment referential integrity: owning message & conversation must exist and agree (no orphan attachments).
+            for (i in 0 until attArr.length()) {
+                val a = attArr.getJSONObject(i)
+                val aid = a.getString("id")
+                val acid = a.optString("conversationId", "")
+                if (acid !in convIds) return invalid("孤立附件 $aid 的所属会话不存在：$acid")
+                val amid = if (a.isNull("messageId")) null else a.optString("messageId", null)
+                if (amid.isNullOrBlank() || msgConv[amid] != acid) {
+                    return invalid("孤立附件 $aid 的所属消息缺失或跨会话（messageId=$amid），拒绝错误关联")
+                }
+            }
+
+            // Pins, references and optional checkpoint metadata consistency.
+            val pinsArr = JSONArray(String(smallEntries[TABLE_FILES[TABLE_PINS]]!!, Charsets.UTF_8))
+            for (i in 0 until pinsArr.length()) {
+                val p = pinsArr.getJSONObject(i)
+                val pcid = p.optString("conversationId", "")
+                if (pcid !in convIds) return invalid("固定事实所属会话不存在：$pcid")
+                if (!p.isNull("sourceMessageId") && msgConv[p.getString("sourceMessageId")] == null) {
+                    return invalid("固定事实引用的来源消息不在备份内")
+                }
+                if (!p.isNull("sourceBranchLeafId") && msgConv[p.getString("sourceBranchLeafId")] == null) {
+                    return invalid("固定事实的分支叶节点不在备份内")
+                }
+            }
+            val refsArr = JSONArray(String(smallEntries[TABLE_FILES[TABLE_REFS]]!!, Charsets.UTF_8))
+            for (i in 0 until refsArr.length()) {
+                val r = refsArr.getJSONObject(i)
+                val rcid = r.optString("conversationId", "")
+                if (rcid !in convIds) return invalid("上下文引用所属会话不存在：$rcid")
+                if (!r.isNull("branchLeafId") && msgConv[r.getString("branchLeafId")] != rcid) {
+                    return invalid("上下文引用的 branchLeafId 无效或跨会话")
+                }
+                when (r.optString("kind", "")) {
+                    "MESSAGE" -> if (!msgConv.containsKey(r.optString("targetId", ""))) {
+                        return invalid("上下文引用 MESSAGE targetId 对应的消息不在备份内：${r.optString("targetId", "")}")
+                    }
+                    "ATTACHMENT" -> if (r.optString("targetId", "") !in attIdsInTable) {
+                        return invalid("上下文引用 ATTACHMENT targetId 对应的附件不在备份内：${r.optString("targetId", "")}")
+                    }
+                }
+            }
+            val ckEntry = OPTIONAL_TABLE_FILES[TABLE_CK_META]!!
+            if (smallEntries.containsKey(ckEntry)) {
+                val ckArr = JSONArray(String(smallEntries[ckEntry]!!, Charsets.UTF_8))
+                for (i in 0 until ckArr.length()) {
+                    val k = ckArr.getJSONObject(i)
+                    val kcid = k.optString("conversationId", "")
+                    if (kcid !in convIds) return invalid("检查点元数据所属会话不存在：$kcid")
+                    val rootId = k.optString("rootMessageId", "")
+                    if (msgConv[rootId] == null) return invalid("检查点元数据的 rootMessageId 不在备份消息内：$rootId")
+                }
+            }
+
+            // Compute attachment coverage from actual table rows + blob mapping (never trust status label alone).
+            val manifestMissingById = HashMap<String, MissingAttachmentInfo>()
+            val mArr = manifest.optJSONArray("missingAttachments")
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    val o = mArr.getJSONObject(i)
+                    val mi = MissingAttachmentInfo(
+                        o.optString("id", ""), o.optString("fileName", ""), o.optString("category", ""), o.optString("reason", ""),
+                    )
+                    manifestMissingById[mi.id] = mi
+                }
+            }
+            var includedFiles = 0
+            var missingLocalFiles = 0
+            var remoteOnlyFiles = 0
+            var unreadableFiles = 0
+            val computedMissingList = ArrayList<MissingAttachmentInfo>()
+            for (i in 0 until attArr.length()) {
+                val a = attArr.getJSONObject(i)
+                val aid = a.getString("id")
+                val fileName = a.optString("fileName", "attachment.bin")
+                val blobName = blobNameByAttId[aid]
+                if (blobName != null) {
+                    includedFiles++
+                } else {
+                    val known = manifestMissingById[aid]
+                    val lpBlank = a.isNull("localPath") || a.optString("localPath", "").isBlank()
+                    val rfidPresent = !a.isNull("remoteFileId") && a.optString("remoteFileId", "").isNotBlank()
+                    val info = when {
+                        known != null -> known
+                        lpBlank && rfidPresent -> MissingAttachmentInfo(aid, fileName, MissingAttachmentInfo.CATEGORY_REMOTE_ONLY, "仅有远程文件标识，无本地字节")
+                        lpBlank -> MissingAttachmentInfo(aid, fileName, MissingAttachmentInfo.CATEGORY_MISSING_LOCAL, "无本地字节")
+                        else -> MissingAttachmentInfo(aid, fileName, MissingAttachmentInfo.CATEGORY_MISSING_LOCAL, "附件本地字节未打包进备份")
+                    }
+                    computedMissingList += info
+                    when (info.category) {
+                        MissingAttachmentInfo.CATEGORY_UNREADABLE -> unreadableFiles++
+                        MissingAttachmentInfo.CATEGORY_REMOTE_ONLY -> remoteOnlyFiles++
+                        else -> missingLocalFiles++
+                    }
+                }
+            }
+            val coverage = AttachmentCoverage(attArr.length(), includedFiles, missingLocalFiles, remoteOnlyFiles, unreadableFiles)
+            val manifestStatus = manifest.optString("attachmentStatus", "")
+            if (manifestStatus == "COMPLETE" && !coverage.isComplete) {
+                return invalid("备份清单声称 COMPLETE 完整，但实际存在未打包附件（${coverage.includedFiles}/${coverage.totalRecords}）")
+            }
+            val covObj = manifest.optJSONObject("attachmentCoverage")
+            if (covObj != null && (covObj.optInt("includedFiles", -1) != coverage.includedFiles || covObj.optInt("totalRecords", -1) != coverage.totalRecords)) {
+                return invalid("manifest 附件覆盖计数与实际附件映射不一致")
+            }
+            val status = if (coverage.isComplete) BackupStatus.COMPLETE else BackupStatus.PARTIAL
+
             val vb = VerifiedBundle(manifest, smallEntries.filterKeys { it.startsWith("tables/") }, computed.keys.filter { it.startsWith("blobs/") }.toSet(), expected.size, convArr.length(), msgArr.length(), attArr.length())
-            BackupVerification(true, reason = "SHA-256 全条目与结构校验通过", conversationCount = vb.convCount, messageCount = vb.msgCount, attachmentCount = vb.attCount, checksumVerifiedEntries = vb.checksumCount) to vb
+            BackupVerification(
+                ok = true,
+                reason = if (status == BackupStatus.COMPLETE) "SHA-256 全条目、附件覆盖与关系结构校验通过" else "SHA-256 与关系结构校验通过（部分附件未包含本地字节：${coverage.includedFiles}/${coverage.totalRecords}）",
+                conversationCount = vb.convCount, messageCount = vb.msgCount, attachmentCount = vb.attCount,
+                checksumVerifiedEntries = vb.checksumCount, coverage = coverage, status = status, missingAttachments = computedMissingList,
+            ) to vb
         } catch (e: Exception) {
-            BackupVerification(false, reason = e.message ?: e.javaClass.simpleName) to null
+            BackupVerification(false, reason = e.message ?: e.javaClass.simpleName, status = BackupStatus.INVALID) to null
         }
     }
 
     suspend fun verifyBackup(backupFile: File): BackupVerification = withContext(Dispatchers.IO) {
         runSinglePassVerify(backupFile, collectSmall = true).first
+    }
+
+    suspend fun writeAndVerifyToDestination(
+        verifiedTmpFile: File,
+        openOutput: () -> OutputStream?,
+        openInput: () -> InputStream?,
+    ): DestinationWriteResult = withContext(Dispatchers.IO) {
+        val expectedSha = sha256File(verifiedTmpFile)
+        val expectedSize = verifiedTmpFile.length()
+        try {
+            val out = openOutput() ?: return@withContext DestinationWriteResult(false, false, "无法打开所选保存位置", expectedSize, expectedSha)
+            out.use { sink ->
+                verifiedTmpFile.inputStream().buffered().use { input -> input.copyTo(sink, CHUNK) }
+                sink.flush()
+            }
+        } catch (e: Exception) {
+            return@withContext DestinationWriteResult(false, false, "写入目标保存位置失败（未完成）：${e.message ?: e.javaClass.simpleName}", expectedSize, expectedSha)
+        }
+
+        val readBack: Pair<Long, String> = try {
+            val input = runCatching { openInput() }.getOrNull()
+            if (input == null) {
+                return@withContext DestinationWriteResult(
+                    true, false,
+                    "已完成导出，临时备份校验通过，目标存储位置尚未完成回读验证（存储提供方不支持回读）。",
+                    expectedSize, expectedSha,
+                )
+            }
+            input.buffered().use { stream ->
+                val md = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(CHUNK)
+                var total = 0L
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        md.update(buf, 0, n)
+                        total += n
+                    }
+                }
+                total to hexLower(md.digest())
+            }
+        } catch (e: Exception) {
+            return@withContext DestinationWriteResult(
+                true, false,
+                "已完成导出，临时备份校验通过，目标存储位置尚未完成回读验证（回读异常：${e.javaClass.simpleName}）。",
+                expectedSize, expectedSha,
+            )
+        }
+
+        if (readBack.first != expectedSize || readBack.second != expectedSha) {
+            return@withContext DestinationWriteResult(
+                false, false,
+                "最终保存位置回读校验失败：大小或 SHA-256 不一致（预期 ${expectedSize} B，实际回读 ${readBack.first} B），目标文件可能被截断或未同步完成。请另选位置重试。",
+                expectedSize, expectedSha,
+            )
+        }
+        DestinationWriteResult(true, true, "最终保存位置已回读校验（大小与 SHA-256 一致）", readBack.first, readBack.second)
     }
 
     suspend fun restoreBackup(
@@ -466,7 +831,8 @@ class DalyokoBackupEngine(
         val bundle = bundleRaw
 
         fun parseTable(table: String): List<JSONObject> {
-            val arr = JSONArray(String(bundle.tables[TABLE_FILES[table]]!!, Charsets.UTF_8))
+            val bytes = bundle.tables[TABLE_FILES[table]] ?: return emptyList()
+            val arr = JSONArray(String(bytes, Charsets.UTF_8))
             val list = ArrayList<JSONObject>(arr.length())
             for (i in 0 until arr.length()) list += arr.getJSONObject(i)
             return list
@@ -477,8 +843,14 @@ class DalyokoBackupEngine(
         val atts = parseTable(TABLE_ATT)
         val pins = parseTable(TABLE_PINS)
         val refs = parseTable(TABLE_REFS)
+        val ckMetas = run {
+            val bytes = bundle.tables[OPTIONAL_TABLE_FILES[TABLE_CK_META]] ?: return@run emptyList()
+            val arr = JSONArray(String(bytes, Charsets.UTF_8))
+            val list = ArrayList<JSONObject>(arr.length())
+            for (i in 0 until arr.length()) list += arr.getJSONObject(i)
+            list
+        }
 
-        // Extract verified blobs to a temp staging folder on disk (streamed, never held all in memory).
         val blobStageDir = File(context.cacheDir, "restore-blobs-${UUID.randomUUID()}").apply { mkdirs() }
         val restoredRoot = File(context.filesDir, "restored-attachments").apply { mkdirs() }
         val writtenFiles = ArrayList<File>()
@@ -545,6 +917,8 @@ class DalyokoBackupEngine(
                 attIdMap[old] = if (mode == RestoreMode.INDEPENDENT_COPY) "imp-a-${UUID.randomUUID().toString().replace("-", "")}" else old
             }
 
+            fun mapMsgRef(id: String): String = msgIdMap[id] ?: id
+
             var importedConvs = 0
             var importedMsgs = 0
             var restoredAtts = 0
@@ -555,7 +929,8 @@ class DalyokoBackupEngine(
                 for (c in convs) {
                     val oldCid = c.getString("id")
                     val newCid = convIdMap[oldCid]!!
-                    val cv = jsonToCv(c, mapOf("id" to newCid, "currentLeafId" to (if (c.isNull("currentLeafId")) null else msgIdMap[c.getString("currentLeafId")])))
+                    val leafNew = if (c.isNull("currentLeafId")) null else msgIdMap[c.getString("currentLeafId")]
+                    val cv = jsonToCv(c, mapOf("id" to newCid, "currentLeafId" to leafNew))
                     val r = sdb.insert(TABLE_CONV, SQLiteDatabase.CONFLICT_IGNORE, cv)
                     if (r != -1L) importedConvs++
                 }
@@ -596,7 +971,6 @@ class DalyokoBackupEngine(
                         val rawName = if (a.isNull("fileName")) "attachment.bin" else a.getString("fileName")
                         val safeName = File(rawName).name.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_").take(80).ifBlank { "attachment.bin" }
                         val dest = File(restoredRoot, "${attIdNew.take(28)}-$safeName")
-                        // Ensure unique destination file path per restored row (never overwrite unrelated user file).
                         var actualDest = dest
                         var n = 1
                         while (actualDest.exists()) {
@@ -609,6 +983,7 @@ class DalyokoBackupEngine(
                         destPath = actualDest.absolutePath
                     }
                     val midNew = msgIdMap[a.getString("messageId")]
+                    // Cross-device restore must never reuse old remoteFileId (different provider account / expired remote file).
                     val cv = jsonToCv(
                         a,
                         mapOf(
@@ -616,11 +991,11 @@ class DalyokoBackupEngine(
                             "conversationId" to cidTarget,
                             "messageId" to midNew,
                             "localPath" to destPath,
+                            "remoteFileId" to null,
                         ),
                     )
                     val r = sdb.insert(TABLE_ATT, SQLiteDatabase.CONFLICT_IGNORE, cv)
                     if (r == -1L) {
-                        // Should not happen due to pre-check; clean any written file defensively.
                         destPath?.let { dp -> runCatching { File(dp).delete(); writtenFiles.remove(File(dp)) } }
                     } else if (destPath != null) {
                         restoredAtts++
@@ -631,8 +1006,8 @@ class DalyokoBackupEngine(
                     val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
                     if (mode == RestoreMode.INDEPENDENT_COPY) {
                         overrides["id"] = "imp-p-${UUID.randomUUID().toString().replace("-", "")}"
-                        if (!p.isNull("sourceMessageId")) overrides["sourceMessageId"] = msgIdMap[p.getString("sourceMessageId")] ?: p.getString("sourceMessageId")
-                        if (!p.isNull("sourceBranchLeafId")) overrides["sourceBranchLeafId"] = msgIdMap[p.getString("sourceBranchLeafId")] ?: p.getString("sourceBranchLeafId")
+                        if (!p.isNull("sourceMessageId")) overrides["sourceMessageId"] = mapMsgRef(p.getString("sourceMessageId"))
+                        if (!p.isNull("sourceBranchLeafId")) overrides["sourceBranchLeafId"] = mapMsgRef(p.getString("sourceBranchLeafId"))
                     }
                     sdb.insert(TABLE_PINS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(p, overrides))
                 }
@@ -643,24 +1018,66 @@ class DalyokoBackupEngine(
                         overrides["id"] = "imp-r-${UUID.randomUUID().toString().replace("-", "")}"
                         val oldTarget = r.getString("targetId")
                         val mapped = when (r.getString("kind")) {
-                            "MESSAGE" -> msgIdMap[oldTarget] ?: oldTarget
+                            "MESSAGE" -> mapMsgRef(oldTarget)
                             "ATTACHMENT" -> attIdMap[oldTarget] ?: oldTarget
                             else -> oldTarget
                         }
                         overrides["targetId"] = mapped
-                        if (!r.isNull("branchLeafId")) overrides["branchLeafId"] = msgIdMap[r.getString("branchLeafId")] ?: r.getString("branchLeafId")
+                        if (!r.isNull("branchLeafId")) overrides["branchLeafId"] = mapMsgRef(r.getString("branchLeafId"))
                     }
                     sdb.insert(TABLE_REFS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(r, overrides))
                 }
+                for (ck in ckMetas) {
+                    val cidNew = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[ck.getString("conversationId")] ?: continue) else ck.getString("conversationId")
+                    val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
+                    val newRoot = mapMsgRef(ck.getString("rootMessageId"))
+                    overrides["rootMessageId"] = newRoot
+                    if (!ck.isNull("sourceLeafId")) overrides["sourceLeafId"] = mapMsgRef(ck.getString("sourceLeafId"))
+                    if (mode == RestoreMode.INDEPENDENT_COPY) {
+                        overrides["id"] = "imp-ck-${UUID.randomUUID().toString().replace("-", "")}"
+                    }
+                    if (!ck.isNull("selectedAttachmentIdsJson")) {
+                        val rawSel = ck.getString("selectedAttachmentIdsJson")
+                        val mappedSel = runCatching {
+                            val arr = JSONArray(rawSel)
+                            val out = JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val oldId = arr.getString(i)
+                                out.put(attIdMap[oldId] ?: oldId)
+                            }
+                            out.toString()
+                        }.getOrDefault(rawSel)
+                        overrides["selectedAttachmentIdsJson"] = mappedSel
+                    }
+                    if (!ck.isNull("summaryItemsJson")) {
+                        val rawItems = ck.getString("summaryItemsJson")
+                        val mappedItems = runCatching {
+                            val arr = JSONArray(rawItems)
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val idsArr = obj.optJSONArray("sourceMessageIds") ?: continue
+                                val out = JSONArray()
+                                for (j in 0 until idsArr.length()) {
+                                    val oldId = idsArr.getString(j)
+                                    out.put(mapMsgRef(oldId))
+                                }
+                                obj.put("sourceMessageIds", out)
+                            }
+                            arr.toString()
+                        }.getOrDefault(rawItems)
+                        overrides["summaryItemsJson"] = mappedItems
+                    }
+                    sdb.insert(TABLE_CK_META, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(ck, overrides))
+                }
             }
 
+            val missingNote = if (v.status == BackupStatus.PARTIAL) "（注意：备份为部分备份，仅恢复了已包含的附件字节，附件记录 ${v.coverage.totalRecords} 条中打包 ${v.coverage.includedFiles} 条）" else ""
             RestoreResult(
-                ok = true, reason = "恢复完成（已通过完整性校验）",
+                ok = true, reason = "恢复完成（已通过完整性校验）$missingNote",
                 importedConversations = importedConvs, importedMessages = importedMsgs,
                 restoredAttachments = restoredAtts, mode = mode,
             )
         } catch (e: Exception) {
-            // Transaction rolled back; clean any files written during this failed restore so target stays untouched.
             for (f in writtenFiles) runCatching { if (f.exists()) f.delete() }
             RestoreResult(ok = false, reason = "恢复失败（数据库已回滚，新增文件已清理）：${e.message ?: e.javaClass.simpleName}", mode = mode)
         } finally {

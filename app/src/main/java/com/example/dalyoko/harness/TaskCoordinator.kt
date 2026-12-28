@@ -211,6 +211,16 @@ class TaskCoordinator(
         val text = StringBuilder()
         val thinking = StringBuilder()
         val browserLeafBefore = if (original.preserveBrowserLeaf) db.conversationDao().get(id)?.currentLeafId else null
+        val backgroundWrittenIds = HashSet<String>()
+        suspend fun persistRunMessage(row: MessageEntity) {
+            if (original.preserveBrowserLeaf) {
+                // Background runs write onto their own branch chain without ever moving the user's browsing leaf.
+                db.messageDao().insert(row)
+                backgroundWrittenIds.add(row.id)
+            } else {
+                repo.appendMessage(row)
+            }
+        }
         try {
             container.recovered.await()
             // Bug 23 TOCTOU re-check: never execute if environment changed between start and execution coroutine.
@@ -244,17 +254,25 @@ class TaskCoordinator(
             }
             update(id) { it.copy(saved = true) }
             step(id, run, "START", if (plan.taskMode) "开始执行任务" else "开始聊天", "${plan.actualModel} · ${plan.selected.size} 条消息")
-            val request = plan.toRequestMessages { attachment, file ->
-                if (initialDemo) {
-                    "demo-offline-file-${attachment.id}"
-                } else {
-                    require(profileId == DEEPSEEK_PROFILE_ID) { "当前服务商不支持文档上传，请切换到 DeepSeek" }
-                    step(id, run, "UPLOAD", "上传文档", attachment.fileName)
-                    container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also {
-                        db.attachmentDao().update(attachment.copy(remoteFileId = it))
+            val remoteScope = RemoteFileScopeRegistry(container.context)
+            val request = plan.toRequestMessages(
+                canReuseRemoteFileId = { att ->
+                    val r = att.remoteFileId
+                    !initialDemo && r != null && remoteScope.canReuse(r, profileId, key)
+                },
+                upload = { attachment, file ->
+                    if (initialDemo) {
+                        "demo-offline-file-${attachment.id}"
+                    } else {
+                        require(profileId == DEEPSEEK_PROFILE_ID) { "当前服务商不支持文档上传，请切换到 DeepSeek" }
+                        step(id, run, "UPLOAD", "上传文档", attachment.fileName)
+                        container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also { uploadedId ->
+                            db.attachmentDao().update(attachment.copy(remoteFileId = uploadedId))
+                            remoteScope.record(uploadedId, profileId, key)
+                        }
                     }
-                }
-            }
+                },
+            )
             val livePolicy = AtomicReference(
                 ExecutionPolicy(
                     requestedMode = plan.permissionMode,
@@ -411,7 +429,7 @@ class TaskCoordinator(
                     partial = null; lastSave = 0; text.clear(); thinking.clear()
                     val steerRow = MessageEntity(newId(), id, parent, MessageRoles.USER, msg.content, runId = run,
                         model = plan.actualModel, createdAt = now(), status = "COMPLETED")
-                    repo.appendMessage(steerRow)
+                    persistRunMessage(steerRow)
                     parent = steerRow.id
                     step(id, run, "STEER", "已插入用户插话", msg.content.take(80))
                     update(id) { it.copy(streamingContent = "", streamingReasoning = "") }
@@ -423,7 +441,7 @@ class TaskCoordinator(
                     status = "COMPLETED", content = msg.content, reasoningContent = msg.reasoningContent.ifBlank { null },
                     toolCallsJson = encodeToolCalls(msg.toolCalls), toolCallId = msg.toolCallId, usageJson = msg.usageJson,
                 )
-                if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
+                if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
                 parent = row.id
                 partial = null; lastSave = 0; text.clear(); thinking.clear()
                 lastDeltaUiEmitMs = 0L
@@ -450,7 +468,7 @@ class TaskCoordinator(
                 val time = android.os.SystemClock.elapsedRealtime()
                 if (partial == null || time - lastSave >= 350) {
                     val row = (partial ?: assistant()).copy(content = text.toString(), reasoningContent = thinking.toString())
-                    if (partial == null) repo.appendMessage(row) else db.messageDao().update(row)
+                    if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
                     partial = row; lastSave = time
                 }
                 if (lastDeltaUiEmitMs == 0L || time - lastDeltaUiEmitMs >= STREAM_UI_EMIT_INTERVAL_MS) {
@@ -483,7 +501,15 @@ class TaskCoordinator(
         } finally {
             withContext(NonCancellable) {
                 if (original.preserveBrowserLeaf) {
-                    runCatching { db.conversationDao().updateLeaf(id, browserLeafBefore, System.currentTimeMillis()) }
+                    // Restore only if currentLeaf is still a node written by THIS background run; never clobber a user's mid-run switch.
+                    runCatching {
+                        db.withTransaction {
+                            val curLeaf = db.conversationDao().get(id)?.currentLeafId
+                            if (curLeaf != null && curLeaf in backgroundWrittenIds) {
+                                db.conversationDao().updateLeafIfCurrent(id, browserLeafBefore, curLeaf, System.currentTimeMillis())
+                            }
+                        }
+                    }
                 }
                 val safeError = error?.let { redactSecrets(it) }?.take(500)
                 if (saved) runCatching {

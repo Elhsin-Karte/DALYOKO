@@ -89,6 +89,7 @@ class ChatViewModel(
     val budgetPreview = MutableStateFlow<CostEstimatePreview?>(null)
     val budgetBlock = MutableStateFlow<BudgetExceededException?>(null)
     private var prewarmedSummary: String? = null
+    private var prewarmedEntry: PrewarmedSummary? = null
 
     private data class UncommittedSend(
         val runId: String,
@@ -183,6 +184,7 @@ class ChatViewModel(
                     prewarmInFlightKey = null
                     prewarmDoneKey = null
                     prewarmedSummary = null
+                    prewarmedEntry = null
                     withContext(Dispatchers.IO) {
                         repo.updateConversationModel(id, profile.defaultModel)
                         snapshotManager.pauseQueuedForConversation(id, "活动服务商已切换，队列已暂停")
@@ -202,6 +204,7 @@ class ChatViewModel(
                 prewarmJob?.cancel()
                 prewarmInFlightKey = null
                 prewarmedSummary = null
+                prewarmedEntry = null
                 prewarmDoneKey = null
             }
         }
@@ -313,6 +316,18 @@ class ChatViewModel(
         val expectedLeaf = conversation.value?.currentLeafId ?: branchPath.lastOrNull()?.id ?: return
         val model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
         val key = PrewarmCacheKey(expectedLeaf, model, signal.profileId, signal.demoMode)
+        val fullChunks = ContextCompactor.buildFullCoverageChunks(branchPath)
+        if (fullChunks.size > 1) {
+            // Never auto-prewarm multi-chunk conversations (no dozens of background paid calls), and never cache a truncated summary.
+            if (prewarmInFlightKey != null) {
+                prewarmJob?.cancel()
+                prewarmInFlightKey = null
+            }
+            prewarmedSummary = null
+            prewarmedEntry = null
+            prewarmDoneKey = null
+            return
+        }
         if (prewarmDoneKey == key && prewarmedSummary != null) return
         if (prewarmJob?.isActive == true && prewarmInFlightKey == key) return
         prewarmJob?.cancel()
@@ -323,7 +338,7 @@ class ChatViewModel(
                     withTimeout(120_000L) {
                         coordinator.completeOnce(
                             systemPrompt = ContextCompactor.SYSTEM_PROMPT,
-                            userPrompt = ContextCompactor.buildUserPrompt(ContextCompactor.buildTranscript(branchPath)),
+                            userPrompt = ContextCompactor.buildUserPrompt(fullChunks.first()),
                             model = model,
                             thinking = "off",
                             providerProfileId = signal.profileId,
@@ -336,6 +351,14 @@ class ChatViewModel(
                 }
                 val currentLeaf = withContext(Dispatchers.IO) { repo.getConversation(id)?.currentLeafId }
                 if (currentLeaf == expectedLeaf && summary.isNotBlank() && signal.demoMode == container.isDemoModeActive()) {
+                    val entry = PrewarmedSummary(
+                        text = summary,
+                        coveredMessageIds = branchPath.map { it.id },
+                        sourceHash = transcriptSourceHash(branchPath),
+                        strategyVersion = CURRENT_SUMMARY_POLICY_VERSION,
+                        completeCoverage = fullChunks.size == 1,
+                    )
+                    prewarmedEntry = entry
                     prewarmedSummary = summary
                     prewarmDoneKey = key
                 }
@@ -760,12 +783,21 @@ class ChatViewModel(
         path: List<MessageEntity>, focus: String, model: String, profileId: String, demo: Boolean,
     ): String {
         if (demo) {
-            return coordinator.completeOnce(
-                systemPrompt = ContextCompactor.SYSTEM_PROMPT,
-                userPrompt = ContextCompactor.buildUserPrompt(ContextCompactor.buildTranscript(path), focus),
-                model = model, thinking = "off", providerProfileId = profileId,
-                budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true,
+            val demoChunks = ContextCompactor.buildFullCoverageChunks(path, ContextCompactor.MAX_TRANSCRIPT_CHARS)
+            if (demoChunks.size == 1) {
+                return coordinator.completeOnce(
+                    systemPrompt = ContextCompactor.SYSTEM_PROMPT,
+                    userPrompt = ContextCompactor.buildUserPrompt(demoChunks.first(), focus),
+                    model = model, thinking = "off", providerProfileId = profileId,
+                    budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true,
+                )
+            }
+            // Demo multi-chunk also covers all slices; completeOnce(expectedDemoMode=true) stays local with 0 model calls.
+            return ContextCompactor.summarizeLayers(
+                chunks = demoChunks, focus = focus,
+                summarizePart = { chunk, _, _, f -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(chunk, f), model, providerProfileId = profileId, budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true) },
+                mergeSummaries = { combined, f, _ -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(combined, f), model, providerProfileId = profileId, budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true) },
             )
         }
         val chunks = ContextCompactor.buildFullCoverageChunks(path, ContextCompactor.MAX_TRANSCRIPT_CHARS)
@@ -823,10 +855,14 @@ class ChatViewModel(
                 val profileId = activeProfile.value.id
                 val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
                 val cacheKey = expectedLeaf?.let { PrewarmCacheKey(it, model, profileId, demo) }
-                val cached = if (focus.isBlank() && cacheKey != null && prewarmDoneKey == cacheKey) {
+                val cached = if (
+                    focus.isBlank() && cacheKey != null && prewarmDoneKey == cacheKey &&
+                    prewarmedSummary != null && canReusePrewarmedSummary(prewarmedEntry, branchPath)
+                ) {
                     prewarmedSummary
                 } else null
                 prewarmedSummary = null
+                prewarmedEntry = null
                 prewarmDoneKey = null
                 val summary = cached ?: withContext(Dispatchers.IO) {
                     withTimeout(600_000L) {

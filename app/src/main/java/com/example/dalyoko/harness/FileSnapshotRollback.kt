@@ -521,13 +521,29 @@ class FileRollbackManager(
                         val currentHash = currentBytes?.let { sha256HexBytes(it) }
                         val preImageSha = snapshot.content?.let { sha256HexBytes(it) }
 
-                        // Idempotent recovery for partial rollback interrupted after file write: already at target state.
-                        val alreadyAtTarget = if (snapshot.existedBefore) {
+                        // Read failure (directory, symlink, >4 MiB limit or I/O error) is NEVER evidence of absence.
+                        val alreadyAtTarget = readable && if (snapshot.existedBefore) {
                             currentHash != null && currentHash == preImageSha
                         } else {
                             currentBytes == null
                         }
-                        if (imageProblem == null && alreadyAtTarget && (committedOps.isNotEmpty() || currentBytes == null)) {
+                        val preconditionProblem: String? = when {
+                            !readable -> {
+                                val cause = readResult.exceptionOrNull()?.message?.take(80)
+                                "当前文件读取失败或为目录/超过大小上限（读取失败不等于文件已删除）" + if (!cause.isNullOrBlank()) "（$cause）" else ""
+                            }
+                            pathOps.isEmpty() -> "缺少可验证的文件操作记录，禁止自动覆盖或删除（可安全恢复为副本）"
+                            imageProblem != null -> imageProblem
+                            hasUnresolved -> "存在结果待核对的操作记录（PREPARED/PENDING_REVIEW），禁止静默标记已回滚"
+                            committedOps.isEmpty() -> "没有可证明已成功写入的提交记录，禁止自动覆盖或删除"
+                            else -> null
+                        }
+                        if (preconditionProblem != null) {
+                            conflicts++
+                            conflictPaths.add(canonical)
+                            errors.add("$canonical: $preconditionProblem，已保留当前文件")
+                            false
+                        } else if (alreadyAtTarget) {
                             withContext(NonCancellable) {
                                 val t = now()
                                 db.withTransaction {
@@ -540,11 +556,6 @@ class FileRollbackManager(
                             true
                         } else {
                             val conflictReason: String? = when {
-                                pathOps.isEmpty() -> "缺少可验证的文件操作记录，禁止自动覆盖或删除（可安全恢复为副本）"
-                                imageProblem != null -> imageProblem
-                                !readable -> "当前文件不可读取或已超过快照大小上限"
-                                hasUnresolved -> "存在结果待核对的操作记录"
-                                committedOps.isEmpty() -> "没有可证明已成功写入的提交记录，禁止自动覆盖或删除"
                                 expectedFinalHash == null -> "缺少已提交文件的最终版本哈希"
                                 currentHash != expectedFinalHash -> "当前内容与本轮最终内容不一致（可能被后续编辑）"
                                 else -> null

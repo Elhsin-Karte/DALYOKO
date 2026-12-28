@@ -164,7 +164,10 @@ internal suspend fun stageAttachment(context: Context, uri: Uri): AttachmentEnti
     }
 }
 
-internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntity, File) -> String): List<AgentMessage> {
+internal suspend fun TurnPlan.toRequestMessages(
+    canReuseRemoteFileId: (AttachmentEntity) -> Boolean = { it.remoteFileId != null },
+    upload: suspend (AttachmentEntity, File) -> String,
+): List<AgentMessage> {
     require(!tooLarge) { "本次内容过长，请缩短发送范围" }
     val byMessage = selectedFiles.groupBy { it.messageId }
     val result = mutableListOf<AgentMessage>()
@@ -184,9 +187,9 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
         val blocks = if (parts.isEmpty()) null else buildJsonArray {
             if (entity.content.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", entity.content) })
             for (attachment in parts) {
-                val file = File(requireNotNull(attachment.localPath))
-                require(file.isFile && file.length() == attachment.sizeBytes) { "附件缺失或已改变：${attachment.fileName}" }
                 if (attachment.isImage) {
+                    val file = File(requireNotNull(attachment.localPath))
+                    require(file.isFile && file.length() == attachment.sizeBytes) { "附件缺失或已改变：${attachment.fileName}" }
                     bytesLeft -= file.length()
                     require(bytesLeft >= 0) { "单次发送图片上限 12 MiB" }
                     val bytes = file.readBytes()
@@ -196,7 +199,12 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
                         put("type", "image_url"); putJsonObject("image_url") { put("url", "data:$mime;base64,$data") }
                     })
                 } else {
-                    val remote = attachment.remoteFileId ?: upload(attachment, file)
+                    val reusable = attachment.remoteFileId?.takeIf { canReuseRemoteFileId(attachment) }
+                    val localFile = attachment.localPath?.let { File(it) }?.takeIf { it.isFile && it.length() == attachment.sizeBytes }
+                    val remote = reusable ?: run {
+                        val f = localFile ?: throw IllegalArgumentException("附件缺失或已改变：${attachment.fileName}")
+                        upload(attachment, f)
+                    }
                     add(buildJsonObject { put("type", "file"); put("file_id", remote) })
                 }
             }

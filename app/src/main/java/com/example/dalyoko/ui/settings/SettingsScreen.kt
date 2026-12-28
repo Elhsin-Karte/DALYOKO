@@ -234,7 +234,7 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = { showIntegrityAudit = true }) { Text("数据完整性自检（只读）") }
-            OutlinedButton(onClick = { showBackupRestore = true }) { Text("完整备份与恢复（.dalyoko，不含密钥）") }
+            OutlinedButton(onClick = { showBackupRestore = true }) { Text("聊天记录完整备份与恢复（.dalyoko）") }
 
             HorizontalDivider()
 

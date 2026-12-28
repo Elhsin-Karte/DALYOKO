@@ -48,6 +48,12 @@ interface ConversationDao {
     @Query("UPDATE conversations SET currentLeafId = :leafId, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateLeaf(id: String, leafId: String?, updatedAt: Long)
 
+    @Query(
+        "UPDATE conversations SET currentLeafId = :leafId, updatedAt = :updatedAt WHERE id = :id " +
+            "AND ((currentLeafId IS NULL AND :expectedCurrentLeafId IS NULL) OR currentLeafId = :expectedCurrentLeafId)",
+    )
+    suspend fun updateLeafIfCurrent(id: String, leafId: String?, expectedCurrentLeafId: String?, updatedAt: Long): Int
+
     @Query("UPDATE conversations SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateTitle(id: String, title: String, updatedAt: Long)
 
@@ -367,7 +373,7 @@ interface FileOperationDao {
     @Query("SELECT * FROM file_operations WHERE runId = :runId ORDER BY createdAt ASC, rowid ASC")
     fun observeByRun(runId: String): Flow<List<FileOperationEntity>>
 
-    @Query("UPDATE file_operations SET commitState = 'ROLLED_BACK', updatedAt = :updatedAt WHERE runId = :runId AND relativePath = :relativePath")
+    @Query("UPDATE file_operations SET commitState = 'ROLLED_BACK', updatedAt = :updatedAt WHERE runId = :runId AND relativePath = :relativePath AND commitState IN ('COMMITTED', 'ROLLED_BACK')")
     suspend fun markRolledBackForPath(runId: String, relativePath: String, updatedAt: Long): Int
 
     @Query("SELECT * FROM file_operations WHERE commitState = 'PENDING_REVIEW' ORDER BY createdAt ASC")
