@@ -3,11 +3,14 @@ package com.example.dalyoko.harness
 import androidx.room.withTransaction
 import com.example.dalyoko.data.local.AppDatabase
 import com.example.dalyoko.data.local.ArtifactDeliveryChannels
+import com.example.dalyoko.data.local.MessageEntity
+import com.example.dalyoko.data.local.MessageRoles
 import com.example.dalyoko.data.local.RunAcceptanceSpecEntity
 import com.example.dalyoko.data.local.RunAcceptanceStatuses
 import com.example.dalyoko.data.local.RunArtifactStatuses
 import com.example.dalyoko.data.local.RunExpectedArtifactEntity
 import com.example.dalyoko.data.local.TrialResultFormats
+import com.example.dalyoko.data.local.reconstructPath
 import com.example.dalyoko.harness.trial.TrialResultVerifier
 import java.io.File
 import java.security.MessageDigest
@@ -25,6 +28,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
 
 @Serializable
@@ -41,6 +45,7 @@ private val conditionJsonCodec = Json { ignoreUnknownKeys = true }
  */
 internal fun decodeAcceptanceConditionStrict(raw: String): ArtifactConditionDto {
     if (raw.isBlank()) throw IllegalArgumentException("验收条件 JSON 为空字符串")
+    com.example.dalyoko.data.JsonDepthGuard.ensureWithin(raw)
     val dto = conditionJsonCodec.decodeFromString(ArtifactConditionDto.serializer(), raw)
     require(dto.minChars >= 0) { "验收条件 minChars 不能为负数" }
     return dto
@@ -211,13 +216,18 @@ class RunAcceptanceManager(
                     deliveryChannel = s.deliveryChannel,
                     status = "PENDING_CHECK",
                     detail = "待本地核验",
-                    actualSha256 = null,
-                    actualSizeBytes = 0L,
+                    // Bug 32: preserve recorded hash & confirmation on unchanged inputs so PDF manual confirm is not wiped.
+                    actualSha256 = if (inputsUnchanged && old != null) old.actualSha256 else null,
+                    actualSizeBytes = if (inputsUnchanged && old != null) old.actualSizeBytes else 0L,
                     // Preserve failure streak only when item-specific inputs are unchanged; changed inputs reset.
-                    consecutiveFailures = if (inputsUnchanged) old.consecutiveFailures else 0,
-                    lastAttemptFingerprint = if (inputsUnchanged) old.lastAttemptFingerprint else null,
+                    consecutiveFailures = if (inputsUnchanged && old != null) old.consecutiveFailures else 0,
+                    lastAttemptFingerprint = if (inputsUnchanged && old != null) old.lastAttemptFingerprint else null,
                     externalOpenedAt = old?.externalOpenedAt,
-                    userConfirmedAt = old?.userConfirmedAt,
+                    userConfirmedAt = when {
+                        old == null -> null
+                        s.deliveryChannel == ArtifactDeliveryChannels.WORKSPACE_FILE && !inputsUnchanged -> null
+                        else -> old.userConfirmedAt
+                    },
                     evidenceJson = "[]",
                     updatedAt = now,
                 )
@@ -342,10 +352,67 @@ class RunAcceptanceManager(
         }
     }
 
-    private fun evidenceJson(item: RunExpectedArtifactEntity, detail: String): String =
-        """[{"label":"打开证据文件","kind":"workspace_file","path":${jsonStr(item.relativePath)}},{"label":"来源运行","kind":"run","runId":${jsonStr(item.runId)},"detail":${jsonStr(detail.take(160))}}]"""
+    private fun evidenceJson(item: RunExpectedArtifactEntity, detail: String, viewedSha: String? = viewedShaOf(item)): String =
+        buildJsonArray {
+            add(buildJsonObject {
+                put("label", "打开证据文件")
+                put("kind", "workspace_file")
+                put("path", item.relativePath)
+            })
+            add(buildJsonObject {
+                put("label", "来源运行")
+                put("kind", "run")
+                put("runId", item.runId)
+                put("detail", detail.take(160))
+            })
+            if (viewedSha != null) {
+                add(buildJsonObject {
+                    put("kind", "viewed_pdf_sha256")
+                    put("sha256", viewedSha)
+                    put("label", "用户最近查看的 PDF 版本哈希")
+                })
+            }
+        }.toString()
+
+    private fun viewedShaOf(item: RunExpectedArtifactEntity): String? = runCatching {
+        com.example.dalyoko.data.JsonDepthGuard.ensureWithin(item.evidenceJson)
+        val arr = Json.parseToJsonElement(item.evidenceJson).jsonArray
+        for (el in arr) {
+            val obj = el as? kotlinx.serialization.json.JsonObject ?: continue
+            val kind = (obj["kind"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            if (kind == "viewed_pdf_sha256") {
+                val sha = (obj["sha256"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                if (!sha.isNullOrBlank()) return@runCatching sha
+            }
+        }
+        null
+    }.getOrNull()
 
     private fun jsonStr(s: String): String = kotlinx.serialization.json.JsonPrimitive(s).toString()
+
+    /** Bug 30: record exact file SHA-256 at the moment user taps open/open-with, persisted in evidenceJson metadata. */
+    suspend fun recordWorkspaceContentViewed(itemId: String): String? {
+        val sha = db.withTransaction {
+            val item = db.runAcceptanceDao().getItem(itemId) ?: return@withTransaction null
+            if (item.deliveryChannel != ArtifactDeliveryChannels.WORKSPACE_FILE) return@withTransaction null
+            val spec = db.runAcceptanceDao().getSpec(item.runId) ?: return@withTransaction null
+            val ws = runCatching { workspaceFor(spec) }.getOrNull() ?: return@withTransaction null
+            val file = runCatching { ws.resolve(item.relativePath) }.getOrNull()
+            val curSha = if (file != null && file.isFile) sha256File(file) else null
+            if (curSha != null) {
+                db.runAcceptanceDao().updateItem(
+                    item.copy(
+                        actualSha256 = curSha,
+                        actualSizeBytes = file?.length() ?: 0L,
+                        evidenceJson = evidenceJson(item, item.detail, viewedSha = curSha),
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            curSha
+        }
+        return sha
+    }
 
     private fun sha256File(file: File): String? = runCatching {
         val md = MessageDigest.getInstance("SHA-256")
@@ -505,8 +572,9 @@ class RunAcceptanceManager(
         return verifyRun(runId)
     }
 
-    /** Bug 12: manual user confirmation of PDF body content, bound to exact current SHA-256. */
+    /** Bug 12 + Bug 30: manual PDF body confirmation bound to the VIEWED version hash, never blindly reading new hash. */
     suspend fun confirmWorkspaceContentItem(itemId: String, confirmed: Boolean): AcceptanceSummary {
+        var rejectMessage: String? = null
         val runId = db.withTransaction {
             val item = db.runAcceptanceDao().getItem(itemId) ?: throw IllegalArgumentException("预期成果项不存在：$itemId")
             require(item.deliveryChannel == ArtifactDeliveryChannels.WORKSPACE_FILE && item.format.equals("PDF", true)) {
@@ -515,19 +583,47 @@ class RunAcceptanceManager(
             val spec = db.runAcceptanceDao().getSpec(item.runId) ?: throw IllegalArgumentException("未找到验收规范")
             val ws = workspaceFor(spec)
             val now = System.currentTimeMillis()
-            if (confirmed) {
-                val file = runCatching { ws.resolve(item.relativePath) }.getOrNull()
-                require(file != null && file.isFile) { "PDF 文件不存在，无法确认正文达标" }
-                val sha = sha256File(file) ?: throw IllegalArgumentException("无法读取 PDF 哈希")
-                db.runAcceptanceDao().updateItem(
-                    item.copy(userConfirmedAt = now, actualSha256 = sha, actualSizeBytes = file.length(), updatedAt = now),
-                )
-            } else {
+            if (!confirmed) {
                 db.runAcceptanceDao().updateItem(item.copy(userConfirmedAt = null, updatedAt = now))
+                return@withTransaction item.runId
+            }
+            val file = runCatching { ws.resolve(item.relativePath) }.getOrNull()
+            val currentSha = if (file != null && file.isFile) sha256File(file) else null
+            val viewedSha = viewedShaOf(item) ?: item.actualSha256
+            when {
+                currentSha == null -> {
+                    rejectMessage = "PDF 文件当前不可读取，无法确认内容达标"
+                }
+                viewedSha == null -> {
+                    rejectMessage = "尚未记录你查看的 PDF 版本，请先点击「打开证据」或「打开方式」阅读当前版本后再确认"
+                }
+                viewedSha != currentSha -> {
+                    db.runAcceptanceDao().updateItem(
+                        item.copy(
+                            detail = "PDF 版本已在查看后变化（当前 sha256=${currentSha.take(12)}），请重新打开最新文件阅读后再确认",
+                            actualSha256 = currentSha,
+                            evidenceJson = evidenceJson(item, item.detail, viewedSha = null),
+                            updatedAt = now,
+                        ),
+                    )
+                    rejectMessage = "PDF 文件在你查看后已被替换（版本哈希不一致），已拒绝确认未阅读的新版本，请重新打开最新文件阅读后再确认"
+                }
+                else -> {
+                    db.runAcceptanceDao().updateItem(
+                        item.copy(
+                            userConfirmedAt = now, actualSha256 = currentSha,
+                            actualSizeBytes = file!!.length(),
+                            evidenceJson = evidenceJson(item, item.detail, viewedSha = viewedSha),
+                            updatedAt = now,
+                        ),
+                    )
+                }
             }
             item.runId
         }
-        return verifyRun(runId)
+        val summary = verifyRun(runId)
+        rejectMessage?.let { throw IllegalStateException(it) }
+        return summary
     }
 
     suspend fun retryMissingItems(runId: String, userTriggered: Boolean = true): MissingRetryOutcome {
@@ -568,8 +664,7 @@ class RunAcceptanceManager(
             return MissingRetryOutcome(false, true, "缺失项路径超出工作区沙盒，已拒绝补缺", before)
         }
 
-        val prompt = buildString {
-            append("【用户触发补缺：只补未通过验收的缺失文件】\n")
+        val itemPromptLines = buildString {
             append("只创建或修正下面列出的未交付文件，严禁修改任何其它文件（已交付文件禁止改动）。\n")
             eligible.forEachIndexed { idx, item ->
                 val cond = try {
@@ -590,24 +685,56 @@ class RunAcceptanceManager(
         val modeEnum = AgentPermissionMode.fromStorage(spec.permissionMode)
         val conv = db.conversationDao().get(spec.conversationId)
             ?: return MissingRetryOutcome(false, true, "原会话已不存在，未启动补缺", before)
+
+        // Bug 24: anchor context strictly to ORIGINAL run's branch (spec.runId -> agent_runs.userMessageId -> run result node),
+        // never to conversation.currentLeafId (user may currently be browsing a different private branch).
+        val origRun = db.agentRunDao().get(spec.runId)
+            ?: return MissingRetryOutcome(false, true, "原任务运行记录已不存在，无法锚定原分支上下文，已暂停补缺，请重新选择任务", before)
+        val origUser = db.messageDao().get(origRun.userMessageId)?.takeIf { it.conversationId == spec.conversationId }
+            ?: return MissingRetryOutcome(false, true, "原任务的原始提问消息已删除，无法恢复原分支上下文，已暂停补缺", before)
         val allRows = db.messageDao().getByConversation(spec.conversationId)
         val allFiles = db.attachmentDao().getByConversation(spec.conversationId)
-        val basePlan = try {
-            planTurn(
-                id = spec.conversationId, conversation = conv, all = allRows, attachments = allFiles,
-                text = prompt, drafts = emptyList(), model = spec.model, thinking = "off",
-                taskMode = modeEnum != AgentPermissionMode.CHAT,
-                permissionMode = modeEnum, providerProfileId = spec.providerProfileId,
-            )
-        } catch (e: Exception) {
-            return MissingRetryOutcome(false, true, "补缺上下文校验未通过：${e.message ?: "分支冲突"}", before)
+        val runMsgs = allRows.filter { it.runId == origRun.id }
+        val anchorNodeId = runMsgs.lastOrNull()?.id ?: origUser.id
+        val contextNodes = reconstructPath(allRows, anchorNodeId)
+        if (contextNodes.isEmpty() || contextNodes.last().id != anchorNodeId) {
+            return MissingRetryOutcome(false, true, "原任务分支上下文链已断裂，已暂停补缺", before)
         }
-        val plan = basePlan.copy(
+        val promptText = buildString {
+            append("【用户触发补缺：只补未通过验收的缺失文件】\n")
+            if (spec.inputSeed.isNotBlank()) {
+                append("原始任务要求：").append(spec.inputSeed.take(20_000)).append('\n')
+            }
+            append(itemPromptLines)
+        }
+        val promptMsg = MessageEntity(
+            id = newId(), conversationId = spec.conversationId, parentId = anchorNodeId,
+            role = MessageRoles.USER, content = promptText,
+            provider = spec.providerProfileId, model = spec.model, createdAt = System.currentTimeMillis(), status = "COMPLETED",
+        )
+        val plan = TurnPlan(
+            conversationId = spec.conversationId,
+            expectedLeaf = anchorNodeId,
+            isNew = false,
+            preferredModel = spec.model,
+            thinking = "off",
+            taskMode = modeEnum != AgentPermissionMode.CHAT,
+            path = contextNodes + listOf(promptMsg),
+            // Only original task message's attachments (never current branch B's attachments).
+            files = allFiles.filter { it.messageId == origUser.id },
+            insertUser = true,
+            permissionMode = modeEnum,
+            providerProfileId = spec.providerProfileId,
             budgetPoolKey = spec.budgetPoolKey,
             customWorkspaceRoot = spec.workspaceRootPath,
-            writePathAllowlist = allowPaths,
             toolWhitelist = RETRY_TOOL_WHITELIST,
+            writePathAllowlist = allowPaths,
+            expectedDemoMode = if (spec.workspaceRootPath.isNullOrBlank()) spec.preferDemo else null,
+            preserveBrowserLeaf = true,
         )
+        if (plan.tooLarge) {
+            return MissingRetryOutcome(false, true, "补缺上下文超出单次请求预算上限，未启动模型调用", before)
+        }
 
         val execOutcome = try {
             runMissingExecutor(plan)
@@ -615,6 +742,20 @@ class RunAcceptanceManager(
             throw c
         } catch (e: Exception) {
             MissingRunExecOutcome("FAILED", error = e.message ?: "补缺执行异常")
+        }
+
+        // Bug 27: runs that never actually started / budget-blocked before model call / cancelled by user never increment failure streak.
+        if (execOutcome.runStatus in setOf("START_REJECTED", "BUDGET_BLOCKED", "CANCELLED")) {
+            val refreshed = verifyRun(runId)
+            val reasonText = when (execOutcome.runStatus) {
+                "START_REJECTED" -> "补缺未启动（${execOutcome.error ?: "会话正忙或运行环境不匹配"}），未发起模型请求，连续失败计数保持不变"
+                "BUDGET_BLOCKED" -> "补缺因预算限制未发起模型请求（${execOutcome.error ?: "预算不足"}），未计入执行失败次数，请追加预算后再试"
+                else -> "补缺已取消（${execOutcome.error ?: "用户取消或运行中断"}），未计入连续失败次数"
+            }
+            return MissingRetryOutcome(
+                executed = false, stopped = false, reason = reasonText,
+                summary = refreshed, retryRunId = execOutcome.runId,
+            )
         }
 
         return withContext(NonCancellable) {

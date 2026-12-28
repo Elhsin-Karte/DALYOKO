@@ -440,6 +440,8 @@ class V7AcceptanceInstrumentedTest {
             assertEquals(card.sourceConversationId, openedConv)
         } finally {
             scope.cancel()
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
             wsDir.deleteRecursively()
             // clean generated card dir from disk

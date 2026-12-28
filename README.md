@@ -2,7 +2,7 @@
 
 DALЁKO 是一款运行在 Android 手机上的原生个人 AI Agent 工作台，使用 Kotlin、Jetpack Compose 和 Room 构建。它把多服务商聊天、长对话分支、工具调用、权限审批、工作区文件和任务记录放在同一个本地应用里，不要求电脑常开。
 
-当前源码基线：**V5–V8 已全部实现 + V7.2/V7.2.1/V8.1 数据完整性与验收可靠性加固版**（Room v10，2026-12-28 北京时间；含 V5–V8 全部能力、V7.1/V7.2/V7.2.1 试做与配置/附件/草稿保护，以及 V8.1 验收外部项防覆盖、PDF 正文人工核对状态、损坏条件禁降级、超大二进制分支文件磁盘备份撤销、冲突预览原文、重复段多解防盲改、搜索真实 256 KiB 与列号居中片段、按项补缺熔断、分页 EOF 语义、验收事务 CAS 防并发覆盖与只读数据完整性自检）。**Room 已升 v10（`MIGRATION_9_10` 非破坏迁移），不可直接降级覆盖装回 Room v9/v8 旧包**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新报告见 [REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md](REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md)（其余 `REPORT-*.md` 在根目录）。
+当前源码基线：**V5–V8 已全部实现 + V7.2/V7.2.1/V8.1/V8.2 数据完整性、执行一致性与内存优化加固版**（Room v10，2026-12-28 北京时间；含 V5–V8 全部能力、V7.1/V7.2/V7.2.1 试做与配置/附件/草稿保护、V8.1 验收可靠性与只读数据完整性自检，以及 V8.2 执行环境一致性校验、补缺原分支锚定且不改变用户浏览分支、定时任务附件/工具组严格校验、原子运行句柄防误停新任务、PDF 阅读哈希绑定人工确认、运行中预算预留禁提前结算、JSON 深度防爆栈与 HTTP/SSE 响应体上限、CSV 公式注入防护与 Markdown/图片/PDF 缓存内存优化）。**Room 已升 v10（`MIGRATION_9_10` 非破坏迁移），不可直接降级覆盖装回 Room v9/v8 旧包**。功能全景见 [FEATURES-VS-DSH-GO.md](FEATURES-VS-DSH-GO.md)，最新报告见 [REPORT-V8.2-EXECUTION-AND-MEMORY.md](REPORT-V8.2-EXECUTION-AND-MEMORY.md)（其余 `REPORT-*.md` 在根目录）。
 
 ## 已有能力
 
@@ -72,17 +72,17 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 ## 验证状态
 
-V5–V8 + V7.2/V7.2.1/V8.1 加固版（Room v10）验证记录：
+V5–V8 + V7.2/V7.2.1/V8.1/V8.2 加固版（Room v10）验证记录：
 
-- JVM 单元测试：**219 项（37 个测试类），0 失败、0 错误、2 项既有条件跳过**（含差异穷举 4,761 对 + 随机 5,000 对往返、2,000 对冲突不改原件等性质测试）；
-- 隔离包设备仪器测试：干净全量 **201 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64），`DatabaseMigrationTest` **10/10** 通过；
-- Lint：**0 Error**（40 Warning、1 Hint，精确基线）；
+- JVM 单元测试：**240 项（44 个测试类），0 失败、0 错误、2 项既有条件跳过**（含差异穷举 4,761 对 + 随机 5,000 对往返、2,000 对冲突不改原件等性质测试，以及预算对账安全、JSON 5 万层深度与变异模糊、CSV 公式注入、HTTP/SSE 响应上限与 2 万行解析基准、分配 A/B 基准与 AST 缓存测试）；
+- 隔离包设备仪器测试：干净全量 **222 项全部通过（0 失败、0 错误、0 跳过）**（Pixel 7 API 36，Android 16，x86_64 模拟器），`DatabaseMigrationTest` **10/10** 通过；
+- Lint：**0 Error**（40 Warning、1 Hint，与既有精确基线一致）；
 - Room 保持 **v10**：正式库在模拟器核验 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不可直接降级覆盖装回 Room v9/v8 旧包**；
-- TDD 证据：V7.2（10+2 项）、V7.2.1（8 项）均先红后绿；V8.1 新增 15 个**跨模块集成测试**（真实 Room + 真实文件沙盒/冻结基准 + 真实 Manager + 真实 PDF 渲染页检 + Compose 按钮点击链路 + 真实并发重叠窗口）修复前 **15/15 全部红灯**，修复后全绿并通过干净全量；
-- **APK 约定**：按用户 2026-12-27 要求，日常更新默认**不导出归档新 APK、不安装正式包**。本机最近归档 `DALYOKO-v7.2.1-room10.apk` 属于上一轮 V7.2.1（**不含 V8.1 代码**），需要 V8.1 APK 时请明确说「打包」；
+- TDD 证据：V7.2（10+2 项）、V7.2.1（8 项）、V8.1（15 项跨模块集成）均先红后绿；**V8.2** 针对外部评审第三轮 Bug 23–33 新增 12 项设备故障注入（修复前 **12/12 全红**）与 Bug 33 预算/草稿 JVM 测试（修复前红），另在主动审计中追加跨环境压缩/预热摘要与缓存隔离（修复前 **3/3 全红**）、JSON 深嵌套 `StackOverflowError` 模糊（修复前 `StackOverflowError` 红）、CSV 公式注入、HTTP/SSE OOM 上限与会话附件磁盘泄漏清理测试，全部先红后绿；并按评审第七节做了 11 类故障注入场景矩阵与多轮并发浸泡；
+- **APK 约定**：按用户 2026-12-27 要求，日常更新默认**不导出归档新 APK、不安装正式包**。本机最近归档 `DALYOKO-v7.2.1-room10.apk` 属于上一轮 V7.2.1（**不含 V8.1/V8.2 代码**），需要 V8.2 APK 时请明确说「打包」；
 - 全部验证使用合成数据、离线演示、假 Provider 或 MockWebServer（仅 JVM），未调用真实付费 API；arm64 物理真机未由代理测试。
 
-详细报告见根目录 `REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md`；证据日志与截图保留在本机 `app/build/manual/overnight-2026-12-25/`，不纳入 Git。
+详细报告见根目录 `REPORT-V8.2-EXECUTION-AND-MEMORY.md`（上一轮报告 `REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md`）；证据日志保留在本机 `app/build/manual/overnight-2026-12-25/`，不纳入 Git。
 
 ## 已知边界
 

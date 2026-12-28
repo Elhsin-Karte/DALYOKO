@@ -444,6 +444,8 @@ class V6AcceptanceInstrumentedTest {
         } finally {
             vm.viewModelScope.cancel()
             container.settingsStore.setDemoMode(false)
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }

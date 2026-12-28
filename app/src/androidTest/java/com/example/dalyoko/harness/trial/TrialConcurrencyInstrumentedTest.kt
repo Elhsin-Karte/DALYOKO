@@ -209,6 +209,8 @@ class TrialConcurrencyInstrumentedTest {
             runBlocking {
                 kotlinx.coroutines.delay(300)
             }
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
             baseDir.deleteRecursively()
             workRoot.deleteRecursively()

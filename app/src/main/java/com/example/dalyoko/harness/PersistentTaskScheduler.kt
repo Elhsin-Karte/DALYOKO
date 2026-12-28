@@ -49,6 +49,12 @@ data class TaskRunOutcome(
     }
 }
 
+data class DraftStagedRestore(
+    val available: List<AttachmentEntity>,
+    val missingNames: List<String>,
+    val corrupt: Boolean,
+)
+
 class PersistentDraftStore(private val dao: PersistentDraftDao) {
     suspend fun save(conversationId: String, text: String, staged: List<AttachmentEntity>, expectedLeafId: String?) {
         if (text.isBlank() && staged.isEmpty()) {
@@ -81,23 +87,47 @@ class PersistentDraftStore(private val dao: PersistentDraftDao) {
                 }
             }.toString()
 
-        fun deserializeStaged(jsonText: String): List<AttachmentEntity> {
-            return runCatching {
-                Json.parseToJsonElement(jsonText).jsonArray.mapNotNull { el ->
-                    val o = el.jsonObject
-                    val id = o["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                    val name = o["fileName"]?.jsonPrimitive?.content ?: "附件"
-                    val mime = o["mimeType"]?.jsonPrimitive?.content ?: "application/octet-stream"
-                    val size = o["sizeBytes"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-                    val pathEl = o["localPath"]?.jsonPrimitive?.content
-                    val localPath = pathEl?.takeIf { it.isNotBlank() && it != "null" && File(it).isFile }
-                    if (pathEl != null && pathEl != "null" && localPath == null) return@mapNotNull null
-                    val isImg = o["isImage"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
-                    AttachmentEntity(id = id, conversationId = "", messageId = "", fileId = "restored-$id",
-                        fileName = name, mimeType = mime, sizeBytes = size, localPath = localPath, isImage = isImg,
-                        createdAt = System.currentTimeMillis())
+        fun deserializeStaged(jsonText: String): List<AttachmentEntity> =
+            deserializeStagedDetailed(jsonText).available
+
+        fun deserializeStagedDetailed(jsonText: String): DraftStagedRestore {
+            if (jsonText.isBlank()) return DraftStagedRestore(emptyList(), emptyList(), true)
+            val arr = try {
+                com.example.dalyoko.data.JsonDepthGuard.ensureWithin(jsonText)
+                Json.parseToJsonElement(jsonText).jsonArray
+            } catch (_: Exception) {
+                return DraftStagedRestore(emptyList(), emptyList(), true)
+            }
+            val available = ArrayList<AttachmentEntity>()
+            val missingNames = ArrayList<String>()
+            for (el in arr) {
+                val o = el as? kotlinx.serialization.json.JsonObject
+                if (o == null) {
+                    missingNames.add("未知附件")
+                    continue
                 }
-            }.getOrDefault(emptyList())
+                val name = (o["fileName"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: "附件"
+                val id = (o["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+                if (id == null) {
+                    missingNames.add(name)
+                    continue
+                }
+                val mime = (o["mimeType"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "application/octet-stream"
+                val size = (o["sizeBytes"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L
+                val pathEl = (o["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                val localFile = pathEl?.takeIf { it.isNotBlank() && it != "null" }?.let { p -> File(p).takeIf { f -> f.isFile } }
+                if (localFile == null) {
+                    missingNames.add(name)
+                    continue
+                }
+                val isImg = (o["isImage"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
+                available += AttachmentEntity(
+                    id = id, conversationId = "", messageId = "", fileId = "restored-$id",
+                    fileName = name, mimeType = mime, sizeBytes = size, localPath = localFile.absolutePath, isImage = isImg,
+                    createdAt = System.currentTimeMillis(),
+                )
+            }
+            return DraftStagedRestore(available, missingNames, false)
         }
 
         private val Json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }

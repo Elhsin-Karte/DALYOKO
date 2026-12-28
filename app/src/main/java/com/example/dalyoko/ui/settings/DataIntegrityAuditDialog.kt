@@ -48,6 +48,9 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
     var report by remember { mutableStateOf<DataIntegrityAuditReport?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var runTick by remember { mutableIntStateOf(0) }
+    var showMaintenanceConfirm by remember { mutableStateOf(false) }
+    var maintenanceBusy by remember { mutableStateOf(false) }
+    var maintenanceMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(runTick) {
         loading = true
@@ -129,9 +132,56 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
                             }
                         }
                     }
-                    TextButton(onClick = { runTick++ }, enabled = !loading) { Text("重新只读检查") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { runTick++ }, enabled = !loading && !maintenanceBusy) { Text("重新只读检查") }
+                        TextButton(onClick = { showMaintenanceConfirm = true }, enabled = !loading && !maintenanceBusy) {
+                            Text("执行安全对账（需确认）", color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
                 }
+                maintenanceMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
             }
         },
     )
+
+    if (showMaintenanceConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!maintenanceBusy) showMaintenanceConfirm = false },
+            title = { Text("确认执行安全对账？") },
+            confirmButton = {
+                TextButton(
+                    enabled = !maintenanceBusy,
+                    onClick = {
+                        maintenanceBusy = true
+                        scope.launch {
+                            try {
+                                val (budgetCnt, opsCnt) = withContext(Dispatchers.IO) {
+                                    com.example.dalyoko.harness.performConfirmedMaintenance(container.database, container.budgetGate)
+                                }
+                                maintenanceMsg = "已完成安全对账：$budgetCnt 条非在飞死预算预留转「待核对」（预算占用保留，未清零扣费），$opsCnt 条文件写操作按哈希完成状态对账；未改动任何消息、未修改任何文件内容、未调用任何模型。"
+                                runTick++
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                maintenanceMsg = "安全对账未完成：${e.message ?: "未知异常"}"
+                            } finally {
+                                maintenanceBusy = false
+                                showMaintenanceConfirm = false
+                            }
+                        }
+                    },
+                ) { Text(if (maintenanceBusy) "执行中…" else "确认执行") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMaintenanceConfirm = false }, enabled = !maintenanceBusy) { Text("取消") }
+            },
+            text = {
+                Text(
+                    "此操作只执行两项已有的安全对账（不会删除聊天、不会自动改写或删除工作区文件、不会调用模型）：\n\n" +
+                        "1. 将「非当前在飞请求」的残留预算预留转为「待核对」，预算占用继续保留，绝不提前结算或清零；\n" +
+                        "2. 对未完结的文件写操作按当前文件哈希核对状态（只读文件判断状态，不写文件内容）。",
+                )
+            },
+        )
+    }
 }

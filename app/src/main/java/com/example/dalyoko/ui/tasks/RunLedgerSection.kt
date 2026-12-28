@@ -102,33 +102,58 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
     reconcileEntry?.let { target ->
         var inTokens by remember(target.attemptId) { mutableStateOf("1000") }
         var outTokens by remember(target.attemptId) { mutableStateOf("200") }
+        var askZeroConfirm by remember(target.attemptId) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { reconcileEntry = null },
             title = { Text("核对尝试 ${target.attemptId.take(8)} 用量") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("请输入服务商账单中的非缓存输入 Token 与输出 Token，本地按价格快照核算；重复核对不会重复扣减。", style = MaterialTheme.typography.bodySmall)
+                    Text("请输入服务商账单中的非缓存输入 Token 与输出 Token，本地按价格快照核算；重复核对不会重复扣减。若已确认该请求未计费，可点下方「零费用确认」。", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(value = inTokens, onValueChange = { inTokens = it.filter(Char::isDigit) }, label = { Text("输入 Token") }, singleLine = true)
                     OutlinedTextField(value = outTokens, onValueChange = { outTokens = it.filter(Char::isDigit) }, label = { Text("输出 Token") }, singleLine = true)
+                    TextButton(onClick = { askZeroConfirm = true }) { Text("零费用确认（释放该笔预留）") }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     val i = inTokens.toLongOrNull() ?: -1L
                     val o = outTokens.toLongOrNull() ?: -1L
-                    reconcileEntry = null
                     if (i >= 0L && o >= 0L) {
+                        reconcileEntry = null
                         scope.launch(Dispatchers.IO) {
                             val ok = container.budgetGate.reconcileAttempt(target.attemptId, """{"prompt_tokens":$i,"completion_tokens":$o}""")
                             summary = container.budgetGate.getPoolSummary("run:$runId")
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(container.context, if (ok) "已完成核结算" else "该尝试已核对过，未重复修改", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(container.context, if (ok) "已完成核结算" else "该尝试状态已变化，未重复修改", Toast.LENGTH_SHORT).show()
                             }
                         }
+                    } else {
+                        Toast.makeText(container.context, "请输入有效的非负整数 Token", Toast.LENGTH_SHORT).show()
                     }
                 }) { Text("确认核对") }
             },
             dismissButton = { TextButton(onClick = { reconcileEntry = null }) { Text("取消") } },
         )
+        if (askZeroConfirm) {
+            AlertDialog(
+                onDismissRequest = { askZeroConfirm = false },
+                title = { Text("确认该请求未产生费用？") },
+                text = { Text("这会直接把尝试 ${target.attemptId.take(8)} 的待核对预留释放为「已释放」（0 元），不再按 Token 计费。请确认服务商账单未扣费后再操作。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        askZeroConfirm = false
+                        reconcileEntry = null
+                        scope.launch(Dispatchers.IO) {
+                            val ok = container.budgetGate.confirmZeroCostAttempt(target.attemptId)
+                            summary = container.budgetGate.getPoolSummary("run:$runId")
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(container.context, if (ok) "已按零费用释放预留" else "该尝试已处理或非待核对状态，未修改", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }) { Text("确认零费用") }
+                },
+                dismissButton = { TextButton(onClick = { askZeroConfirm = false }) { Text("取消") } },
+            )
+        }
     }
 }

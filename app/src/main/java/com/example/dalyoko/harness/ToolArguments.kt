@@ -14,6 +14,7 @@ internal object ToolArguments {
 
     fun parseObject(argumentsJson: String): JsonObject =
         runCatching {
+            com.example.dalyoko.data.JsonDepthGuard.ensureWithin(argumentsJson)
             json.parseToJsonElement(argumentsJson).jsonObject
         }.getOrElse { failure ->
             val reason = (failure.message ?: failure.javaClass.simpleName)

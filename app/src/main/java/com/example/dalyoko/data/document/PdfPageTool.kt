@@ -1,6 +1,7 @@
 package com.example.dalyoko.data.document
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -8,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import kotlin.math.min
@@ -58,7 +60,24 @@ object PdfPageTool {
         }
     }
 
+    private const val THUMB_CACHE_MAX_BYTES = 6 * 1024 * 1024
+    // Cache immutable PNG bytes, NEVER caller-owned Bitmaps: renderThumbnail's contract returns a fresh caller-owned
+    // Bitmap that callers may recycle() (e.g. DocumentEngineInstrumentedTest). Sharing a cached mutable Bitmap instance
+    // corrupts both LruCache.sizeOf accounting (byteCount drops after recycle) and other callers' renders.
+    private val thumbnailCache = object : android.util.LruCache<String, ByteArray>(THUMB_CACHE_MAX_BYTES) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
+    fun thumbnailCacheBytes(): Int = thumbnailCache.size()
+    fun clearThumbnailCache() = thumbnailCache.evictAll()
+
     fun renderThumbnail(file: File, pageIndex: Int, targetWidthPx: Int = 320): Bitmap {
+        val key = "${file.canonicalPath}|${file.length()}|${file.lastModified()}|$pageIndex|$targetWidthPx"
+        thumbnailCache.get(key)?.let { pngBytes ->
+            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.let { decoded ->
+                return decoded
+            }
+        }
         val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         var renderer: PdfRenderer? = null
         var page: PdfRenderer.Page? = null
@@ -71,6 +90,10 @@ object PdfPageTool {
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(bitmap).drawColor(Color.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            val png = ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.PNG, 90, png)) {
+                thumbnailCache.put(key, png.toByteArray())
+            }
             return bitmap
         } finally {
             runCatching { page?.close() }

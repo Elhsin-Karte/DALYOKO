@@ -121,7 +121,53 @@ class HarnessRepository(private val database: AppDatabase) {
     }
 
     suspend fun deleteConversation(conversationId: String) {
-        conversationDao.delete(conversationId)
+        val candidatePaths = database.withTransaction {
+            val paths = attachmentDao.getByConversation(conversationId)
+                .mapNotNull { it.localPath }
+                .filter { it.isNotBlank() }
+                .toSet()
+            conversationDao.delete(conversationId)
+            paths
+        }
+        cleanupUnreferencedAttachmentFiles(candidatePaths)
+    }
+
+    /**
+     * Removes orphaned app-owned attachment copies after conversation row delete (FK CASCADE removes DB rows
+     * but never touched filesDir/chat-files or filesDir/imports, leaking storage permanently).
+     * Only deletes canonical non-symlink regular files inside filesDir/chat-files or filesDir/imports that no
+     * remaining attachment row in any conversation references. Never touches workspace or shared files.
+     */
+    private suspend fun cleanupUnreferencedAttachmentFiles(candidatePaths: Set<String>) {
+        if (candidatePaths.isEmpty()) return
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val filesDir = runCatching { com.example.dalyoko.AppContextHolder.require().filesDir.canonicalFile }.getOrNull()
+                ?: return@withContext
+            val roots = listOf("chat-files", "imports").mapNotNull { sub ->
+                runCatching { java.io.File(filesDir, sub).canonicalFile }.getOrNull()
+            }
+            val importsRoot = runCatching { java.io.File(filesDir, "imports").canonicalFile }.getOrNull()
+            val remainingCanonical = attachmentDao.getAllLocalPaths().mapTo(HashSet()) { raw ->
+                runCatching { java.io.File(raw).canonicalPath }.getOrDefault(raw)
+            }
+            for (raw in candidatePaths) {
+                runCatching {
+                    val f = java.io.File(raw).canonicalFile
+                    val ownerRoot = roots.firstOrNull { r -> f.path.startsWith(r.path + java.io.File.separator) }
+                        ?: return@runCatching
+                    if (f.canonicalPath in remainingCanonical) return@runCatching
+                    if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@runCatching
+                    f.delete()
+                    // Remove now-empty per-conversation subdirectory under imports (non-recursive delete only removes empty dirs).
+                    if (importsRoot != null && ownerRoot == importsRoot) {
+                        val parent = f.parentFile?.canonicalFile
+                        if (parent != null && parent.path != importsRoot.path && parent.path.startsWith(importsRoot.path + java.io.File.separator)) {
+                            parent.delete()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun hasConversationApproval(conversationId: String, toolName: String): Boolean =

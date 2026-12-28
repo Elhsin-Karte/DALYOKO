@@ -4,6 +4,9 @@ import com.example.dalyoko.data.local.MessageEntity
 import com.example.dalyoko.data.local.MessageRoles
 import java.security.MessageDigest
 
+internal fun segmentSummaryCacheKey(segmentKey: String, demoMode: Boolean, profileId: String = "", model: String = ""): String =
+    "seg1|${if (demoMode) "demo" else "real"}|$profileId|$model|$segmentKey"
+
 fun sha256HexLocal(text: String): String =
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }

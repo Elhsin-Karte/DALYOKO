@@ -227,6 +227,9 @@ interface AttachmentDao {
 
     @Query("SELECT * FROM attachments WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     fun observeByConversation(conversationId: String): Flow<List<AttachmentEntity>>
+
+    @Query("SELECT localPath FROM attachments WHERE localPath IS NOT NULL")
+    suspend fun getAllLocalPaths(): List<String>
 }
 
 @Dao

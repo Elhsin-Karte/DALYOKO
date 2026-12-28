@@ -254,6 +254,8 @@ class DeviceBridgeInstrumentedTest {
             composeRule.onNodeWithTag("device-hub-status").assertExists()
         } finally {
             dir.deleteRecursively()
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }

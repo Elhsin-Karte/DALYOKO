@@ -120,7 +120,7 @@ fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: 
                                 TextButton({ onOpenConversation(run.conversationId) }) { Text("打开对话") }
                                 TextButton({ expanded = !expanded }) { Text(if (expanded) "收起" else "查看步骤") }
                                 if (run.status in active) TextButton({
-                                    if (container.taskCoordinator.tasks.value[run.conversationId]?.runId == run.id) container.taskCoordinator.stop(run.conversationId)
+                                    container.taskCoordinator.stopIfCurrent(run.conversationId, run.id)
                                 }) { Text("停止") }
                                 if (run.status !in active && pendingSnapshots.isNotEmpty()) {
                                     TextButton({ rollbackTarget = run }) { Text("回滚文件 (${pendingSnapshots.size})") }

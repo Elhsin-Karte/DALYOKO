@@ -79,6 +79,8 @@ class DocumentStudioInstrumentedTest {
         } finally {
             ws.deleteFile(inputRel)
             ws.deleteFile(outputRel)
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }
@@ -118,6 +120,8 @@ class DocumentStudioInstrumentedTest {
             assertFalse(composeRule.onAllNodesWithText("有未导出修改", substring = true).fetchSemanticsNodes().isNotEmpty())
         } finally {
             ws.deleteFile(pdfRel)
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }

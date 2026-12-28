@@ -51,7 +51,7 @@ class TaskCoordinator(
     private val container: AppContainer,
     private val scope: CoroutineScope,
     private val provider: (String, TurnPlan) -> ModelProvider = { key, plan ->
-        if (container.isDemoModeActive()) {
+        if (plan.expectedDemoMode ?: container.isDemoModeActive()) {
             DemoChatModelProvider()
         } else {
             val profile = container.profileForIdOrNull(plan.providerProfileId)
@@ -73,6 +73,7 @@ class TaskCoordinator(
     private val deferredApprovals = MutableStateFlow<Set<String>>(emptySet())
     val deferredApprovalIds: StateFlow<Set<String>> = deferredApprovals.asStateFlow()
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val jobByRunId = ConcurrentHashMap<String, Job>()
     private val steerInboxes = ConcurrentHashMap<String, SteerInbox>()
     fun busy(id: String) = jobs.containsKey(id)
     private companion object {
@@ -125,13 +126,27 @@ class TaskCoordinator(
         }
     }
 
-    override fun start(plan: TurnPlan): Boolean {
-        if (plan.tooLarge) return false
+    override fun start(plan: TurnPlan): Boolean = startWithRunId(plan) != null
+
+    fun startTracked(plan: TurnPlan): String? = startWithRunId(plan)
+
+    /** Starts job and returns its exact unique runId, or null when rejected (busy / tooLarge / demo env mismatch). */
+    fun startWithRunId(plan: TurnPlan): String? {
+        if (plan.tooLarge) return null
+        // Bug 23: synchronous execution-environment guard before registering or launching anything.
+        if (plan.expectedDemoMode != null && plan.expectedDemoMode != container.isDemoModeActive()) return null
         val id = plan.conversationId
         val run = newId()
         val inbox = SteerInbox()
         val job = scope.launch(start = CoroutineStart.LAZY) { execute(plan, run, inbox) }
-        if (jobs.putIfAbsent(id, job) != null) { job.cancel(); return false }
+        val registered = synchronized(jobs) {
+            if (jobs.containsKey(id)) false else {
+                jobs[id] = job
+                jobByRunId[run] = job
+                true
+            }
+        }
+        if (!registered) { job.cancel(); return null }
         steerInboxes[id] = inbox
         state.update { it + (id to TaskState(id, run, plan.taskMode)) }
         job.invokeOnCompletion {
@@ -140,10 +155,37 @@ class TaskCoordinator(
             val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
             deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
-            jobs.remove(id, job)
+            synchronized(jobs) {
+                jobs.remove(id, job)
+                jobByRunId.remove(run, job)
+            }
             update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
         }
-        return job.start()
+        return if (job.start()) run else {
+            synchronized(jobs) {
+                jobs.remove(id, job)
+                jobByRunId.remove(run, job)
+            }
+            null
+        }
+    }
+
+    /** Bug 29: cancel only when the conversation's current job IS the job for this exact runId (atomic under lock). */
+    fun stopIfCurrent(conversationId: String, runId: String): Boolean {
+        val target = synchronized(jobs) {
+            val current = jobs[conversationId] ?: return false
+            val mapped = jobByRunId[runId] ?: return false
+            if (current !== mapped) return false
+            current
+        }
+        target.cancel()
+        return true
+    }
+
+    /** Suspends on the exact Job handle (no busy polling); immune to later runs on same conversation. */
+    suspend fun awaitRun(runId: String, timeoutMs: Long): Boolean {
+        val job = jobByRunId[runId] ?: return true
+        return withTimeoutOrNull(timeoutMs) { job.join(); true } ?: false
     }
 
     private fun isWritePathWithinAllowlist(call: ToolCall, ws: WorkspaceFiles, allow: Set<String>): Boolean =
@@ -168,12 +210,21 @@ class TaskCoordinator(
         var lastDeltaUiEmitMs = 0L
         val text = StringBuilder()
         val thinking = StringBuilder()
+        val browserLeafBefore = if (original.preserveBrowserLeaf) db.conversationDao().get(id)?.currentLeafId else null
         try {
             container.recovered.await()
+            // Bug 23 TOCTOU re-check: never execute if environment changed between start and execution coroutine.
+            if (original.expectedDemoMode != null && original.expectedDemoMode != container.isDemoModeActive()) {
+                throw IllegalStateException("离线演示运行环境已切换，已拒绝执行，请重新确认运行环境后再发送")
+            }
             val initialSnap = container.settingsStore.policySnapshot()
-            val initialDemo = container.isDemoModeActive()
+            val initialDemo = original.expectedDemoMode ?: container.isDemoModeActive()
             val startMode = ExecutionPolicy.resolveEffectiveMode(original.permissionMode, original.taskMode)
-            val normalized = original.copy(taskMode = startMode != AgentPermissionMode.CHAT, permissionMode = startMode)
+            val normalized = original.copy(
+                taskMode = startMode != AgentPermissionMode.CHAT,
+                permissionMode = startMode,
+                expectedDemoMode = initialDemo,
+            )
             if (normalized.sendSnapshotId != null) {
                 container.sendSnapshotManager.admitForExecution(normalized.sendSnapshotId, normalized)
             }
@@ -218,7 +269,11 @@ class TaskCoordinator(
             val lastSettingsMode = AtomicReference(initialSnap.mode)
             val askTool = AskUserQuestionTool()
             val approvedWriteHashes = ApprovedWriteHashRegistry()
-            val baseTools = tools().filterNot { it.spec.name == "demo_echo" }.map { tool ->
+            val rawTools = tools()
+            val toolSource = if (initialDemo && rawTools.none { it.spec.name == DemoShowcaseTool.TOOL_NAME }) {
+                rawTools + DemoShowcaseTool
+            } else rawTools
+            val baseTools = toolSource.filterNot { it.spec.name == "demo_echo" }.map { tool ->
                 if (!initialDemo && customWs == null) tool else when (tool.spec.name) {
                     "files_list" -> FileListTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     "files_read" -> FileReadTool { customWs ?: WorkspaceFiles.demoWorkspace() }
@@ -426,6 +481,9 @@ class TaskCoordinator(
             error = e.message ?: "运行失败，请稍后重试。"
         } finally {
             withContext(NonCancellable) {
+                if (original.preserveBrowserLeaf) {
+                    runCatching { db.conversationDao().updateLeaf(id, browserLeafBefore, System.currentTimeMillis()) }
+                }
                 val safeError = error?.let { redactSecrets(it) }?.take(500)
                 if (saved) runCatching {
                     db.withTransaction {
@@ -460,13 +518,26 @@ class TaskCoordinator(
             val committed = plan.copy(files = files)
             db.withTransaction {
                 val current = repo.getConversation(id)
-                require((current == null) == plan.isNew && current?.currentLeafId == plan.expectedLeaf) { "分支已改变，请再次发送" }
+                if (plan.preserveBrowserLeaf) {
+                    require(current != null) { "会话已删除，无法执行后台任务" }
+                    if (plan.expectedLeaf != null) {
+                        val anchor = db.messageDao().get(plan.expectedLeaf)
+                        require(anchor != null && anchor.conversationId == id) { "锚定分支节点已不存在或不属于该会话，已拒绝执行" }
+                    }
+                } else {
+                    require((current == null) == plan.isNew && current?.currentLeafId == plan.expectedLeaf) { "分支已改变，请再次发送" }
+                }
                 if (current == null) {
                     val title = plan.user.content.replace(Regex("\\s+"), " ").ifBlank { files.firstOrNull()?.fileName ?: "新对话" }.take(30)
                     db.conversationDao().insert(ConversationEntity(id, title, modelId = plan.preferredModel, createdAt = now(), updatedAt = now()))
                 }
                 if (plan.insertUser) {
-                    repo.appendMessage(plan.user.copy(model = plan.actualModel))
+                    if (plan.preserveBrowserLeaf) {
+                        // Insert on branch parent chain without moving user's currentLeafId.
+                        db.messageDao().insert(plan.user.copy(model = plan.actualModel))
+                    } else {
+                        repo.appendMessage(plan.user.copy(model = plan.actualModel))
+                    }
                     db.attachmentDao().insertAll(files.filter { it.messageId == plan.user.id })
                 }
                 db.agentRunDao().insert(AgentRunEntity(run, id, plan.user.id, RunStatuses.RUNNING,
@@ -739,7 +810,7 @@ class TaskCoordinator(
         }
     }
 
-    private fun resolveKey(profileId: String, isOneShot: Boolean, allowDemoFallback: Boolean = container.isDemoModeActive()): String {
+    private fun resolveKey(profileId: String, isOneShot: Boolean, allowDemoFallback: Boolean = false): String {
         val raw = if (profileId == DEEPSEEK_PROFILE_ID) {
             loadKeyForProfile?.invoke(profileId) ?: loadKey()
         } else {
@@ -765,16 +836,26 @@ class TaskCoordinator(
         budgetKind: String = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
         budgetPoolKey: String? = null,
         budgetConversationId: String? = null,
+        expectedDemoMode: Boolean? = null,
     ): String {
-        if (container.isDemoModeActive()) {
+        val envAtEntry = container.isDemoModeActive()
+        if (expectedDemoMode != null && expectedDemoMode != envAtEntry) {
+            throw IllegalStateException("离线演示运行环境已切换，已取消本次摘要/压缩以防误用真实接口")
+        }
+        val effectiveDemo = expectedDemoMode ?: envAtEntry
+        if (effectiveDemo) {
             return buildLocalCompactSummary(userPrompt)
         }
-        val key = resolveKey(providerProfileId, isOneShot = true)
+        val key = resolveKey(providerProfileId, isOneShot = true, allowDemoFallback = false)
+        if (container.isDemoModeActive() != effectiveDemo) {
+            throw IllegalStateException("摘要/压缩准备期间运行环境已切换，已中止以防跨环境调用")
+        }
         val stub = TurnPlan(
             conversationId = "__one_shot__", expectedLeaf = null, isNew = true,
             preferredModel = model, thinking = thinking, taskMode = false,
             path = listOf(MessageEntity(newId(), "__one_shot__", null, MessageRoles.USER, userPrompt, createdAt = now())),
             files = emptyList(), insertUser = true, providerProfileId = providerProfileId,
+            expectedDemoMode = effectiveDemo,
         )
         val profile = container.profileForIdOrNull(providerProfileId)
         val meta = com.example.dalyoko.data.budget.AttemptMeta(
@@ -784,6 +865,9 @@ class TaskCoordinator(
             providerType = profile?.type?.name ?: "DEEPSEEK", logicalRequestId = newId(),
         )
         val response = withContext(com.example.dalyoko.data.budget.AttemptContextElement(meta)) {
+            if (container.isDemoModeActive() != effectiveDemo) {
+                throw IllegalStateException("摘要/压缩发送前运行环境已切换，已中止以防跨环境调用")
+            }
             provider(key, stub).complete(
                 ModelRequest(
                     messages = listOf(AgentMessage(AgentRole.SYSTEM, systemPrompt), AgentMessage(AgentRole.USER, userPrompt)),

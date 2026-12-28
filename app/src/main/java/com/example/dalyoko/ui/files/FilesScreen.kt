@@ -614,11 +614,15 @@ private fun formatBytes(bytes: Long): String = when {
     else -> String.format(Locale.getDefault(), "%.1f MB", bytes / (1_024.0 * 1_024.0))
 }
 
+private val fileTimeFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+}
+
 private fun formatTime(timestamp: Long): String =
     if (timestamp <= 0L) {
         "—"
     } else {
-        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timestamp))
+        fileTimeFormatThreadLocal.get()!!.format(Date(timestamp))
     }
 
 /**

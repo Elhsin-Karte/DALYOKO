@@ -205,14 +205,40 @@ object UsageParser {
 
     fun parse(usageJson: String?): ParsedUsage? {
         if (usageJson.isNullOrBlank()) return null
-        val obj = runCatching { json.parseToJsonElement(usageJson).jsonObject }.getOrNull() ?: return null
+        val obj = runCatching {
+            com.example.dalyoko.data.JsonDepthGuard.ensureWithin(usageJson)
+            json.parseToJsonElement(usageJson).jsonObject
+        }.getOrNull() ?: return null
         return parseObject(obj)
     }
 
+    private val strictTokenKeys = listOf(
+        "input_tokens", "prompt_tokens", "output_tokens", "completion_tokens",
+        "cache_read_input_tokens", "cache_creation_input_tokens", "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens", "prompt_cache_write_tokens",
+    )
+
     fun parseObject(obj: JsonObject): ParsedUsage? {
         val hasAnyToken = listOf("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens")
-            .any { obj[it] != null }
+            .any { obj[it] != null && obj[it] !is kotlinx.serialization.json.JsonNull }
         if (!hasAnyToken) return null
+        // Bug 33: present token keys (and known nested token keys) must be non-negative numbers — never coerce bad/null to 0.
+        for (key in strictTokenKeys) {
+            if (obj.containsKey(key)) {
+                val prim = obj[key] as? kotlinx.serialization.json.JsonPrimitive ?: return null
+                if (prim is kotlinx.serialization.json.JsonNull || prim.longOrNull == null || prim.longOrNull!! < 0L) return null
+            }
+        }
+        val ptd = obj["prompt_tokens_details"] as? JsonObject
+        if (ptd != null && ptd.containsKey("cached_tokens")) {
+            val prim = ptd["cached_tokens"] as? kotlinx.serialization.json.JsonPrimitive ?: return null
+            if (prim is kotlinx.serialization.json.JsonNull || prim.longOrNull == null || prim.longOrNull!! < 0L) return null
+        }
+        val ctd = obj["completion_tokens_details"] as? JsonObject
+        if (ctd != null && ctd.containsKey("reasoning_tokens")) {
+            val prim = ctd["reasoning_tokens"] as? kotlinx.serialization.json.JsonPrimitive ?: return null
+            if (prim is kotlinx.serialization.json.JsonNull || prim.longOrNull == null || prim.longOrNull!! < 0L) return null
+        }
         if (obj.containsKey("input_tokens")) {
             val miss = obj.long("input_tokens") ?: 0L
             val hit = obj.long("cache_read_input_tokens") ?: 0L
@@ -365,10 +391,8 @@ object UsageCsvExporter {
     )
 
     private fun cell(value: Any?): String {
-        val raw = value?.toString().orEmpty()
-        return if (raw.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
-            "\"" + raw.replace("\"", "\"\"") + "\""
-        } else raw
+        val isNumericType = value is Long || value is Int || value is Double || value is Float || value is Short || value is Byte
+        return com.example.dalyoko.data.CsvFormulaSafety.escapeField(value?.toString().orEmpty(), isNumericType)
     }
 
     fun export(entries: List<UsageLedgerEntryEntity>): String {

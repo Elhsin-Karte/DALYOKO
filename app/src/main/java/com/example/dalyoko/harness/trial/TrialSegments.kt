@@ -37,6 +37,7 @@ object TrialSegmentCodec {
     /** Strict decode: corrupted JSON or structurally invalid segments throw instead of returning an empty diff. */
     fun decode(jsonText: String): List<ChangeSegment> {
         try {
+            com.example.dalyoko.data.JsonDepthGuard.ensureWithin(jsonText)
             val list = json.decodeFromString<List<ChangeSegment>>(jsonText)
             for (seg in list) {
                 if (seg.baseStartLine < 0 || seg.removedCount < 0 || seg.index < 0) {
@@ -321,6 +322,8 @@ object TrialSegmentCodec {
 
 object TrialFormatChecks {
     private val json = Json { ignoreUnknownKeys = true }
+    private val mdHeadingPrefixRegex = Regex("^#{1,6}\\s+")
+    private val mdTableDelimRegex = Regex("^\\|?[\\s:-]+\\|[\\s|:-]*$")
 
     fun strictUtf8(bytes: ByteArray): String? = runCatching {
         Charset.forName("UTF-8").newDecoder()
@@ -334,8 +337,8 @@ object TrialFormatChecks {
 
     fun markdownToPlainText(md: String): String = buildString {
         for (line in md.split('\n')) {
-            val l = line.replace(Regex("^#{1,6}\\s+"), "").removePrefix("> ")
-            if (l.trim().matches(Regex("^\\|?[\\s:-]+\\|[\\s|:-]*$")) && l.contains("-")) continue
+            val l = line.replace(mdHeadingPrefixRegex, "").removePrefix("> ")
+            if (l.trim().matches(mdTableDelimRegex) && l.contains("-")) continue
             val cleaned = l.replace("**", "").replace("__", "").replace("`", "").replace("|", "  ")
             appendLine(cleaned.trimEnd())
         }
@@ -365,7 +368,7 @@ object TrialFormatChecks {
 
     private fun csvEscape(s: String): String {
         val clean = s.replace("\r", " ").replace("\n", " ")
-        return if (clean.any { it == ',' || it == '"' }) "\"" + clean.replace("\"", "\"\"") + "\"" else clean
+        return com.example.dalyoko.data.CsvFormulaSafety.escapeField(clean)
     }
 
     fun parseCsvRecords(text: String): List<List<String>>? {

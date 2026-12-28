@@ -41,6 +41,7 @@ fun encodeAttachmentStamps(stamps: List<AttachmentStamp>): String = codecJson.en
 
 fun decodeAttachmentStampsOrThrow(encoded: String): List<AttachmentStamp> {
     require(encoded.isNotBlank()) { "附件清单数据为空字符串（格式损坏）" }
+    com.example.dalyoko.data.JsonDepthGuard.ensureWithin(encoded)
     return codecJson.decodeFromString<List<AttachmentStamp>>(encoded)
 }
 

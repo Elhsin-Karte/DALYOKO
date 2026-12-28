@@ -137,15 +137,19 @@ class BudgetGate(
 
     suspend fun reconcileAttempt(attemptId: String, usageJson: String?): Boolean {
         return mutex.withLock {
+            // Bug 33: never manually reconcile an in-flight request still held in activePermits.
+            if (attemptId in activePermits) return@withLock false
             store.transaction {
                 val entry = store.getEntry(attemptId) ?: return@transaction false
-                if (entry.settlementState != SettlementStates.PENDING_REVIEW && entry.settlementState != SettlementStates.RESERVED) {
+                // Only PENDING_REVIEW entries (not still-RESERVED requests) are eligible for manual reconciliation.
+                if (entry.settlementState != SettlementStates.PENDING_REVIEW || attemptId in activePermits) {
                     return@transaction false
                 }
-                val usage = UsageParser.parse(usageJson)
+                // Unparseable/missing usage must remain PENDING_REVIEW with reservation intact, never zero-settled.
+                val usage = UsageParser.parse(usageJson) ?: return@transaction false
                 val rule = PriceCalculator.parseSnapshot(entry.priceSnapshotJson)
                 val now = nowMillis()
-                val updated = if (rule != null && usage != null) {
+                val updated = if (rule != null) {
                     entry.copy(
                         settlementState = SettlementStates.SETTLED,
                         pricingStatus = PricingStatuses.PRICED,
@@ -161,17 +165,18 @@ class BudgetGate(
                         settledAt = now,
                     )
                 } else {
+                    // Unpriced model with explicit valid usage: record tokens, keep UNPRICED label (existing contract).
                     entry.copy(
                         settlementState = SettlementStates.SETTLED,
                         pricingStatus = PricingStatuses.UNPRICED,
                         settledCostMicros = 0L,
                         originalAmountMicros = 0L,
-                        promptTokens = usage?.totalInputTokens,
-                        cacheHitTokens = usage?.cacheHitTokens,
-                        cacheMissTokens = usage?.cacheMissTokens,
-                        cacheWriteTokens = usage?.cacheWriteTokens,
-                        completionTokens = usage?.outputTokens,
-                        reasoningTokens = usage?.reasoningTokens,
+                        promptTokens = usage.totalInputTokens,
+                        cacheHitTokens = usage.cacheHitTokens,
+                        cacheMissTokens = usage.cacheMissTokens,
+                        cacheWriteTokens = usage.cacheWriteTokens,
+                        completionTokens = usage.outputTokens,
+                        reasoningTokens = usage.reasoningTokens,
                         updatedAt = now,
                         settledAt = now,
                     )
@@ -179,6 +184,33 @@ class BudgetGate(
                 store.saveEntry(updated)
                 store.upsertReservation(
                     BudgetReservationEntity(attemptId, entry.poolKey, updated.settledCostMicros ?: 0L, ReservationStatuses.CONSUMED, entry.createdAt, now),
+                )
+                true
+            }
+        }
+    }
+
+    /** Explicit standalone user-confirmed zero-cost release (separate from usage-based reconcile). */
+    suspend fun confirmZeroCostAttempt(attemptId: String): Boolean {
+        return mutex.withLock {
+            if (attemptId in activePermits) return@withLock false
+            store.transaction {
+                val entry = store.getEntry(attemptId) ?: return@transaction false
+                if (entry.settlementState != SettlementStates.PENDING_REVIEW || attemptId in activePermits) {
+                    return@transaction false
+                }
+                val now = nowMillis()
+                store.saveEntry(
+                    entry.copy(
+                        settlementState = SettlementStates.RELEASED,
+                        settledCostMicros = 0L,
+                        originalAmountMicros = 0L,
+                        updatedAt = now,
+                        settledAt = now,
+                    ),
+                )
+                store.upsertReservation(
+                    BudgetReservationEntity(attemptId, entry.poolKey, 0L, ReservationStatuses.RELEASED, entry.createdAt, now),
                 )
                 true
             }

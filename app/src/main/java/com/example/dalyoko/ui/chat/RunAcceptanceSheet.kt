@@ -191,12 +191,19 @@ fun RunAcceptanceSheet(
                             Text("版本 sha256=${item.actualSha256?.take(12) ?: "-"} · ${item.actualSizeBytes} B · 失败计数 ${item.consecutiveFailures}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                                 TextButton(onClick = {
-                                    runCatching { WorkspaceFileActions.open(context, item.relativePath, curSpec.preferDemo) }
-                                        .onFailure { Toast.makeText(context, "打开失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                                    scope.launch {
+                                        // Record viewed version hash BEFORE launching external viewer (Bug 30).
+                                        withContext(Dispatchers.IO) { runCatching { manager.recordWorkspaceContentViewed(item.id) } }
+                                        runCatching { WorkspaceFileActions.open(context, item.relativePath, curSpec.preferDemo) }
+                                            .onFailure { Toast.makeText(context, "打开失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                                    }
                                 }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("打开证据", style = MaterialTheme.typography.labelSmall) }
                                 TextButton(onClick = {
-                                    runCatching { WorkspaceFileActions.openWith(context, item.relativePath, curSpec.preferDemo) }
-                                        .onFailure { Toast.makeText(context, "打开失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { runCatching { manager.recordWorkspaceContentViewed(item.id) } }
+                                        runCatching { WorkspaceFileActions.openWith(context, item.relativePath, curSpec.preferDemo) }
+                                            .onFailure { Toast.makeText(context, "打开失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                                    }
                                 }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("打开方式", style = MaterialTheme.typography.labelSmall) }
                             }
                             if (item.deliveryChannel == ArtifactDeliveryChannels.EXTERNAL_APP) {

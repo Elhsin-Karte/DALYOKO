@@ -15,12 +15,15 @@ fun encodeToolCalls(toolCalls: List<ToolCall>): String? =
 fun decodeToolCalls(value: String?): List<ToolCall> {
     if (value.isNullOrBlank()) return emptyList()
     return runCatching {
+        com.example.dalyoko.data.JsonDepthGuard.ensureWithin(value)
         messageJson.decodeFromString<List<ToolCall>>(value)
     }.getOrDefault(emptyList())
 }
 
-fun decodeToolCallsStrict(value: String): List<ToolCall> =
-    messageJson.decodeFromString<List<ToolCall>>(value)
+fun decodeToolCallsStrict(value: String): List<ToolCall> {
+    com.example.dalyoko.data.JsonDepthGuard.ensureWithin(value)
+    return messageJson.decodeFromString<List<ToolCall>>(value)
+}
 
 fun MessageEntity.toAgentMessage(): AgentMessage = AgentMessage(
     role = when (role) {

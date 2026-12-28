@@ -49,7 +49,9 @@ class AnthropicApi(
             .get()
             .build()
         client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
+            val body = response.body?.let {
+                if (response.isSuccessful) HttpBodyLimits.readNonStreamStrict(it.source()) else HttpBodyLimits.readPreviewLimited(it.source())
+            }.orEmpty()
             if (!response.isSuccessful) throw errorFor(response.code, body)
             val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
                 ?: throw AnthropicApiException(response.code, "模型列表响应格式无法解析")
@@ -89,7 +91,7 @@ class AnthropicApi(
                 try {
                     call.execute().use { response ->
                         if (!response.isSuccessful) {
-                            val body = response.body?.string().orEmpty()
+                            val body = response.body?.let { HttpBodyLimits.readPreviewLimited(it.source()) }.orEmpty()
                             throw errorFor(response.code, body)
                         }
                         val source = response.body?.source() ?: throw IOException("Empty streaming response")
@@ -191,11 +193,17 @@ class AnthropicApi(
                             return completed
                         }
 
+                        var eventBytesTotal = 0L
                         while (true) {
-                            val line = source.readUtf8Line() ?: break
+                            val line = HttpBodyLimits.readUtf8LineLimited(source) ?: break
                             if (line.isBlank()) {
+                                eventBytesTotal = 0L
                                 if (dispatchEvent()) break
                             } else {
+                                eventBytesTotal += line.toByteArray(Charsets.UTF_8).size.toLong() + 2L
+                                if (eventBytesTotal > HttpBodyLimits.MAX_SSE_EVENT_BYTES) {
+                                    throw IOException("SSE 单事件累计超过安全上限，已中止流读取以防内存溢出")
+                                }
                                 eventLines.add(line)
                             }
                         }

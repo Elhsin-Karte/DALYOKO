@@ -173,7 +173,7 @@ class DeepSeekApi(
                     try {
                         call.execute().use { response ->
                             if (!response.isSuccessful) {
-                                val body = response.body?.string().orEmpty()
+                                val body = response.body?.let { HttpBodyLimits.readPreviewLimited(it.source()) }.orEmpty()
                                 if (dialect == WireDialect.OPENAI_COMPAT && includeStreamOptions && response.code == 400 &&
                                     STREAM_OPTIONS_ERROR_REGEX.containsMatchIn(body)
                                 ) {
@@ -191,7 +191,7 @@ class DeepSeekApi(
                             var sawFinishReason: String? = null
 
                             while (true) {
-                                val line = source.readUtf8Line() ?: break
+                                val line = HttpBodyLimits.readUtf8LineLimited(source) ?: break
                                 val trimmed = line.trim()
                                 if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
                                 if (!trimmed.startsWith("data:")) continue
@@ -370,7 +370,10 @@ class DeepSeekApi(
             }
             try {
                 call.execute().use { response ->
-                    val body = response.body?.string().orEmpty()
+                    val body = response.body?.let {
+                        val src = it.source()
+                        if (response.isSuccessful) HttpBodyLimits.readNonStreamStrict(src) else HttpBodyLimits.readPreviewLimited(src)
+                    }.orEmpty()
                     response.code to body
                 }
             } catch (failure: IOException) {

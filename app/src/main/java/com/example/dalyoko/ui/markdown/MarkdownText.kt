@@ -67,7 +67,7 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     onCopyCode: (String) -> Unit = {},
 ) {
-    val blocks = remember(source) { parseMarkdown(source) }
+    val blocks = remember(source) { MarkdownAstCache.getOrPut(source) { parseMarkdown(source) } }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         blocks.forEach { block ->
             when (block) {

@@ -144,6 +144,8 @@ class V81AcceptanceAndSearchIntegrationTest {
             assertEquals(RunArtifactStatuses.PENDING_USER_CONFIRM, extRow.status)
         } finally {
             container.appScope.cancel()
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
             ws.root.deleteRecursively()
         }
@@ -552,6 +554,8 @@ class V81AcceptanceAndSearchIntegrationTest {
             assertTrue("界面须明确说明只读未修改", composeRule.onAllNodesWithText("未修改", substring = true).fetchSemanticsNodes().isNotEmpty())
         } finally {
             container.appScope.cancel()
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }

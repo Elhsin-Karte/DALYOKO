@@ -38,6 +38,21 @@ data class DataIntegrityAuditReport(
 }
 
 /**
+ * Explicit user-confirmed maintenance action (invoked ONLY after user taps confirm in dialog):
+ * runs ONLY existing safe non-destructive reconciliation routines — never touches message rows or file contents,
+ * never calls any model, never auto-releases active in-flight budget holds.
+ * Returns Pair(staleBudgetHoldsMovedToPendingReview, fileOperationRowsReconciled).
+ */
+suspend fun performConfirmedMaintenance(
+    db: AppDatabase,
+    budgetGate: com.example.dalyoko.data.budget.BudgetGate,
+): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    val staleBudget = budgetGate.recoverStaleReservations()
+    val opsReconciled = com.example.dalyoko.harness.FileOperationRecovery(db).recover()
+    staleBudget to opsReconciled
+}
+
+/**
  * Read-only data integrity self-check. Executes ONLY SELECT queries and file existence checks.
  * Never mutates any database row, preference or file; repair actions are left for explicit user-confirmed flows.
  */

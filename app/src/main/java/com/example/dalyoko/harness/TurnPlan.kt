@@ -37,6 +37,8 @@ data class TurnPlan(
     val budgetPoolKey: String? = null,
     val customWorkspaceRoot: String? = null,
     val writePathAllowlist: Set<String>? = null,
+    val expectedDemoMode: Boolean? = null,
+    val preserveBrowserLeaf: Boolean = false,
 ) {
     val user get() = path.last()
     val selected: List<MessageEntity> = historyLimit?.let { limit ->
@@ -199,9 +201,19 @@ internal suspend fun TurnPlan.toRequestMessages(upload: suspend (AttachmentEntit
                 }
             }
         }
-        result += entity.toAgentMessage().copy(contentBlocks = blocks,
+        result += AgentMessage(
+            role = when (entity.role) {
+                MessageRoles.USER -> AgentRole.USER
+                MessageRoles.ASSISTANT -> AgentRole.ASSISTANT
+                MessageRoles.TOOL -> AgentRole.TOOL
+                else -> error("Unsupported stored message role: ${entity.role}")
+            },
+            content = entity.content,
+            toolCallId = entity.toolCallId,
             toolCalls = strictToolCalls ?: emptyList(),
-            reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "")
+            reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "",
+            contentBlocks = blocks,
+        )
     }
     val paired = result.withStrictToolPairing()
     require(paired.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true)) { "当前问题没有可发送的文字或附件" }

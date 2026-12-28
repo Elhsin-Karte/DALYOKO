@@ -57,6 +57,9 @@ private val KATEX_FONT_PATH_REGEX = Regex("/fonts/[A-Za-z0-9._-]+\\.(woff2|woff|
 
 private object MathRendererAssetCache {
     @Volatile private var html: String? = null
+    private const val MAX_ASSET_BYTES = 4 * 1024 * 1024
+    private val assetBytesMap = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
+    private var assetBytesTotal = 0
 
     fun loadHtml(context: Context): String {
         html?.let { return it }
@@ -65,6 +68,31 @@ private object MathRendererAssetCache {
                 .also { html = it }
         }
     }
+
+    /** Bounded shared byte cache so N formula WebViews do not repeatedly open & inflate assets/fonts from the APK zip. */
+    fun assetBytes(context: Context, assetPath: String): ByteArray {
+        synchronized(assetBytesMap) {
+            assetBytesMap[assetPath]?.let { return it }
+        }
+        val bytes = context.applicationContext.assets.open(assetPath).use { it.readBytes() }
+        synchronized(assetBytesMap) {
+            val size = bytes.size
+            if (size <= MAX_ASSET_BYTES) {
+                assetBytesMap.put(assetPath, bytes)?.let { assetBytesTotal -= it.size }
+                assetBytesTotal += size
+                val it = assetBytesMap.entries.iterator()
+                while (it.hasNext() && assetBytesTotal > MAX_ASSET_BYTES) {
+                    val eldest = it.next()
+                    if (eldest.key == assetPath && assetBytesMap.size == 1) break
+                    assetBytesTotal -= eldest.value.size
+                    it.remove()
+                }
+            }
+        }
+        return bytes
+    }
+
+    fun cachedAssetBytesForTest(): Int = synchronized(assetBytesMap) { assetBytesTotal }
 }
 
 internal data class MathRenderRequest(
@@ -336,6 +364,7 @@ private fun createLocalMathWebView(context: Context): LocalMathWebView {
             }
             if (asset == null) return blockedResponse()
             return runCatching {
+                val bytes = MathRendererAssetCache.assetBytes(context, asset.first)
                 WebResourceResponse(
                     asset.second,
                     null,
@@ -343,7 +372,7 @@ private fun createLocalMathWebView(context: Context): LocalMathWebView {
                     "OK",
                     // Bundled local assets are immutable; allowing shared WebView HTTP cache avoids re-streaming fonts per formula.
                     mapOf("Cache-Control" to "public, max-age=31536000, immutable"),
-                    context.assets.open(asset.first),
+                    ByteArrayInputStream(bytes),
                 )
             }.getOrElse { blockedResponse() }
         }

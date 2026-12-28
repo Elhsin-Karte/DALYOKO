@@ -71,7 +71,7 @@ import kotlinx.serialization.json.jsonPrimitive
 private val fragmentsParser = Json { ignoreUnknownKeys = true }
 
 /** Longest edge used for inline image thumbnails. */
-private const val THUMBNAIL_MAX_EDGE_PX = 1024
+private const val THUMBNAIL_MAX_EDGE_PX = 512
 
 /** Longest edge used for the full-screen image preview; images are downsampled, never loaded raw. */
 private const val PREVIEW_MAX_EDGE_PX = 1600
@@ -313,7 +313,7 @@ private fun fragmentTypeLabel(type: String): String = when (type.uppercase()) {
 // Attachments: BitmapFactory + bounded downsampling, no image library dependency
 // ---------------------------------------------------------------------------
 
-private sealed interface ImageLoadState {
+internal sealed interface ImageLoadState {
     data object Loading : ImageLoadState
     data class Loaded(val bitmap: ImageBitmap) : ImageLoadState
     data class Failed(val reason: String) : ImageLoadState
@@ -355,6 +355,39 @@ private fun loadAttachmentImage(path: String?, maxEdge: Int): ImageLoadState {
     }.getOrElse { failure ->
         ImageLoadState.Failed("图片读取失败：${failure.message ?: "未知错误"}")
     }
+}
+
+/** Bounded byte-weighted thumbnail cache (max 8 MiB): scroll-back reuses decoded thumbnails without holding unbounded RAM. */
+internal object AttachmentThumbnailCache {
+    private const val MAX_CACHE_BYTES = 8 * 1024 * 1024
+    private val cache = object : android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(MAX_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: androidx.compose.ui.graphics.ImageBitmap): Int =
+            (value.width * value.height * 4).coerceAtLeast(1)
+    }
+    private var hits = 0L
+
+    fun loadThumbnail(path: String?, maxEdge: Int): ImageLoadState {
+        if (path.isNullOrBlank()) return loadAttachmentImage(path, maxEdge)
+        val f = File(path)
+        if (!f.isFile) return loadAttachmentImage(path, maxEdge)
+        val key = "${f.absolutePath}|${f.length()}|${f.lastModified()}|$maxEdge"
+        synchronized(cache) {
+            cache.get(key)?.let {
+                hits++
+                return ImageLoadState.Loaded(it)
+            }
+        }
+        val state = loadAttachmentImage(path, maxEdge)
+        if (state is ImageLoadState.Loaded) {
+            synchronized(cache) { cache.put(key, state.bitmap) }
+        }
+        return state
+    }
+
+    fun cacheSizeBytes(): Int = synchronized(cache) { cache.size() }
+    fun maxCacheBytes(): Int = MAX_CACHE_BYTES
+    fun hitsCount(): Long = synchronized(cache) { hits }
+    fun clearCache() = synchronized(cache) { cache.evictAll(); hits = 0L }
 }
 
 @Composable
@@ -421,9 +454,10 @@ private fun AttachmentImageThumbnail(
     val state by produceState<ImageLoadState>(
         initialValue = ImageLoadState.Loading,
         key1 = attachment.localPath,
+        key2 = attachment.sizeBytes,
     ) {
         value = withContext(Dispatchers.IO) {
-            loadAttachmentImage(attachment.localPath, THUMBNAIL_MAX_EDGE_PX)
+            AttachmentThumbnailCache.loadThumbnail(attachment.localPath, THUMBNAIL_MAX_EDGE_PX)
         }
     }
     Box(

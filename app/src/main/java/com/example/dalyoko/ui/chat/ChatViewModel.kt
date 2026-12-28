@@ -81,8 +81,8 @@ class ChatViewModel(
         shouldShowContextBanner(ratio, isBusy, isCompacting, p.firstOrNull()?.content, p.lastOrNull()?.id, dismissed)
     }.stateIn(viewModelScope, sharing, false)
     private var prewarmJob: Job? = null
-    private var prewarmInFlightKey: Triple<String, String, String>? = null
-    private var prewarmDoneKey: Triple<String, String, String>? = null
+    private var prewarmInFlightKey: PrewarmCacheKey? = null
+    private var prewarmDoneKey: PrewarmCacheKey? = null
     val previewScopeLimit = MutableStateFlow<Int?>(null)
     val budgetPreview = MutableStateFlow<CostEstimatePreview?>(null)
     val budgetBlock = MutableStateFlow<BudgetExceededException?>(null)
@@ -109,6 +109,13 @@ class ChatViewModel(
         val running: Boolean,
         val compacting: Boolean,
         val profileId: String,
+        val demoMode: Boolean = false,
+    )
+    private data class PrewarmCacheKey(
+        val leaf: String,
+        val model: String,
+        val profileId: String,
+        val demoMode: Boolean,
     )
     val localError = MutableStateFlow<String?>(null)
     val draft = MutableStateFlow("")
@@ -184,8 +191,16 @@ class ChatViewModel(
         viewModelScope.launch {
             combine(contextRatio, prewarmSummaryEnabled, busy, compacting, activeProfile) { ratio, enabled, isBusy, isCompacting, profile ->
                 PrewarmSignal(ratio, enabled, isBusy || isCompacting || coordinator.busy(id), isCompacting, profile.id)
-            }.combine(path) { signal, branchPath -> signal to branchPath }.collect { (signal, branchPath) ->
+            }.combine(demoMode) { signal, dm -> signal.copy(demoMode = dm) }.combine(path) { signal, branchPath -> signal to branchPath }.collect { (signal, branchPath) ->
                 maybeStartPrewarm(signal, branchPath)
+            }
+        }
+        viewModelScope.launch {
+            demoMode.drop(1).collect {
+                prewarmJob?.cancel()
+                prewarmInFlightKey = null
+                prewarmedSummary = null
+                prewarmDoneKey = null
             }
         }
         viewModelScope.launch {
@@ -235,14 +250,24 @@ class ChatViewModel(
                 val loaded = withContext(Dispatchers.IO) {
                     runCatching {
                         draftStore.load(draftStorageKey)?.let { row ->
-                            row.text to com.example.dalyoko.harness.PersistentDraftStore.deserializeStaged(row.stagedJson)
+                            row.text to com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson)
                         }
                     }.getOrNull()
                 }
                 if (loaded != null) {
                     // Non-suspending consecutive assignments on Main: combine never observes a half-restored pair.
                     if (draft.value.isBlank() && loaded.first.isNotBlank()) draft.value = loaded.first
-                    if (staged.value.isEmpty() && loaded.second.isNotEmpty()) staged.value = loaded.second
+                    val stagedRestore = loaded.second
+                    if (staged.value.isEmpty() && stagedRestore.available.isNotEmpty()) staged.value = stagedRestore.available
+                    // Bug 31: never silently drop missing staged attachments — surface explicit warning before sending.
+                    if (stagedRestore.corrupt || stagedRestore.missingNames.isNotEmpty()) {
+                        val totalStaged = stagedRestore.available.size + stagedRestore.missingNames.size
+                        localError.value = if (stagedRestore.corrupt) {
+                            "暂存草稿附件清单数据损坏，原附件未能完整恢复，请重新添加后再发送（草稿文本已恢复）。"
+                        } else {
+                            "草稿附件已恢复 ${stagedRestore.available.size}/${totalStaged} 个，${stagedRestore.missingNames.size} 个无法读取（${stagedRestore.missingNames.take(4).joinToString("、") { it.take(40) }}），请重新添加或确认移除后再发送。"
+                        }
+                    }
                 }
             } finally {
                 draftRestoreDone.value = true
@@ -285,7 +310,7 @@ class ChatViewModel(
         }
         val expectedLeaf = conversation.value?.currentLeafId ?: branchPath.lastOrNull()?.id ?: return
         val model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
-        val key = Triple(expectedLeaf, model, signal.profileId)
+        val key = PrewarmCacheKey(expectedLeaf, model, signal.profileId, signal.demoMode)
         if (prewarmDoneKey == key && prewarmedSummary != null) return
         if (prewarmJob?.isActive == true && prewarmInFlightKey == key) return
         prewarmJob?.cancel()
@@ -303,11 +328,12 @@ class ChatViewModel(
                             budgetKind = com.example.dalyoko.data.budget.AttemptKinds.PREWARM,
                             budgetPoolKey = "conv:$id",
                             budgetConversationId = id,
+                            expectedDemoMode = signal.demoMode,
                         )
                     }
                 }
                 val currentLeaf = withContext(Dispatchers.IO) { repo.getConversation(id)?.currentLeafId }
-                if (currentLeaf == expectedLeaf && summary.isNotBlank()) {
+                if (currentLeaf == expectedLeaf && summary.isNotBlank() && signal.demoMode == container.isDemoModeActive()) {
                     prewarmedSummary = summary
                     prewarmDoneKey = key
                 }
@@ -746,7 +772,8 @@ class ChatViewModel(
                 val transcript = ContextCompactor.buildTranscript(branchPath)
                 val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
                 val profileId = activeProfile.value.id
-                val cacheKey = expectedLeaf?.let { Triple(it, model, profileId) }
+                val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
+                val cacheKey = expectedLeaf?.let { PrewarmCacheKey(it, model, profileId, demo) }
                 val cached = if (focus.isBlank() && cacheKey != null && prewarmDoneKey == cacheKey) {
                     prewarmedSummary
                 } else null
@@ -763,6 +790,7 @@ class ChatViewModel(
                             budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
                             budgetPoolKey = "conv:$id",
                             budgetConversationId = id,
+                            expectedDemoMode = demo,
                         )
                     }
                 }
@@ -1024,12 +1052,15 @@ class ChatViewModel(
             path = branchPath, segments = segs, focus = draft.focus,
             explicitSegmentKeys = draft.explicitSegmentKeys, keepRecentTurns = draft.recentTurns, maxSummarySegments = 16,
         )
-        val keys = sel.toSummarize.map { it.segmentKey }
-        val cached = if (keys.isEmpty()) emptyList() else container.database.segmentSummaryDao().getByKeys(keys)
+        val previewDemo = demoMode.value
+        val previewProfileId = activeProfile.value.id
+        val previewModel = repo.getConversation(id)?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
+        val lookupKeys = sel.toSummarize.map { segmentSummaryCacheKey(it.segmentKey, previewDemo, previewProfileId, previewModel) }
+        val cached = if (lookupKeys.isEmpty()) emptyList() else container.database.segmentSummaryDao().getByKeys(lookupKeys)
         val cachedByKey = cached.associateBy { it.segmentKey }
         val pins = container.database.contextPinDao().getByConversation(id)
         val estSummaryItems = sel.toSummarize.map { seg ->
-            SummarySourceItem(seg.title, cachedByKey[seg.segmentKey]?.summary ?: ("摘要".repeat(80)), seg.messageIds, seg.segmentKey, leaf)
+            SummarySourceItem(seg.title, cachedByKey[segmentSummaryCacheKey(seg.segmentKey, previewDemo, previewProfileId, previewModel)]?.summary ?: ("摘要".repeat(80)), seg.messageIds, seg.segmentKey, leaf)
         }
         val bundle = EditableContextEngine.buildCheckpointBundle(branchPath, pins, emptyList(), sel.recentUserOriginals, estSummaryItems, leaf, branchPath.size)
         ContextPreview(
@@ -1082,13 +1113,14 @@ class ChatViewModel(
                     segments = sel.toSummarize,
                     branchLeafId = expectedLeaf,
                     cacheLookup = { key ->
-                        container.database.segmentSummaryDao().getByKey(key)?.let { SegmentSummarizer.CachedSummary(it.summary) }
+                        container.database.segmentSummaryDao().getByKey(segmentSummaryCacheKey(key, demo, profileId, model))
+                            ?.let { SegmentSummarizer.CachedSummary(it.summary) }
                     },
                     cacheStore = { seg, summary ->
                         val nowMs = System.currentTimeMillis()
                         container.database.segmentSummaryDao().upsert(
                             SegmentSummaryEntity(
-                                segmentKey = seg.segmentKey,
+                                segmentKey = segmentSummaryCacheKey(seg.segmentKey, demo, profileId, model),
                                 nodeIdsJson = v6Json.encodeToString(seg.nodeKeys),
                                 sourceMessageIdsJson = v6Json.encodeToString(seg.messageIds),
                                 title = seg.title,
@@ -1108,6 +1140,7 @@ class ChatViewModel(
                                     model = model, thinking = "off", providerProfileId = profileId,
                                     budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
                                     budgetPoolKey = "conv:$id", budgetConversationId = id,
+                                    expectedDemoMode = demo,
                                 )
                             }
                         }

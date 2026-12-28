@@ -154,7 +154,9 @@ class FileGrepTool(
         val caseSensitive = (args["caseSensitive"] as? JsonPrimitive)?.booleanOrNull ?: true
         val basePath = args.string("path")?.trim().orEmpty().ifBlank { "." }
         val globFilter = args.string("glob")?.trim().takeUnless { it.isNullOrBlank() }
-        if (globFilter != null) WorkspaceGlob.toRegex(globFilter)
+        // Compile glob regex ONCE per search instead of recompiling inside WorkspaceGlob.matches for every scanned file.
+        val globRegex: Regex? = if (globFilter != null) WorkspaceGlob.toRegex(globFilter) else null
+        val globHasSlash = globFilter?.contains('/') == true
         val limit = ToolArguments_int(args, "limit", 30, 1, 100)
         val offset = ToolArguments_int(args, "offset", 0, 0, 50_000)
         val maxBytes = ToolArguments_int(args, "maxBytes", DEFAULT_MAX_BYTES, MIN_BYTES, MAX_BYTES_CAP)
@@ -174,7 +176,9 @@ class FileGrepTool(
             ws.listFilesRecursive(basePath, maxFiles = MAX_GREP_SCAN_FILES)
                 .map { it.relativePath }
                 .filter { rel ->
-                    if (globFilter == null) true else WorkspaceGlob.matches(globFilter, rel, rel.substringAfterLast('/'))
+                    if (globRegex == null) true
+                    else if (globHasSlash) globRegex.matches(rel)
+                    else (globRegex.matches(rel) || globRegex.matches(rel.substringAfterLast('/')))
                 }
         }
 
@@ -337,6 +341,7 @@ class FileReadRangeTool(
         var lastConsumed = startLine - 1
         var hitFileEof = false
         var stoppedAfterPullWithoutAdd = false
+        var usedBytesSum = 0
 
         val reserveBytes = 140 + canonicalRel.toByteArray(Charsets.UTF_8).size * 2
 
@@ -359,26 +364,27 @@ class FileReadRangeTool(
                 } else rawLine
                 var formatted = lineEntry(lineNo, rendered)
                 var elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
-                val currentUsed = linesOut.sumOf { JsonPrimitive(it).toString().toByteArray(Charsets.UTF_8).size + 1 }
-                if (reserveBytes + currentUsed + elemBytes > maxBytes) {
+                if (reserveBytes + usedBytesSum + elemBytes > maxBytes) {
                     if (linesOut.isNotEmpty()) {
                         // Line `lineNo` was pulled but not returned: it remains available at nextStartLine, so NOT file eof.
                         stoppedAfterPullWithoutAdd = true
                         break
                     }
                     var keep = rendered.length
-                    while (keep > 4 && reserveBytes + currentUsed + elemBytes > maxBytes) {
+                    while (keep > 4 && reserveBytes + usedBytesSum + elemBytes > maxBytes) {
                         keep = (keep * 3) / 4
                         rendered = rendered.take(keep) + "…"
                         formatted = lineEntry(lineNo, rendered)
                         elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
                     }
-                    if (reserveBytes + currentUsed + elemBytes > maxBytes) {
+                    if (reserveBytes + usedBytesSum + elemBytes > maxBytes) {
                         rendered = rawLine.take(1)
                         formatted = lineEntry(lineNo, rendered)
+                        elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
                     }
                 }
                 linesOut.add(formatted)
+                usedBytesSum += elemBytes
                 lastConsumed = lineNo
             }
             // Peek next line when stream is right after lastConsumed to report exact file EOF even when stopping at endLine/limit.

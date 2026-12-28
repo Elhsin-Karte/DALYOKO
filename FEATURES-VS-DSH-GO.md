@@ -197,13 +197,13 @@
 
 ---
 
-## 五、当前质量基线（截至 2026-12-28，V5–V8 全部实现 + V7.2/V7.2.1/V8.1 数据完整性与验收可靠性加固版：Room v10）
+## 五、当前质量基线（截至 2026-12-28，V5–V8 全部实现 + V7.2/V7.2.1/V8.1/V8.2 数据完整性、执行一致性与内存优化加固版：Room v10）
 
-- **Room 数据库版本**：**v10**（`MIGRATION_9_10` 新增 `run_acceptance_specs`、`run_expected_artifacts` 两张验收表，`CREATE TABLE/INDEX IF NOT EXISTS` 非破坏迁移；V7.2/V7.2.1/V8.1 均无表结构变更）。正式库在模拟器实测 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不能再直接降级覆盖装回 Room v9/v8（V7.1/V7.0 等）旧包**。
-- **JVM 单元测试**：**219 项，0 失败、0 错误、2 项既有条件跳过**（37 个测试类）。含差异算法穷举 **4,761 对**与固定种子随机 **5,000 对**往返精确相等、**2,000 对**冲突未确认不改目标字节等性质测试。
-- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`）：干净全量 **201 项全部通过（0 失败、0 错误、0 跳过）**，`DatabaseMigrationTest` **10/10** 通过。V8 在 120 文件合成项目上 `files_glob`/`files_grep` 定位准确率与召回率全部 **100%**，发送字节量相对全读减少 **98.66%**；V7.2、V7.2.1 修复均先红后绿；**V8.1** 针对外部评审第二轮 Bug 11–22（外部项防覆盖、PDF `CONTENT_UNVERIFIED` 人工确认、损坏条件 `INVALID_CONDITION` 禁降级、>1 MiB 二进制分支文件磁盘备份撤销与失败不毁 DB 行、整文件冲突预览原文、修改目标重复段多解拒猜、grep 真实 256 KiB 与居中片段+列号、按项指纹补缺熔断、legacy 空行歧义禁直写、`files_read_range` EOF 语义、`verifyRun` 事务 CAS 防并发覆盖）新增 **15 个跨模块集成测试**先 RED 后 GREEN，并落地设置页**只读数据完整性自检**（7 维度、只读不改数据、复制报告）。详见 `REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md`。
-- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint，未改 Manifest、零新增权限、零新增 Gradle 依赖）。
-- **正式 APK 说明（按用户 2026-12-27 约定）**：日常代码更新默认**不导出归档新 APK、不安装正式包**，用户明确要打包/装机时才构建安装。本机最近归档的 APK 是上一轮 V7.2.1 留档（**不含 V8.1 代码**）：
+- **Room 数据库版本**：**v10**（`MIGRATION_9_10` 新增 `run_acceptance_specs`、`run_expected_artifacts` 两张验收表，`CREATE TABLE/INDEX IF NOT EXISTS` 非破坏迁移；V7.2/V7.2.1/V8.1/V8.2 均无表结构变更）。正式库在模拟器实测 `user_version=10`、26 会话、141 消息、39 条运行记录零丢失；**已升 v10 的设备不能再直接降级覆盖装回 Room v9/v8（V7.1/V7.0 等）旧包**。
+- **JVM 单元测试**：**240 项（44 个测试类），0 失败、0 错误、2 项既有条件跳过**。含差异算法穷举 **4,761 对**与固定种子随机 **5,000 对**往返精确相等、**2,000 对**冲突未确认不改目标字节等性质测试，以及预算对账防提前结算、JSON 5 万层深度 `StackOverflowError` 防护与模糊测试、CSV 公式注入中和、HTTP/SSE 响应体上限与 2 万行解析基准、分配 A/B 基准与 Markdown AST 缓存测试。
+- **设备仪器测试**（隔离包 `com.example.dalyoko.validation`，与正式构建分开执行，Pixel 7 API 36 / Android 16 **x86_64 模拟器** `emulator-5554`，限制 2 GB RAM / 2 核）：干净全量 **222 项全部通过（0 失败、0 错误、0 跳过）**，`DatabaseMigrationTest` **10/10** 通过。V8 在 120 文件合成项目上 `files_glob`/`files_grep` 定位准确率与召回率全部 **100%**（V8.2 修复搜索正则每文件重复编译，5,000 文件 glob 基准提速 **13.04×**，`files_read_range` 消除 O(n²) 字节求和）；V7.2/V7.2.1/V8.1 修复均先红后绿；**V8.2** 针对外部评审第三轮 Bug 23–33（演示环境 `expectedDemoMode` 快照锁定防切环境调真实 API、补缺锚定原分支且不改变浏览分支、定时任务附件/工具组 JSON 严格三态校验禁静默降级、未启动补缺不计失败、定时任务失败不改浏览分支、原子运行句柄 `startWithRunId`/`stopIfCurrent`/`awaitRun` 防旧任务误停新任务、PDF 阅读版本哈希绑定人工确认、草稿缺失附件显式告警、重声明保留 PDF 确认、运行中预算预留禁提前结算与显式零费用确认分离）新增故障注入测试先 RED 后 GREEN，并追加修复跨环境压缩/预热摘要与缓存污染、深 JSON `StackOverflowError`、HTTP/SSE 无上限读取 OOM、CSV 公式注入与删除会话附件磁盘泄漏，加入自检页用户二次确认安全维护、Markdown AST 加权缓存（回滚重复解析 0 次）、512px 图片缩略图 8 MiB LRU、PDF 缩略图 6 MiB 缓存与 KaTeX 资产 4 MiB 缓存。详见 `REPORT-V8.2-EXECUTION-AND-MEMORY.md`（上一轮报告 `REPORT-V8.1-DATA-INTEGRITY-AND-ACCEPTANCE.md`）。
+- **Lint**：`lintDebug` **0 Error**（40 Warning、1 Hint，与既有精确基线一致；未改 Manifest、零新增权限、零新增 Gradle 依赖）。
+- **正式 APK 说明（按用户 2026-12-27 约定）**：日常代码更新默认**不导出归档新 APK、不安装正式包**，用户明确要打包/装机时才构建安装。本机最近归档的 APK 是上一轮 V7.2.1 留档（**不含 V8.1/V8.2 代码**）：
   - `D:\Android\DALYOKO\app\build\manual\overnight-2026-12-25\DALYOKO-v7.2.1-room10.apk`（Room v10，包名 `com.example.dalyoko`，大小 24,192,347 字节，SHA-256 `5d36ebf1e75ee0c092744a77ea21820ef1006eb5c5be06bbd38dec1afe3b2161`）
   - 更早留档（同为 Room v10）：`DALYOKO-v7.2-room10.apk`、`DALYOKO-v8.0-room10.apk`；Room v9/v8 留档（已升 v10 的设备**不能**直接覆盖装回）：`DALYOKO-v7.1-r3-room9.apk` 等。
 - **V8 与可选引擎边界**：老大 `KIMI-DALYOKO-V7.1-V8.md` 第三节 **V8 已实施并交付**（成果验收「部分完成 · 1/2」与独立持久化、内容条件与可点证据、外部应用待用户确认、用户触发只补缺失项与两次同参失败熔断、三个原生只读检索工具）；按老大要求**暂缓 Linux、跨应用控屏、插件市场与多代理扩张**；`phone-engine/` 与真实 DSH 可选接入 `SessionBackend` 及付费对照评测仍需 arm64 真机条件与用户单独明确授权。

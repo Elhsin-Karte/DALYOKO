@@ -74,6 +74,8 @@ class V8AcceptanceUiInstrumentedTest {
             composeRule.onNodeWithText("部分完成 · 1/2").assertIsDisplayed()
         } finally {
             wsDir.deleteRecursively()
+            runCatching { composeRule.setContent {} }
+            runCatching { composeRule.waitForIdle() }
             db.close()
         }
     }
