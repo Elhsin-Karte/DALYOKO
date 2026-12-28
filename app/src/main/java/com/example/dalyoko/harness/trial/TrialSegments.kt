@@ -16,21 +16,53 @@ data class ChangeSegment(
     val oldText: String,
     val newText: String,
     val anchorBefore: String = "",
-)
+    val anchorAfter: String = "",
+    val anchorBeforeLine: String? = null,
+    val anchorAfterLine: String? = null,
+    val oldLines: List<String>? = null,
+    val newLines: List<String>? = null,
+) {
+    fun resolvedOldLines(): List<String> =
+        oldLines ?: if (oldText.isEmpty()) emptyList() else oldText.split('\n')
+
+    fun resolvedNewLines(): List<String> =
+        newLines ?: if (newText.isEmpty()) emptyList() else newText.split('\n')
+}
 
 object TrialSegmentCodec {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun encode(segments: List<ChangeSegment>): String = json.encodeToString(segments)
 
-    fun decode(jsonText: String): List<ChangeSegment> =
-        runCatching { json.decodeFromString<List<ChangeSegment>>(jsonText) }.getOrDefault(emptyList())
+    /** Strict decode: corrupted JSON or structurally invalid segments throw instead of returning an empty diff. */
+    fun decode(jsonText: String): List<ChangeSegment> {
+        try {
+            val list = json.decodeFromString<List<ChangeSegment>>(jsonText)
+            for (seg in list) {
+                if (seg.baseStartLine < 0 || seg.removedCount < 0 || seg.index < 0) {
+                    throw IllegalArgumentException("差异段含负值行号或删除行数")
+                }
+                val ol = seg.oldLines
+                if (ol != null && ol.size != seg.removedCount) {
+                    throw IllegalArgumentException("差异段 oldLines 大小与 removedCount 不一致")
+                }
+                if (seg.oldLines != null && seg.newLines == null) {
+                    throw IllegalArgumentException("差异段缺少 newLines 行数组")
+                }
+            }
+            return list
+        } catch (e: Exception) {
+            throw IllegalArgumentException("差异记录 JSON 损坏或结构非法，已拒绝解析：${e.message ?: "未知"}", e)
+        }
+    }
+
+    fun decodeOrThrow(jsonText: String): List<ChangeSegment> = decode(jsonText)
 
     private fun splitKeep(text: String): List<String> = if (text.isEmpty()) emptyList() else text.split('\n')
 
     fun diffTextLines(left: String, right: String): List<DiffLine> = com.example.dalyoko.data.local.diffTextLines(left, right)
 
-    /** Compute minimal line-based change segments; round-trip via [applyAllSegments] is exact. */
+    /** Compute minimal line-based change segments; round-trip via [applyAllSegments] is byte-exact. */
     fun computeSegments(baseText: String, newText: String): List<ChangeSegment> {
         if (baseText == newText) return emptyList()
         val a = splitKeep(baseText)
@@ -52,15 +84,13 @@ object TrialSegmentCodec {
         var curOld = mutableListOf<String>()
         var curNew = mutableListOf<String>()
         var curStart = -1
-        var lastAnchor = if (prefix > 0) a[prefix - 1] else ""
         for (op in ops) {
             when (op.first) {
                 'S' -> {
                     if (curOld.isNotEmpty() || curNew.isNotEmpty()) {
-                        segments += ChangeSegment(segments.size, curStart, curOld.size, curOld.joinToString("\n"), curNew.joinToString("\n"), lastAnchor)
+                        segments += makeSegment(segments.size, curStart, curOld, curNew, a)
                         curOld = mutableListOf(); curNew = mutableListOf(); curStart = -1
                     }
-                    lastAnchor = op.second
                     iA++
                 }
                 'D' -> {
@@ -75,16 +105,45 @@ object TrialSegmentCodec {
             }
         }
         if (curOld.isNotEmpty() || curNew.isNotEmpty()) {
-            segments += ChangeSegment(segments.size, curStart, curOld.size, curOld.joinToString("\n"), curNew.joinToString("\n"), lastAnchor)
+            segments += makeSegment(segments.size, curStart, curOld, curNew, a)
         }
         return segments.mapIndexed { idx, s -> s.copy(index = idx) }
     }
 
+    private fun makeSegment(
+        index: Int, startLine: Int, oldL: List<String>, newL: List<String>, baseAll: List<String>,
+    ): ChangeSegment {
+        val ol = oldL.toList()
+        val nl = newL.toList()
+        return ChangeSegment(
+            index = index,
+            baseStartLine = startLine,
+            removedCount = ol.size,
+            oldText = ol.joinToString("\n"),
+            newText = nl.joinToString("\n"),
+            anchorBefore = if (startLine > 0) baseAll.getOrElse(startLine - 1) { "" } else "",
+            anchorAfter = baseAll.getOrNull(startLine + ol.size).orEmpty(),
+            anchorBeforeLine = if (startLine > 0) baseAll.getOrElse(startLine - 1) { null } else null,
+            anchorAfterLine = baseAll.getOrNull(startLine + ol.size),
+            oldLines = ol,
+            newLines = nl,
+        )
+    }
+
     private fun buildFallbackSegments(a: List<String>, b: List<String>, prefix: Int, suffix: Int): List<ChangeSegment> {
-        val oldMid = a.subList(prefix, a.size - suffix).joinToString("\n")
-        val newMid = b.subList(prefix, b.size - suffix).joinToString("\n")
-        val anchor = if (prefix > 0) a[prefix - 1] else ""
-        return listOf(ChangeSegment(0, prefix, a.size - suffix - prefix, oldMid, newMid, anchor))
+        val oldList = a.subList(prefix, a.size - suffix).toList()
+        val newList = b.subList(prefix, b.size - suffix).toList()
+        return listOf(
+            ChangeSegment(
+                index = 0, baseStartLine = prefix, removedCount = oldList.size,
+                oldText = oldList.joinToString("\n"), newText = newList.joinToString("\n"),
+                anchorBefore = if (prefix > 0) a.getOrElse(prefix - 1) { "" } else "",
+                anchorAfter = a.getOrNull(a.size - suffix).orEmpty(),
+                anchorBeforeLine = if (prefix > 0) a.getOrElse(prefix - 1) { null } else null,
+                anchorAfterLine = a.getOrNull(a.size - suffix),
+                oldLines = oldList, newLines = newList,
+            ),
+        )
     }
 
     private fun lcsOps(a: List<String>, b: List<String>): List<Pair<Char, String>> {
@@ -109,64 +168,116 @@ object TrialSegmentCodec {
         return out
     }
 
-    /** Reconstruct content from base + all segments using exact base line indices (byte-exact for unchanged base). */
+    /** Reconstruct content from base + all segments. v2 segments verify exact base line slices and never coerce blindly. */
     fun applyAllSegments(baseText: String, segments: List<ChangeSegment>): String {
         val lines = splitKeep(baseText).toMutableList()
-        val sorted = segments.sortedByDescending { it.baseStartLine }
+        val sorted = segments.sortedWith(compareByDescending<ChangeSegment> { it.baseStartLine }.thenByDescending { it.index })
         for (seg in sorted) {
-            val start = seg.baseStartLine.coerceIn(0, lines.size)
-            val end = (start + seg.removedCount).coerceAtMost(lines.size)
-            repeat(end - start) { lines.removeAt(start) }
-            val ins = if (seg.newText.isEmpty()) emptyList() else seg.newText.split('\n')
-            lines.addAll(start, ins)
+            val ins = seg.resolvedNewLines()
+            if (seg.oldLines != null) {
+                val oldL = seg.oldLines!!
+                val start = seg.baseStartLine
+                require(start >= 0 && start + oldL.size <= lines.size && lines.subList(start, start + oldL.size) == oldL) {
+                    "差异段（index=${seg.index}）与基准行内容不匹配，已拒绝重建"
+                }
+                repeat(oldL.size) { lines.removeAt(start) }
+                lines.addAll(start, ins)
+            } else {
+                // Legacy pre-V7.2 records (no explicit line arrays): best-effort positional slice for read-only compatibility.
+                val start = seg.baseStartLine.coerceIn(0, lines.size)
+                val end = (start + seg.removedCount).coerceAtMost(lines.size)
+                repeat(end - start) { lines.removeAt(start) }
+                lines.addAll(start, ins)
+            }
         }
         return lines.joinToString("\n")
     }
 
     data class TargetApplyResult(val ok: Boolean, val text: String, val reason: String? = null)
 
-    /** Apply selected change segments onto another target text by exact oldText matching (context-aware). */
+    /**
+     * Line-boundary-aware merge onto a target text: matches whole line blocks (never substrings inside a line),
+     * disambiguates repeated blocks by line-level anchors and base line position, and refuses ambiguous candidates
+     * unless user explicitly confirmed lenient append.
+     */
     fun applySegmentsToTarget(targetText: String, selected: List<ChangeSegment>, lenientAppend: Boolean = false): TargetApplyResult {
-        var cur = targetText
-        val unmatched = mutableListOf<ChangeSegment>()
-        val ordered = selected.sortedBy { it.baseStartLine }
+        val working = splitKeep(targetText).toMutableList()
+        val unmatched = ArrayList<ChangeSegment>()
+        val ordered = selected.sortedWith(compareBy({ it.baseStartLine }, { it.index }))
+        var offsetShift = 0
         for (seg in ordered) {
-            if (seg.oldText.isEmpty()) {
-                val anchor = seg.anchorBefore
-                if (anchor.isNotEmpty()) {
-                    val anchorIdx = cur.indexOf(anchor)
-                    if (anchorIdx >= 0) {
-                        val insertPos = anchorIdx + anchor.length
-                        val addition = (if (cur.getOrNull(insertPos - 1) == '\n') "" else "\n") + seg.newText
-                        cur = cur.substring(0, insertPos) + addition + cur.substring(insertPos)
-                        continue
-                    }
-                }
+            val oldL = seg.resolvedOldLines()
+            val newL = seg.resolvedNewLines()
+            val chosen = chooseSegmentPosition(working, seg, oldL, offsetShift)
+            if (chosen == null || chosen < 0 || chosen + oldL.size > working.size) {
                 unmatched.add(seg)
-                continue
+            } else {
+                working.subList(chosen, chosen + oldL.size).clear()
+                working.addAll(chosen, newL)
+                offsetShift += (newL.size - oldL.size)
             }
-            val firstIdx = cur.indexOf(seg.oldText)
-            if (firstIdx < 0) {
-                unmatched.add(seg)
-                continue
-            }
-            val secondIdx = cur.indexOf(seg.oldText, firstIdx + 1)
-            val pos = if (secondIdx < 0) firstIdx else {
-                val anchor = seg.anchorBefore
-                val aIdx = if (anchor.isNotEmpty()) cur.indexOf(anchor) else -1
-                if (aIdx >= 0 && aIdx < firstIdx && firstIdx - aIdx < secondIdx - aIdx) firstIdx else firstIdx
-            }
-            cur = cur.substring(0, pos) + seg.newText + cur.substring(pos + seg.oldText.length)
         }
         if (unmatched.isNotEmpty()) {
             if (!lenientAppend) {
-                return TargetApplyResult(false, targetText, "有 ${unmatched.size} 段原文在目标当前版本中匹配不到（目标对应位置已被改动），需查看冲突预览确认")
+                return TargetApplyResult(
+                    false, targetText,
+                    "有 ${unmatched.size} 段在目标行序列中无法匹配或存在多个不可区分的位置，已拒绝修改目标，请查看冲突预览确认",
+                )
             }
-            val extra = unmatched.joinToString("\n") { it.newText }
-            val appended = if (cur.endsWith("\n") || cur.isEmpty()) cur + extra else cur + "\n" + extra
-            return TargetApplyResult(true, appended, "有 ${unmatched.size} 段冲突原文已按用户确认附加到末尾")
+            val extraLines = unmatched.flatMap { it.resolvedNewLines() }
+            val outLines = working.toMutableList().apply { addAll(extraLines) }
+            return TargetApplyResult(true, outLines.joinToString("\n"), "有 ${unmatched.size} 段冲突原文已按用户确认附加到末尾")
         }
-        return TargetApplyResult(true, cur)
+        return TargetApplyResult(true, working.joinToString("\n"))
+    }
+
+    private fun chooseSegmentPosition(
+        working: List<String>, seg: ChangeSegment, oldL: List<String>, offsetShift: Int,
+    ): Int? {
+        val isV2 = seg.oldLines != null
+        // Before/after anchor: null means file-start/end boundary (for v2); legacy non-empty string fallback otherwise.
+        val b: String? = if (isV2 || seg.anchorBeforeLine != null) seg.anchorBeforeLine
+            else seg.anchorBefore.takeIf { it.isNotEmpty() }
+        val a: String? = if (isV2 || seg.anchorAfterLine != null) seg.anchorAfterLine
+            else seg.anchorAfter.takeIf { it.isNotEmpty() }
+
+        fun contextMatchesAt(p: Int): Boolean {
+            if (isV2) {
+                if (b == null) { if (p != 0) return false } else if (working.getOrNull(p - 1) != b) return false
+                if (a == null) { if (p + oldL.size != working.size) return false } else if (working.getOrNull(p + oldL.size) != a) return false
+            } else {
+                if (b != null && working.getOrNull(p - 1) != b) return false
+                if (a != null && working.getOrNull(p + oldL.size) != a) return false
+            }
+            return true
+        }
+
+        val expMax = (working.size - oldL.size).coerceAtLeast(0)
+        val exp = (seg.baseStartLine + offsetShift).coerceIn(0, expMax)
+        val expBlockOk = if (oldL.size > working.size) false
+            else working.subList(exp, exp + oldL.size) == oldL
+        if (expBlockOk && contextMatchesAt(exp)) return exp
+
+        // Full context + exact block match candidates: must be unique to avoid guessing among repeated positions.
+        val ctxMatches = ArrayList<Int>()
+        if (oldL.size <= working.size) {
+            for (p in 0..(working.size - oldL.size)) {
+                if ((oldL.isEmpty() || working.subList(p, p + oldL.size) == oldL) && contextMatchesAt(p)) ctxMatches.add(p)
+            }
+        }
+        if (ctxMatches.size == 1) return ctxMatches.first()
+        if (ctxMatches.size > 1) return null
+
+        // Context edited elsewhere in target: fall back to exact block uniqueness (never duplicate substrings).
+        if (oldL.isNotEmpty()) {
+            val blockMatches = ArrayList<Int>()
+            for (p in 0..(working.size - oldL.size)) {
+                if (working.subList(p, p + oldL.size) == oldL) blockMatches.add(p)
+            }
+            if (blockMatches.size == 1) return blockMatches.first()
+            return null
+        }
+        return null
     }
 }
 
@@ -179,6 +290,9 @@ object TrialFormatChecks {
             .onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(bytes)).toString()
     }.getOrNull()
+
+    /** Text-safe for line diff: valid strict UTF-8 and contains no NUL byte. Everything else is treated as binary/opaque bytes. */
+    fun isUtf8Text(bytes: ByteArray): Boolean = !bytes.contains(0.toByte()) && strictUtf8(bytes) != null
 
     fun markdownToPlainText(md: String): String = buildString {
         for (line in md.split('\n')) {

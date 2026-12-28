@@ -67,6 +67,10 @@ object TrialChangeTypes {
     const val MODIFIED = "MODIFIED"
     const val CREATED = "CREATED"
     const val DELETED = "DELETED"
+    const val BINARY_MODIFIED = "BINARY_MODIFIED"
+    const val BINARY_CREATED = "BINARY_CREATED"
+
+    fun isBinary(changeType: String): Boolean = changeType == BINARY_MODIFIED || changeType == BINARY_CREATED
 }
 
 @Entity(
@@ -89,14 +93,13 @@ data class TrialAdoptionEntity(
     val status: String = "ACTIVE",
     val createdAt: Long,
     val undoneAt: Long? = null,
-) {
-    override fun equals(other: Any?): Boolean = this === other || (other is TrialAdoptionEntity && id == other.id)
-    override fun hashCode(): Int = id.hashCode()
-}
+)
 
 object TrialAdoptionStatuses {
     const val ACTIVE = "ACTIVE"
     const val UNDONE = "UNDONE"
+    const val PREPARED = "PREPARED"
+    const val RESULT_REVIEW = "RESULT_REVIEW"
 }
 
 @Entity(

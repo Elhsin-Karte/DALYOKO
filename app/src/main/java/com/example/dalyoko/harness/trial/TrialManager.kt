@@ -125,6 +125,8 @@ class TrialManager(
     private val demoWorkspaceProvider: () -> WorkspaceFiles = { WorkspaceFiles.demoWorkspace() },
     private val demoModeProvider: () -> Boolean = { false },
     private val baselineWriteHook: ((String) -> Unit)? = null,
+    private val adoptBeforeWriteHook: ((String) -> Unit)? = null,
+    private val adoptAfterWriteBeforeCommitHook: ((String) -> Unit)? = null,
 ) {
     private val budgetDao: BudgetDao get() = db.budgetDao()
     private val adoptMutex = Mutex()
@@ -522,12 +524,23 @@ class TrialManager(
                     continue
                 }
                 if (!baseBytes.contentEquals(trialBytes)) {
-                    val segs = TrialSegmentCodec.computeSegments(String(baseBytes, Charsets.UTF_8), String(trialBytes, Charsets.UTF_8))
-                    newChanges += TrialFileChangeEntity(
-                        id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
-                        changeType = TrialChangeTypes.MODIFIED, baseHash = sha256Hex(baseBytes),
-                        segmentsJson = TrialSegmentCodec.encode(segs), updatedAt = now,
-                    )
+                    if (TrialFormatChecks.isUtf8Text(baseBytes) && TrialFormatChecks.isUtf8Text(trialBytes)) {
+                        val bText = TrialFormatChecks.strictUtf8(baseBytes)!!
+                        val tText = TrialFormatChecks.strictUtf8(trialBytes)!!
+                        val segs = TrialSegmentCodec.computeSegments(bText, tText)
+                        newChanges += TrialFileChangeEntity(
+                            id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
+                            changeType = TrialChangeTypes.MODIFIED, baseHash = sha256Hex(baseBytes),
+                            segmentsJson = TrialSegmentCodec.encode(segs), updatedAt = now,
+                        )
+                    } else {
+                        // Binary / non-UTF-8: preserve raw bytes in durable branch snapshot; never lossy UTF-8 conversion.
+                        newChanges += TrialFileChangeEntity(
+                            id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
+                            changeType = TrialChangeTypes.BINARY_MODIFIED, baseHash = sha256Hex(baseBytes),
+                            segmentsJson = "[]", updatedAt = now,
+                        )
+                    }
                     persistedRows += rel to trialBytes
                 }
             }
@@ -543,12 +556,21 @@ class TrialManager(
                     runtimeSkipped[rel] = "沙盒新增文件读取失败，未纳入差异记录"
                     continue
                 }
-                val segs = TrialSegmentCodec.computeSegments("", String(trialBytes, Charsets.UTF_8))
-                newChanges += TrialFileChangeEntity(
-                    id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
-                    changeType = TrialChangeTypes.CREATED, baseHash = null,
-                    segmentsJson = TrialSegmentCodec.encode(segs), updatedAt = now,
-                )
+                if (TrialFormatChecks.isUtf8Text(trialBytes)) {
+                    val tText = TrialFormatChecks.strictUtf8(trialBytes)!!
+                    val segs = TrialSegmentCodec.computeSegments("", tText)
+                    newChanges += TrialFileChangeEntity(
+                        id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
+                        changeType = TrialChangeTypes.CREATED, baseHash = null,
+                        segmentsJson = TrialSegmentCodec.encode(segs), updatedAt = now,
+                    )
+                } else {
+                    newChanges += TrialFileChangeEntity(
+                        id = UUID.randomUUID().toString(), branchId = originalBranch.id, relativePath = rel,
+                        changeType = TrialChangeTypes.BINARY_CREATED, baseHash = null,
+                        segmentsJson = "[]", updatedAt = now,
+                    )
+                }
                 persistedRows += rel to trialBytes
             }
 
@@ -701,23 +723,43 @@ class TrialManager(
             return runCatching { workspaceForSourceKey("default").readBytesIfExists(relativePath) }.getOrNull()
         }
         if (change.changeType == TrialChangeTypes.DELETED) return null
-        val segs = TrialSegmentCodec.decode(change.segmentsJson)
+        if (TrialChangeTypes.isBinary(change.changeType)) {
+            // Binary/opaque content is served exclusively from raw durable branch snapshot bytes (no UTF-8 conversion).
+            return readBranchDurableSnapshotBytes(branchId, relativePath)
+        }
+        val segs = runCatching { TrialSegmentCodec.decodeOrThrow(change.segmentsJson) }.getOrNull() ?: return null
         if (change.changeType == TrialChangeTypes.CREATED || change.baseHash == null) {
-            return TrialSegmentCodec.applyAllSegments("", segs).toByteArray(Charsets.UTF_8)
+            return runCatching { TrialSegmentCodec.applyAllSegments("", segs).toByteArray(Charsets.UTF_8) }.getOrNull()
         }
         val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
         if (frozenBytes != null && change.baseHash == sha256Hex(frozenBytes)) {
-            return TrialSegmentCodec.applyAllSegments(String(frozenBytes, Charsets.UTF_8), segs).toByteArray(Charsets.UTF_8)
+            val ft = TrialFormatChecks.strictUtf8(frozenBytes) ?: return null
+            return runCatching { TrialSegmentCodec.applyAllSegments(ft, segs).toByteArray(Charsets.UTF_8) }.getOrNull()
         }
         val baseWs = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
         val liveBytes = runCatching { baseWs.readBytesIfExists(relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull()
         if (liveBytes != null && sha256Hex(liveBytes) == change.baseHash) {
-            return TrialSegmentCodec.applyAllSegments(String(liveBytes, Charsets.UTF_8), segs).toByteArray(Charsets.UTF_8)
+            val lt = TrialFormatChecks.strictUtf8(liveBytes) ?: return null
+            return runCatching { TrialSegmentCodec.applyAllSegments(lt, segs).toByteArray(Charsets.UTF_8) }.getOrNull()
         }
-        val persistedFile = File(branchSnapshotDir(branchId), relativePath)
-        val persistedBytes = runCatching { if (persistedFile.isFile) persistedFile.readBytes() else null }.getOrNull()
+        val persistedBytes = readBranchDurableSnapshotBytes(branchId, relativePath)
         if (persistedBytes != null) return persistedBytes
         return null
+    }
+
+    private fun readBranchDurableSnapshotBytes(branchId: String, relativePath: String): ByteArray? = runCatching {
+        val root = branchSnapshotDir(branchId).canonicalFile
+        val f = File(root, relativePath).canonicalFile
+        if (!f.path.startsWith(root.path + File.separator) || !f.isFile) return@runCatching null
+        f.readBytes()
+    }.getOrNull()
+
+    private suspend fun <T> withBranchLocks(ids: List<String>, block: suspend () -> T): T {
+        val sorted = ids.distinct().sorted()
+        suspend fun acquire(i: Int): T =
+            if (i >= sorted.size) block()
+            else branchLocks.getOrPut(sorted[i]) { Mutex() }.withLock { acquire(i + 1) }
+        return acquire(0)
     }
 
     suspend fun computeBranchCostMicros(branch: TrialBranchEntity): Long {
@@ -738,20 +780,32 @@ class TrialManager(
         val allPaths = (changesA.keys + changesB.keys).toSet().sorted()
 
         val fileDiffs = ArrayList<TrialFileDiff>()
+        val corruptDiffPaths = HashSet<String>()
         for (path in allPaths) {
             val bytesA = if (changesA[path]?.changeType == TrialChangeTypes.DELETED) null else resolveBranchFileContent(branchA.id, path)
             val bytesB = if (changesB[path]?.changeType == TrialChangeTypes.DELETED) null else resolveBranchFileContent(branchB.id, path)
-            val textA = bytesA?.toString(Charsets.UTF_8).orEmpty()
-            val textB = bytesB?.toString(Charsets.UTF_8).orEmpty()
+            val chA = changesA[path]
+            val chB = changesB[path]
+            val isBin = TrialChangeTypes.isBinary(chA?.changeType.orEmpty()) || TrialChangeTypes.isBinary(chB?.changeType.orEmpty())
+            val segsA = chA?.let {
+                if (TrialChangeTypes.isBinary(it.changeType)) emptyList()
+                else runCatching { TrialSegmentCodec.decodeOrThrow(it.segmentsJson) }.onFailure { corruptDiffPaths += path }.getOrDefault(emptyList())
+            }.orEmpty()
+            val segsB = chB?.let {
+                if (TrialChangeTypes.isBinary(it.changeType)) emptyList()
+                else runCatching { TrialSegmentCodec.decodeOrThrow(it.segmentsJson) }.onFailure { corruptDiffPaths += path }.getOrDefault(emptyList())
+            }.orEmpty()
+            val textA = bytesA?.let { TrialFormatChecks.strictUtf8(it) } ?: ""
+            val textB = bytesB?.let { TrialFormatChecks.strictUtf8(it) } ?: ""
             fileDiffs += TrialFileDiff(
                 relativePath = path,
                 existsInA = bytesA != null,
                 existsInB = bytesB != null,
-                changeTypeA = changesA[path]?.changeType ?: "UNCHANGED",
-                changeTypeB = changesB[path]?.changeType ?: "UNCHANGED",
-                diffAB = diffTextLines(textA, textB),
-                segmentsFromB = changesB[path]?.let { TrialSegmentCodec.decode(it.segmentsJson) }.orEmpty(),
-                segmentsFromA = changesA[path]?.let { TrialSegmentCodec.decode(it.segmentsJson) }.orEmpty(),
+                changeTypeA = chA?.changeType ?: "UNCHANGED",
+                changeTypeB = chB?.changeType ?: "UNCHANGED",
+                diffAB = if (isBin) emptyList() else diffTextLines(textA, textB),
+                segmentsFromB = segsB,
+                segmentsFromA = segsA,
             )
         }
 
@@ -788,6 +842,21 @@ class TrialManager(
                 if (chg.changeType == TrialChangeTypes.DELETED) {
                     verification += TrialVerificationItem(
                         side, chg.relativePath, false, "历史删除记录仅展示，不执行也不通过验证", TrialVerificationItem.LEVEL_WARN,
+                    )
+                    continue
+                }
+                if (TrialChangeTypes.isBinary(chg.changeType)) {
+                    val binBytes = resolveBranchFileContent(br.id, chg.relativePath)
+                    verification += TrialVerificationItem(
+                        side, chg.relativePath, binBytes != null,
+                        if (binBytes != null) "二进制/非 UTF-8 原始字节已完整保留（${binBytes.size} B，仅支持整文件采用，不做文本编码校验）" else "二进制持久快照不可用",
+                        if (binBytes != null) TrialVerificationItem.LEVEL_WARN else TrialVerificationItem.LEVEL_FAIL,
+                    )
+                    continue
+                }
+                if (chg.relativePath in corruptDiffPaths) {
+                    verification += TrialVerificationItem(
+                        side, chg.relativePath, false, "差异记录 JSON 损坏或结构非法，已拒绝按空修改处理（原件保持不变）", TrialVerificationItem.LEVEL_FAIL,
                     )
                     continue
                 }
@@ -869,128 +938,294 @@ class TrialManager(
         segmentIndices: List<Int>? = null,
         confirmConflict: Boolean = false,
     ): AdoptOutcome = adoptMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val sourceBranch = db.trialBranchDao().get(sourceBranchId)
-                ?: return@withContext AdoptOutcome(false, message = "来源分支不存在")
+        withBranchLocks(listOf(sourceBranchId) + listOfNotNull(targetBranchId)) {
+            withContext(Dispatchers.IO) {
+                val sourceBranch = db.trialBranchDao().get(sourceBranchId)
+                    ?: return@withContext AdoptOutcome(false, message = "来源分支不存在")
 
-            // Execution-layer hard ban on deletion: legacy DELETED rows can never delete originals or branch files.
-            if (db.trialFileChangeDao().getForPath(sourceBranchId, relativePath)?.changeType == TrialChangeTypes.DELETED) {
-                return@withContext AdoptOutcome(
-                    false,
-                    message = "安全策略禁止删除文件：该 DELETED 记录（含历史旧记录）不会执行任何删除，目标原件保持不变",
-                )
-            }
-            val sourceChange = db.trialFileChangeDao().getForPath(sourceBranchId, relativePath)
-                ?: return@withContext AdoptOutcome(false, message = "来源分支该文件没有相对基准的变化")
-
-            if (sourceBranch.status == TrialStatuses.RUNNING) {
-                return@withContext AdoptOutcome(false, message = "来源分支正在运行中，请等待执行结束后再采用，避免合入不确定内容")
-            }
-
-            val targetBranch: TrialBranchEntity? = if (targetBranchId == null) null else {
-                val tb = db.trialBranchDao().get(targetBranchId) ?: return@withContext AdoptOutcome(false, message = "目标分支不存在")
-                if (tb.groupId != sourceBranch.groupId) {
-                    return@withContext AdoptOutcome(false, message = "目标分支不属于同一试做组，已拒绝跨组误合入")
+                if (db.trialFileChangeDao().getForPath(sourceBranchId, relativePath)?.changeType == TrialChangeTypes.DELETED) {
+                    return@withContext AdoptOutcome(
+                        false,
+                        message = "安全策略禁止删除文件：该 DELETED 记录（含历史旧记录）不会执行任何删除，目标原件保持不变",
+                    )
                 }
-                tb
-            }
-            val targetLabel = targetBranch?.let { "试做分支 ${it.side}" } ?: "真实工作区"
+                val sourceChange = db.trialFileChangeDao().getForPath(sourceBranchId, relativePath)
+                    ?: return@withContext AdoptOutcome(false, message = "来源分支该文件没有相对基准的变化")
 
-            // Legacy groups without a verified frozen baseline: view/export allowed, write-back requires re-trial.
-            val baseline = db.trialBaselineDao().get(sourceBranch.groupId)
-            if (baseline == null || !File(baseline.rootPath).isDirectory) {
-                return@withContext AdoptOutcome(
-                    false,
-                    message = "该试做组没有可靠冻结基准（旧版本试做或基准快照已丢失），可查看与导出结果卡；写回前请重新创建并运行试做",
-                )
-            }
-
-            val baseWs = workspaceForSourceKey(baseline.sourceWorkspaceKey)
-            val currentBaseBytes = runCatching { baseWs.readBytesIfExists(relativePath) }.getOrNull()
-            val currentBaseHash = currentBaseBytes?.let { sha256Hex(it) }
-            val baseChanged = currentBaseHash != sourceChange.baseHash
-
-            val targetBytesBefore = readTargetBytes(targetBranchId, relativePath, baseWs)
-            val targetTextBefore = targetBytesBefore?.toString(Charsets.UTF_8).orEmpty()
-
-            val sourceTextFull = resolveBranchFileContent(sourceBranchId, relativePath)?.toString(Charsets.UTF_8).orEmpty()
-            val previewText = when {
-                segmentIndices == null -> sourceTextFull
-                else -> TrialSegmentCodec.applySegmentsToTarget(targetTextBefore, pickSegments(sourceChange, segmentIndices)).let { r ->
-                    if (r.ok) r.text else targetTextBefore + "\n…（冲突段预览）…\n" + pickSegments(sourceChange, segmentIndices).joinToString("\n") { it.newText }
+                if (sourceBranch.status == TrialStatuses.RUNNING) {
+                    return@withContext AdoptOutcome(false, message = "来源分支正在运行中，请等待执行结束后再采用，避免合入不确定内容")
                 }
-            }
-            val diffPreview = diffTextLines(targetTextBefore, previewText)
 
-            if (baseChanged && !confirmConflict) {
-                return@withContext AdoptOutcome(
-                    success = false, conflict = true,
-                    message = "采用前重验基准版本失败：基准文件已发生变化（哈希不一致），已阻止静默覆盖（默认保留原件）。请查看冲突预览确认后再决定是否合入。",
-                    conflictDiff = diffPreview,
-                )
-            }
+                val targetBranch: TrialBranchEntity? = if (targetBranchId == null) null else {
+                    val tb = db.trialBranchDao().get(targetBranchId) ?: return@withContext AdoptOutcome(false, message = "目标分支不存在")
+                    if (tb.groupId != sourceBranch.groupId) {
+                        return@withContext AdoptOutcome(false, message = "目标分支不属于同一试做组，已拒绝跨组误合入")
+                    }
+                    tb
+                }
+                if (targetBranch != null && targetBranch.status == TrialStatuses.RUNNING) {
+                    return@withContext AdoptOutcome(false, message = "目标分支正在运行中，禁止合入写入，请等待执行结束后再采用")
+                }
+                val targetLabel = targetBranch?.let { "试做分支 ${it.side}" } ?: "真实工作区"
 
-            val now = System.currentTimeMillis()
-            val adoptionId = UUID.randomUUID().toString()
-            var preHunksJson = "[]"
-            var preBytes: ByteArray? = null
-            val preHash = targetBytesBefore?.let { sha256Hex(it) }
-            var postHash: String? = null
-            var finalMessage = ""
+                val baseline = db.trialBaselineDao().get(sourceBranch.groupId)
+                if (baseline == null || !File(baseline.rootPath).isDirectory) {
+                    return@withContext AdoptOutcome(
+                        false,
+                        message = "该试做组没有可靠冻结基准（旧版本试做或基准快照已丢失），可查看与导出结果卡；写回前请重新创建并运行试做",
+                    )
+                }
 
-            if (targetBranch != null) {
-                val existingTarget = db.trialFileChangeDao().getForPath(targetBranch.id, relativePath)
-                preHunksJson = existingTarget?.segmentsJson ?: "NONE"
-                val afterBytes: ByteArray
-                if (segmentIndices == null && !baseChanged) {
-                    val copyEntity = (existingTarget ?: TrialFileChangeEntity(adoptionId, targetBranch.id, relativePath, sourceChange.changeType, sourceChange.baseHash, sourceChange.segmentsJson, now))
-                        .copy(segmentsJson = sourceChange.segmentsJson, changeType = sourceChange.changeType, baseHash = sourceChange.baseHash, updatedAt = now)
-                    db.trialFileChangeDao().upsert(copyEntity)
-                    afterBytes = resolveBranchFileContent(targetBranch.id, relativePath) ?: sourceTextFull.toByteArray(Charsets.UTF_8)
+                val baseWs = workspaceForSourceKey(baseline.sourceWorkspaceKey)
+                // Read failure (e.g. directory, unreadable file) must never be conflated with file-not-found (null).
+                val currentBaseBytes = try {
+                    baseWs.readBytesIfExists(relativePath)
+                } catch (e: Exception) {
+                    return@withContext AdoptOutcome(false, message = "读取基准工作区原文件失败（非文件不存在），已中止采用，原件保持不变：${e.message?.take(100)}")
+                }
+                val currentBaseHash = currentBaseBytes?.let { sha256Hex(it) }
+                val baseChanged = currentBaseHash != sourceChange.baseHash
+
+                val targetBytesBefore = if (targetBranch != null) {
+                    resolveBranchFileContent(targetBranch.id, relativePath)
                 } else {
-                    val srcSegs = pickSegments(sourceChange, segmentIndices)
-                    val applied = TrialSegmentCodec.applySegmentsToTarget(targetTextBefore, srcSegs, lenientAppend = confirmConflict)
-                    if (!applied.ok) {
-                        return@withContext AdoptOutcome(false, conflict = true, message = applied.reason ?: "按段合入冲突，未修改目标", conflictDiff = diffPreview)
+                    try {
+                        baseWs.readBytesIfExists(relativePath)
+                    } catch (e: Exception) {
+                        return@withContext AdoptOutcome(false, message = "读取目标工作区原文件失败（非文件不存在），已中止采用，原件保持不变：${e.message?.take(100)}")
                     }
-                    val baseTextNow = currentBaseBytes?.toString(Charsets.UTF_8).orEmpty()
-                    val newSegs = TrialSegmentCodec.computeSegments(baseTextNow, applied.text)
-                    val newType = if (currentBaseHash == null) TrialChangeTypes.CREATED else TrialChangeTypes.MODIFIED
-                    db.trialFileChangeDao().upsert(TrialFileChangeEntity(existingTarget?.id ?: adoptionId, targetBranch.id, relativePath, newType, currentBaseHash, TrialSegmentCodec.encode(newSegs), now))
-                    afterBytes = applied.text.toByteArray(Charsets.UTF_8)
-                    if (applied.reason != null) finalMessage = applied.reason + "；"
                 }
-                persistSingleBranchSnapshotFile(targetBranch.id, relativePath, afterBytes)
-                postHash = sha256Hex(afterBytes)
-            } else {
-                preBytes = targetBytesBefore
-                when {
-                    segmentIndices == null -> {
-                        baseWs.restoreBytes(relativePath, sourceTextFull.toByteArray(Charsets.UTF_8))
-                        postHash = sha256Hex(sourceTextFull.toByteArray(Charsets.UTF_8))
+
+                // Strict decode: corrupt segmentsJson is refused, never treated as an empty segment list.
+                val allSourceSegs = if (!TrialChangeTypes.isBinary(sourceChange.changeType)) {
+                    try {
+                        TrialSegmentCodec.decodeOrThrow(sourceChange.segmentsJson)
+                    } catch (e: Exception) {
+                        return@withContext AdoptOutcome(false, message = "差异记录 JSON 损坏或非法，已中止采用，目标原件保持不变")
                     }
+                } else emptyList()
+
+                // Bug 01: NEVER orEmpty() on failed/null resolution — refuse write-back immediately.
+                val sourceBytes = resolveBranchFileContent(sourceBranchId, relativePath)
+                    ?: return@withContext AdoptOutcome(
+                        false,
+                        message = "无法恢复来源分支文件内容（快照缺失或差异记录损坏），已停止采用，目标原件保持不变",
+                    )
+
+                val sourceIsBinary = TrialChangeTypes.isBinary(sourceChange.changeType) || !TrialFormatChecks.isUtf8Text(sourceBytes)
+                if (segmentIndices != null && segmentIndices.isEmpty()) {
+                    return@withContext AdoptOutcome(false, message = "未选择任何差异段，未执行采用，目标原件保持不变")
+                }
+                if (segmentIndices != null && sourceIsBinary) {
+                    return@withContext AdoptOutcome(false, message = "二进制/非 UTF-8 文件不支持按段文本合入，请改用整文件采用（原始字节保留）")
+                }
+
+                val targetTextBeforeStrict: String = if (segmentIndices == null || targetBytesBefore == null) ""
+                    else TrialFormatChecks.strictUtf8(targetBytesBefore)
+                        ?: return@withContext AdoptOutcome(false, message = "目标文件非严格 UTF-8 文本，不支持文本合入")
+
+                val afterBytes: ByteArray
+                var adoptNote = ""
+                if (segmentIndices == null) {
+                    // Whole-file adopt copies exact original source bytes (text or binary).
+                    afterBytes = sourceBytes
+                } else {
+                    if (targetBytesBefore != null && !TrialFormatChecks.isUtf8Text(targetBytesBefore)) {
+                        return@withContext AdoptOutcome(false, message = "目标为二进制/非 UTF-8 文件，不支持按段文本合入，请改用整文件采用，原件未动")
+                    }
+                    val srcSegs = try {
+                        if (segmentIndices.any { it !in allSourceSegs.indices }) throw IllegalArgumentException("段索引越界")
+                        segmentIndices.distinct().sorted().map { allSourceSegs[it] }
+                    } catch (e: Exception) {
+                        return@withContext AdoptOutcome(false, message = "差异段索引非法，已中止采用：${e.message}")
+                    }
+                    val applied = TrialSegmentCodec.applySegmentsToTarget(targetTextBeforeStrict, srcSegs, lenientAppend = confirmConflict)
+                    if (!applied.ok) {
+                        return@withContext AdoptOutcome(
+                            false, conflict = true,
+                            message = applied.reason ?: "按段合入冲突，未修改目标",
+                            conflictDiff = diffTextLines(targetTextBeforeStrict, applied.text),
+                        )
+                    }
+                    afterBytes = applied.text.toByteArray(Charsets.UTF_8)
+                    if (applied.reason != null) adoptNote = applied.reason + "；"
+                }
+                val finalMessage = adoptNote
+
+                val diffPreviewText = when {
+                    segmentIndices == null -> TrialFormatChecks.strictUtf8(afterBytes) ?: "（二进制内容 ${afterBytes.size} B，sha256=${postHashLabel(afterBytes)}）"
                     else -> {
-                        val applied = TrialSegmentCodec.applySegmentsToTarget(targetTextBefore, pickSegments(sourceChange, segmentIndices), lenientAppend = confirmConflict)
-                        if (!applied.ok) return@withContext AdoptOutcome(false, conflict = true, message = applied.reason ?: "合入冲突", conflictDiff = diffPreview)
-                        baseWs.restoreBytes(relativePath, applied.text.toByteArray(Charsets.UTF_8))
-                        postHash = sha256Hex(applied.text.toByteArray(Charsets.UTF_8))
-                        if (applied.reason != null) finalMessage = applied.reason + "；"
+                        val srcSegs = segmentIndices.filter { it in allSourceSegs.indices }.map { allSourceSegs[it] }
+                        TrialSegmentCodec.applySegmentsToTarget(targetTextBeforeStrict, srcSegs, lenientAppend = true).text
                     }
+                }
+                val diffPreview = diffTextLines(targetTextBeforeStrict, diffPreviewText)
+
+                if (baseChanged && !confirmConflict) {
+                    return@withContext AdoptOutcome(
+                        success = false, conflict = true,
+                        message = "采用前重验基准版本失败：基准文件已发生变化（哈希不一致），已阻止静默覆盖（默认保留原件）。请查看冲突预览确认后再决定是否合入。",
+                        conflictDiff = diffPreview,
+                    )
+                }
+
+                val now = System.currentTimeMillis()
+                val adoptionId = UUID.randomUUID().toString()
+                val postHash = sha256Hex(afterBytes)
+                val preHash = targetBytesBefore?.let { sha256Hex(it) }
+                val existingTarget = if (targetBranch != null) db.trialFileChangeDao().getForPath(targetBranch.id, relativePath) else null
+                val preHunksJson = existingTarget?.segmentsJson ?: "NONE"
+                // Keep BLOB size well below Android CursorWindow limits; raw bytes back branch undo when <= 1 MiB.
+                val preBytesForUndo = if (targetBranch == null) targetBytesBefore
+                    else targetBytesBefore?.takeIf { it.size <= 1024 * 1024 }
+
+                val changeRow: TrialFileChangeEntity? = if (targetBranch != null) {
+                    val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
+                    val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
+                    val rowBase = frozenBytes ?: currentBaseBytes
+                    makeBranchChangeRow(
+                        existingTarget?.id ?: UUID.randomUUID().toString(), targetBranch.id, relativePath, afterBytes, rowBase, now,
+                    )
+                } else null
+
+                // PREPARED undo record is persisted in DB BEFORE touching target files/change rows.
+                val entityPrepared = TrialAdoptionEntity(
+                    id = adoptionId, groupId = sourceBranch.groupId, sourceBranchId = sourceBranchId,
+                    targetBranchId = targetBranch?.id, targetLabel = targetLabel, relativePath = relativePath,
+                    baseHashAtAdopt = currentBaseHash, preHash = preHash, postHash = postHash,
+                    preHunksJson = preHunksJson, preBytes = preBytesForUndo,
+                    appliedIndicesJson = segmentIndices?.joinToString(",") ?: "ALL",
+                    status = TrialAdoptionStatuses.PREPARED, createdAt = now,
+                )
+                db.trialAdoptionDao().upsert(entityPrepared)
+                adoptBeforeWriteHook?.invoke(adoptionId)
+
+                try {
+                    if (targetBranch != null) {
+                        persistSingleBranchSnapshotFile(targetBranch.id, relativePath, afterBytes)
+                        db.trialFileChangeDao().upsert(changeRow!!)
+                        val checkBytes = resolveBranchFileContent(targetBranch.id, relativePath)
+                        if (checkBytes == null || sha256Hex(checkBytes) != postHash) {
+                            throw IllegalStateException("分支采用后内容与预期哈希不一致")
+                        }
+                    } else {
+                        baseWs.restoreBytes(relativePath, afterBytes)
+                        val written = baseWs.readBytesIfExists(relativePath)
+                        if (written == null || sha256Hex(written) != postHash) {
+                            throw IllegalStateException("采用写入后哈希校验不一致")
+                        }
+                    }
+                    adoptAfterWriteBeforeCommitHook?.invoke(adoptionId)
+                    db.trialAdoptionDao().upsert(entityPrepared.copy(status = TrialAdoptionStatuses.ACTIVE))
+                    val modeText = if (segmentIndices == null) "整文件采用" else "按段采用（${segmentIndices.size} 段）"
+                    AdoptOutcome(true, adoptionId = adoptionId, message = finalMessage + "已完成$modeText → $targetLabel；可随时撤销恢复")
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    withContext(kotlinx.coroutines.NonCancellable) { rollbackPreparedAdoption(entityPrepared) }
+                    throw c
+                } catch (e: Exception) {
+                    val rolledBack = withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { rollbackPreparedAdoption(entityPrepared) }.getOrDefault(false)
+                    }
+                    AdoptOutcome(
+                        false, adoptionId = adoptionId,
+                        message = if (rolledBack) "采用写入未完成，已自动恢复原文件并关闭撤销记录：${e.message ?: "写入异常"}"
+                        else "采用写入异常且自动恢复未确认完成，已标记结果待核对（未擅自覆盖当前内容）：${e.message ?: "写入异常"}",
+                    )
                 }
             }
-
-            val entity = TrialAdoptionEntity(
-                id = adoptionId, groupId = sourceBranch.groupId, sourceBranchId = sourceBranchId,
-                targetBranchId = targetBranch?.id, targetLabel = targetLabel, relativePath = relativePath,
-                baseHashAtAdopt = currentBaseHash, preHash = preHash, postHash = postHash,
-                preHunksJson = preHunksJson, preBytes = preBytes,
-                appliedIndicesJson = segmentIndices?.joinToString(",") ?: "ALL",
-                status = TrialAdoptionStatuses.ACTIVE, createdAt = now,
-            )
-            db.trialAdoptionDao().upsert(entity)
-            val modeText = if (segmentIndices == null) "整文件采用" else "按段采用（${segmentIndices.size} 段）"
-            AdoptOutcome(true, adoptionId = adoptionId, message = finalMessage + "已完成$modeText → $targetLabel；可随时撤销恢复")
         }
+    }
+
+    private fun postHashLabel(bytes: ByteArray): String = sha256Hex(bytes).take(12)
+
+    private fun makeBranchChangeRow(
+        id: String, branchId: String, relativePath: String, afterBytes: ByteArray, rowBaseBytes: ByteArray?, now: Long,
+    ): TrialFileChangeEntity {
+        val rowBaseHash = rowBaseBytes?.let { sha256Hex(it) }
+        val bin = !TrialFormatChecks.isUtf8Text(afterBytes) || (rowBaseBytes != null && !TrialFormatChecks.isUtf8Text(rowBaseBytes))
+        if (bin) {
+            return TrialFileChangeEntity(
+                id = id, branchId = branchId, relativePath = relativePath,
+                changeType = if (rowBaseHash == null) TrialChangeTypes.BINARY_CREATED else TrialChangeTypes.BINARY_MODIFIED,
+                baseHash = rowBaseHash, segmentsJson = "[]", updatedAt = now,
+            )
+        }
+        val baseText = rowBaseBytes?.let { TrialFormatChecks.strictUtf8(it) } ?: ""
+        val afterText = TrialFormatChecks.strictUtf8(afterBytes) ?: ""
+        val segs = TrialSegmentCodec.computeSegments(baseText, afterText)
+        return TrialFileChangeEntity(
+            id = id, branchId = branchId, relativePath = relativePath,
+            changeType = if (rowBaseHash == null) TrialChangeTypes.CREATED else TrialChangeTypes.MODIFIED,
+            baseHash = rowBaseHash, segmentsJson = TrialSegmentCodec.encode(segs), updatedAt = now,
+        )
+    }
+
+    private suspend fun restoreWorkspaceToPre(entity: TrialAdoptionEntity, ws: WorkspaceFiles): Boolean = runCatching {
+        val pre = entity.preBytes
+        if (pre != null) ws.restoreBytes(entity.relativePath, pre)
+        else if (entity.preHash == null) ws.deleteFile(entity.relativePath)
+        else return@runCatching false
+        val check = ws.readBytesIfExists(entity.relativePath)
+        if (entity.preHash == null) check == null
+        else check != null && sha256Hex(check) == entity.preHash
+    }.getOrDefault(false)
+
+    private suspend fun restoreBranchToPre(entity: TrialAdoptionEntity): Boolean = runCatching {
+        val tid = entity.targetBranchId ?: return@runCatching false
+        val branch = db.trialBranchDao().get(tid) ?: return@runCatching false
+        val now = System.currentTimeMillis()
+        val preB = entity.preBytes
+        if (preB != null) {
+            persistSingleBranchSnapshotFile(tid, entity.relativePath, preB)
+            val baseline = db.trialBaselineDao().get(branch.groupId)
+            val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
+            val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(entity.relativePath, MAX_BASELINE_FILE_BYTES) }.getOrNull() }
+            val liveWs = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
+            val rowBase = frozenBytes ?: runCatching { liveWs.readBytesIfExists(entity.relativePath) }.getOrNull()
+            val row = makeBranchChangeRow(
+                db.trialFileChangeDao().getForPath(tid, entity.relativePath)?.id ?: UUID.randomUUID().toString(),
+                tid, entity.relativePath, preB, rowBase, now,
+            )
+            db.trialFileChangeDao().upsert(row)
+        } else if (entity.preHunksJson == "NONE" || entity.preHash == null) {
+            db.trialFileChangeDao().deleteForPath(tid, entity.relativePath)
+            runCatching { File(branchSnapshotDir(tid), entity.relativePath).delete() }
+        } else {
+            // Legacy branch adoption without raw preBytes: require valid historical segments before touching state.
+            TrialSegmentCodec.decodeOrThrow(entity.preHunksJson)
+            db.trialFileChangeDao().upsert(
+                TrialFileChangeEntity(
+                    id = UUID.randomUUID().toString(), branchId = tid, relativePath = entity.relativePath,
+                    changeType = TrialChangeTypes.MODIFIED,
+                    baseHash = runCatching { wsHashOrNull(branch.groupId, entity.relativePath) }.getOrNull() ?: entity.baseHashAtAdopt,
+                    segmentsJson = entity.preHunksJson, updatedAt = now,
+                ),
+            )
+        }
+        val after = resolveBranchFileContent(tid, entity.relativePath)
+        if (entity.preHash == null) after == null
+        else after != null && sha256Hex(after) == entity.preHash
+    }.getOrDefault(false)
+
+    private suspend fun wsHashOrNull(groupId: String, rel: String): String? {
+        val baseline = db.trialBaselineDao().get(groupId)
+        val ws = frozenWorkspaceForGroupOrNull(baseline) ?: return null
+        val b = runCatching { ws.readBytesIfExists(rel, MAX_BASELINE_FILE_BYTES) }.getOrNull() ?: return null
+        return sha256Hex(b)
+    }
+
+    private suspend fun rollbackPreparedAdoption(entity: TrialAdoptionEntity): Boolean {
+        val ok = if (entity.targetBranchId == null) {
+            val baseline = db.trialBaselineDao().get(entity.groupId)
+            restoreWorkspaceToPre(entity, workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default"))
+        } else restoreBranchToPre(entity)
+        db.trialAdoptionDao().upsert(
+            entity.copy(
+                status = if (ok) TrialAdoptionStatuses.UNDONE else TrialAdoptionStatuses.RESULT_REVIEW,
+                undoneAt = if (ok) System.currentTimeMillis() else null,
+            ),
+        )
+        return ok
     }
 
     private fun persistSingleBranchSnapshotFile(branchId: String, relativePath: String, bytes: ByteArray) {
@@ -1001,61 +1236,56 @@ class TrialManager(
         f.writeBytes(bytes)
     }
 
-    private fun pickSegments(change: TrialFileChangeEntity, indices: List<Int>?): List<ChangeSegment> {
-        val all = TrialSegmentCodec.decode(change.segmentsJson)
-        return if (indices == null) all else indices.filter { it in all.indices }.map { all[it] }
-    }
-
-    private suspend fun readTargetBytes(targetBranchId: String?, relativePath: String, baseWs: WorkspaceFiles): ByteArray? =
-        if (targetBranchId != null) resolveBranchFileContent(targetBranchId, relativePath)
-        else runCatching { baseWs.readBytesIfExists(relativePath) }.getOrNull()
-
     suspend fun undoAdoption(adoptionId: String): AdoptOutcome = adoptMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val entity = db.trialAdoptionDao().get(adoptionId) ?: return@withContext AdoptOutcome(false, message = "采用记录不存在")
-            if (entity.status == TrialAdoptionStatuses.UNDONE) return@withContext AdoptOutcome(true, message = "该采用已撤销（幂等，无重复副作用）")
+        val initial = db.trialAdoptionDao().get(adoptionId) ?: return@withLock AdoptOutcome(false, message = "采用记录不存在")
+        withBranchLocks(listOfNotNull(initial.targetBranchId)) {
+            withContext(Dispatchers.IO) {
+                val entity = db.trialAdoptionDao().get(adoptionId) ?: return@withContext AdoptOutcome(false, message = "采用记录不存在")
+                if (entity.status == TrialAdoptionStatuses.UNDONE) {
+                    return@withContext AdoptOutcome(true, adoptionId = entity.id, message = "该采用已撤销（幂等，无重复副作用）")
+                }
 
-            if (entity.targetBranchId == null) {
-                val baseline = db.trialBaselineDao().get(entity.groupId)
-                val ws = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
-                val curBytes = runCatching { ws.readBytesIfExists(entity.relativePath) }.getOrNull()
-                val curHash = curBytes?.let { sha256Hex(it) }
-                if (curHash != entity.postHash) {
-                    return@withContext AdoptOutcome(false, conflict = true, message = "目标工作区文件在采用后又被改动（哈希不一致），为避免丢失新修改未自动覆盖")
-                }
-                val preBytes = entity.preBytes
-                if (preBytes != null) ws.restoreBytes(entity.relativePath, preBytes) else ws.deleteFile(entity.relativePath)
-                val verifyBytes = runCatching { ws.readBytesIfExists(entity.relativePath) }.getOrNull()
-                val ok = if (preBytes == null) verifyBytes == null else verifyBytes != null && verifyBytes.contentEquals(preBytes)
-                if (!ok) return@withContext AdoptOutcome(false, message = "撤销后字节校验未通过")
-            } else {
-                val currentResolved = resolveBranchFileContent(entity.targetBranchId, entity.relativePath)
-                val curHash = currentResolved?.let { sha256Hex(it) }
-                if (entity.postHash != null && curHash != entity.postHash) {
-                    return@withContext AdoptOutcome(false, conflict = true, message = "目标分支文件在采用后又被修改，未自动覆盖")
-                }
-                val existing = db.trialFileChangeDao().getForPath(entity.targetBranchId, entity.relativePath)
-                val now = System.currentTimeMillis()
-                if (entity.preHunksJson == "NONE") {
-                    db.trialFileChangeDao().deleteForPath(entity.targetBranchId, entity.relativePath)
-                    runCatching { File(branchSnapshotDir(entity.targetBranchId), entity.relativePath).delete() }
+                if (entity.targetBranchId == null) {
+                    val baseline = db.trialBaselineDao().get(entity.groupId)
+                    val ws = workspaceForSourceKey(baseline?.sourceWorkspaceKey ?: "default")
+                    val curBytes = try {
+                        ws.readBytesIfExists(entity.relativePath)
+                    } catch (e: Exception) {
+                        return@withContext AdoptOutcome(false, message = "撤销前读取目标文件失败，未改动原件：${e.message?.take(100)}")
+                    }
+                    val curHash = curBytes?.let { sha256Hex(it) }
+                    if (curHash == entity.preHash && entity.status != TrialAdoptionStatuses.ACTIVE) {
+                        // File already at pre-adopt bytes (e.g. crash before status flip): mark UNDONE idempotently.
+                        db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                        return@withContext AdoptOutcome(true, adoptionId = entity.id, message = "文件已处于采用前内容，已幂等收尾撤销记录")
+                    }
+                    if (curHash != entity.postHash) {
+                        return@withContext AdoptOutcome(false, conflict = true, message = "目标工作区文件在采用后又被改动（哈希不一致），为避免丢失新修改未自动覆盖")
+                    }
+                    val ok = restoreWorkspaceToPre(entity, ws)
+                    if (!ok) return@withContext AdoptOutcome(false, message = "撤销后字节校验未通过，记录已标记待核对")
+                    db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                    AdoptOutcome(true, adoptionId = entity.id, message = "已撤销采用，目标内容已逐字节恢复（哈希校验一致）")
                 } else {
-                    val type = existing?.changeType ?: TrialChangeTypes.MODIFIED
-                    // Prefer frozen baseline hash when restoring pre-hunks
-                    val branch = db.trialBranchDao().get(entity.targetBranchId)
-                    val baseline = branch?.let { db.trialBaselineDao().get(it.groupId) }
-                    val frozenWs = frozenWorkspaceForGroupOrNull(baseline)
-                    val frozenBytes = frozenWs?.let { w -> runCatching { w.readBytesIfExists(entity.relativePath) }.getOrNull() }
-                    val restoredBaseHash = if (frozenBytes != null) sha256Hex(frozenBytes) else existing?.baseHash
-                    db.trialFileChangeDao().upsert(TrialFileChangeEntity(existing?.id ?: UUID.randomUUID().toString(), entity.targetBranchId, entity.relativePath, type, restoredBaseHash, entity.preHunksJson, now))
+                    val targetBr = db.trialBranchDao().get(entity.targetBranchId)
+                    if (targetBr?.status == TrialStatuses.RUNNING) {
+                        return@withContext AdoptOutcome(false, message = "目标分支正在运行中，禁止撤销写入，请等待执行结束")
+                    }
+                    val curBytes = resolveBranchFileContent(entity.targetBranchId, entity.relativePath)
+                    val curHash = curBytes?.let { sha256Hex(it) }
+                    if (curHash == entity.preHash && entity.status != TrialAdoptionStatuses.ACTIVE) {
+                        db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                        return@withContext AdoptOutcome(true, adoptionId = entity.id, message = "分支文件已处于采用前内容，已幂等收尾撤销记录")
+                    }
+                    if (entity.postHash != null && curHash != entity.postHash) {
+                        return@withContext AdoptOutcome(false, conflict = true, message = "目标分支文件在采用后又被修改，未自动覆盖")
+                    }
+                    val ok = restoreBranchToPre(entity)
+                    if (!ok) return@withContext AdoptOutcome(false, message = "分支撤销恢复后哈希校验未通过，未覆盖新修改")
+                    db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
+                    AdoptOutcome(true, adoptionId = entity.id, message = "已撤销采用，分支文件已逐字节恢复（哈希校验一致）")
                 }
-                val afterUndo = resolveBranchFileContent(entity.targetBranchId, entity.relativePath)
-                if (afterUndo != null) persistSingleBranchSnapshotFile(entity.targetBranchId, entity.relativePath, afterUndo)
-                val ok = if (entity.preHash != null) afterUndo != null && sha256Hex(afterUndo) == entity.preHash else afterUndo == null
-                if (!ok) return@withContext AdoptOutcome(false, message = "分支撤销恢复后哈希校验未通过")
             }
-            db.trialAdoptionDao().upsert(entity.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = System.currentTimeMillis()))
-            AdoptOutcome(true, adoptionId = entity.id, message = "已撤销采用，目标内容已逐字节恢复（哈希校验一致）")
         }
     }
 
@@ -1093,6 +1323,32 @@ class TrialManager(
                     }
                 }
                 if (gd.listFiles().isNullOrEmpty()) gd.delete()
+            }
+        }
+        // Reconcile PREPARED adoption rows left by process death between file write and final DB commit.
+        val preparedAds = db.trialAdoptionDao().getByStatus(TrialAdoptionStatuses.PREPARED)
+        for (ad in preparedAds) {
+            runCatching {
+                var readFailed = false
+                val curBytes: ByteArray? = if (ad.targetBranchId != null) {
+                    resolveBranchFileContent(ad.targetBranchId, ad.relativePath)
+                } else {
+                    val ws = workspaceForSourceKey(db.trialBaselineDao().get(ad.groupId)?.sourceWorkspaceKey ?: "default")
+                    try {
+                        ws.readBytesIfExists(ad.relativePath)
+                    } catch (_: Exception) {
+                        readFailed = true
+                        null
+                    }
+                }
+                when {
+                    readFailed -> db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.RESULT_REVIEW))
+                    ad.postHash != null && ad.postHash == (curBytes?.let { sha256Hex(it) }) ->
+                        db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.ACTIVE))
+                    ad.preHash == (curBytes?.let { sha256Hex(it) }) ->
+                        db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.UNDONE, undoneAt = now))
+                    else -> db.trialAdoptionDao().upsert(ad.copy(status = TrialAdoptionStatuses.RESULT_REVIEW))
+                }
             }
         }
         unfinished.size

@@ -29,6 +29,7 @@ import com.example.dalyoko.data.local.DiffKind
 import com.example.dalyoko.data.local.DiffLine
 import com.example.dalyoko.data.local.TrialAdoptionStatuses
 import com.example.dalyoko.data.local.TrialBranchEntity
+import com.example.dalyoko.data.local.TrialChangeTypes
 import com.example.dalyoko.data.local.TrialResultCardEntity
 import com.example.dalyoko.data.local.TrialResultFormats
 import com.example.dalyoko.data.local.TrialStatuses
@@ -39,6 +40,7 @@ import com.example.dalyoko.harness.trial.TrialResultVerifier
 import com.example.dalyoko.harness.trial.TrialVerificationItem
 import java.io.File
 import java.math.BigDecimal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -223,7 +225,12 @@ internal fun TrialGroupDetail(
     val adoptions by manager.observeAdoptions(groupId).collectAsState(initial = emptyList())
     val cards by manager.observeCards(groupId).collectAsState(initial = emptyList())
     val report by produceState<TrialCompareReport?>(initialValue = null, groupId, branches, adoptions, cards) {
-        value = runCatching { withContext(Dispatchers.IO) { manager.buildCompareReport(groupId) } }.getOrNull()
+        try {
+            value = withContext(Dispatchers.IO) { manager.buildCompareReport(groupId) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+        }
     }
 
     var tab by remember { mutableStateOf("overview") }
@@ -401,14 +408,19 @@ internal fun TrialGroupDetail(
                             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("${fd.relativePath}（A:${fd.changeTypeA} / B:${fd.changeTypeB}）", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodySmall)
                                 SimpleDiffBlock(fd.diffAB, maxLines = 20)
-                                Text("可选差异段（勾选部分段 = 按段采用；全选 = 整文件采用）：", style = MaterialTheme.typography.labelSmall)
-                                srcSegs.forEachIndexed { idx, seg ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Checkbox(checked = idx in curSel, onCheckedChange = { checked ->
-                                            val next = if (checked) curSel + idx else curSel - idx
-                                            selectedSegByPath = selectedSegByPath + (fd.relativePath to next)
-                                        }, modifier = Modifier.size(28.dp))
-                                        Text("段$idx: ${seg.oldText.take(30)} → ${seg.newText.take(30)}", style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val srcIsBinary = TrialChangeTypes.isBinary((if (sourceSide == "B") fd.changeTypeB else fd.changeTypeA).orEmpty())
+                                if (srcIsBinary) {
+                                    Text("二进制/非 UTF-8 文件：已保留原始字节，仅支持整文件采用（禁止按段文本合入）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                } else {
+                                    Text("可选差异段（勾选部分段 = 按段采用；全选 = 整文件采用）：", style = MaterialTheme.typography.labelSmall)
+                                    srcSegs.forEachIndexed { idx, seg ->
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = idx in curSel, onCheckedChange = { checked ->
+                                                val next = if (checked) curSel + idx else curSel - idx
+                                                selectedSegByPath = selectedSegByPath + (fd.relativePath to next)
+                                            }, modifier = Modifier.size(28.dp))
+                                            Text("段$idx: ${seg.oldText.take(30)} → ${seg.newText.take(30)}", style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
                                 }
                                 val targetBranchId = when (targetChoice) { "A" -> r.branchA.id; "B" -> r.branchB.id; else -> null }
@@ -447,7 +459,13 @@ internal fun TrialGroupDetail(
                         Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("${ad.targetLabel} · ${ad.relativePath} · ${ad.appliedIndicesJson}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(if (ad.status == TrialAdoptionStatuses.ACTIVE) "已采用" else "已撤销（逐字节恢复）", style = MaterialTheme.typography.labelSmall, color = if (ad.status == TrialAdoptionStatuses.ACTIVE) Color(0xFF1B7A3D) else Color.Gray)
+                                val (stText, stColor) = when (ad.status) {
+                                    TrialAdoptionStatuses.ACTIVE -> "已采用" to Color(0xFF1B7A3D)
+                                    TrialAdoptionStatuses.UNDONE -> "已撤销（逐字节恢复）" to Color.Gray
+                                    TrialAdoptionStatuses.PREPARED -> "采用准备中（未确认提交）" to Color(0xFFB26A00)
+                                    else -> "采用结果待核对（未自动覆盖）" to Color(0xFFB26A00)
+                                }
+                                Text(stText, style = MaterialTheme.typography.labelSmall, color = stColor)
                             }
                             if (ad.status == TrialAdoptionStatuses.ACTIVE) {
                                 TextButton(onClick = {

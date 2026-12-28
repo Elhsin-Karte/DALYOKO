@@ -64,6 +64,9 @@ interface TrialAdoptionDao {
 
     @Query("SELECT * FROM trial_adoptions WHERE groupId = :groupId ORDER BY createdAt DESC")
     fun observeByGroup(groupId: String): Flow<List<TrialAdoptionEntity>>
+
+    @Query("SELECT * FROM trial_adoptions WHERE status = :status ORDER BY createdAt ASC")
+    suspend fun getByStatus(status: String): List<TrialAdoptionEntity>
 }
 
 @Dao
