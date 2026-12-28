@@ -37,6 +37,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+private const val MAX_EDITOR_SUMMARY_SEGMENTS = 16
+
 class ChatViewModel(
     private val container: AppContainer,
     private val id: String,
@@ -754,6 +756,54 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun summarizeCompactTranscript(
+        path: List<MessageEntity>, focus: String, model: String, profileId: String, demo: Boolean,
+    ): String {
+        if (demo) {
+            return coordinator.completeOnce(
+                systemPrompt = ContextCompactor.SYSTEM_PROMPT,
+                userPrompt = ContextCompactor.buildUserPrompt(ContextCompactor.buildTranscript(path), focus),
+                model = model, thinking = "off", providerProfileId = profileId,
+                budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+                budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true,
+            )
+        }
+        val chunks = ContextCompactor.buildFullCoverageChunks(path, ContextCompactor.MAX_TRANSCRIPT_CHARS)
+        if (chunks.size == 1) {
+            return coordinator.completeOnce(
+                systemPrompt = ContextCompactor.SYSTEM_PROMPT,
+                userPrompt = ContextCompactor.buildUserPrompt(chunks.first(), focus),
+                model = model, thinking = "off", providerProfileId = profileId,
+                budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+                budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+            )
+        }
+        return ContextCompactor.summarizeLayers(
+            chunks = chunks, focus = focus,
+            summarizePart = { chunk, partIndex, totalParts, f ->
+                coordinator.completeOnce(
+                    systemPrompt = ContextCompactor.PART_SYSTEM_PROMPT,
+                    userPrompt = "【第 ${partIndex + 1}/$totalParts 连续片段】\n" + chunk + (if (f.isNotBlank()) "\n\n【用户关注点】\n$f" else ""),
+                    model = model, thinking = "off", providerProfileId = profileId,
+                    budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+                )
+            },
+            mergeSummaries = { combined, f, isFinalMerge ->
+                coordinator.completeOnce(
+                    systemPrompt = ContextCompactor.SYSTEM_PROMPT,
+                    userPrompt = ContextCompactor.buildUserPrompt(
+                        (if (isFinalMerge) "以下为同一长对话全部连续片段的摘要汇总，请合并去重并严格保留所有具体数值、约束、公式、人物设定与承诺、文件路径与决策：\n\n" else "请将以下相邻片段摘要合并为阶段性要点摘要（保留全部具体约束、数值、公式、路径与事件）：\n\n") + combined,
+                        if (isFinalMerge) f else "",
+                    ),
+                    model = model, thinking = "off", providerProfileId = profileId,
+                    budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
+                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+                )
+            },
+        )
+    }
+
     fun compactContext(focus: String = "") {
         if (_compacting.value || coordinator.busy(id)) {
             localError.value = if (coordinator.busy(id)) "请先停止当前生成，再执行 /compact 压缩上下文" else "正在执行压缩，请稍候"
@@ -769,7 +819,6 @@ class ChatViewModel(
                 val allRows = repo.getAllMessages(id)
                 val branchPath = reconstructPath(allRows, expectedLeaf)
                 require(branchPath.size >= 4) { "当前分支只有 ${branchPath.size} 条消息，少于 4 条时无需压缩" }
-                val transcript = ContextCompactor.buildTranscript(branchPath)
                 val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
                 val profileId = activeProfile.value.id
                 val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
@@ -780,28 +829,19 @@ class ChatViewModel(
                 prewarmedSummary = null
                 prewarmDoneKey = null
                 val summary = cached ?: withContext(Dispatchers.IO) {
-                    withTimeout(180_000L) {
-                        coordinator.completeOnce(
-                            systemPrompt = ContextCompactor.SYSTEM_PROMPT,
-                            userPrompt = ContextCompactor.buildUserPrompt(transcript, focus),
-                            model = model,
-                            thinking = "off",
-                            providerProfileId = profileId,
-                            budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                            budgetPoolKey = "conv:$id",
-                            budgetConversationId = id,
-                            expectedDemoMode = demo,
-                        )
+                    withTimeout(600_000L) {
+                        summarizeCompactTranscript(branchPath, focus, model, profileId, demo)
                     }
                 }
                 val nowMs = System.currentTimeMillis()
                 val recentUsers = ContextCompactor.selectRecentUserContents(branchPath)
+                val recentTurnEntries = selectSegmentsForSummary(branchPath, emptyList(), keepRecentTurns = 3).recentTurnEntries
                 val rootUser = MessageEntity(
                     id = UUID.randomUUID().toString(),
                     conversationId = id,
                     parentId = null,
                     role = MessageRoles.USER,
-                    content = ContextCompactor.checkpointUserContent(summary, branchPath.size, expectedLeaf, recentUsers),
+                    content = ContextCompactor.checkpointUserContent(summary, branchPath.size, expectedLeaf, recentUsers, recentTurnEntries),
                     provider = profileId,
                     model = model,
                     createdAt = nowMs,
@@ -1037,40 +1077,94 @@ class ChatViewModel(
     }
     fun toggleEditorSegment(segmentKey: String) {
         val cur = contextEditorDraft.value.explicitSegmentKeys
-        val next = if (segmentKey in cur) cur - segmentKey else cur + segmentKey
-        contextEditorDraft.value = contextEditorDraft.value.copy(explicitSegmentKeys = next)
+        if (segmentKey in cur) {
+            contextEditorDraft.value = contextEditorDraft.value.copy(explicitSegmentKeys = cur - segmentKey)
+        } else {
+            if (cur.size >= MAX_EDITOR_SUMMARY_SEGMENTS) {
+                localError.value = "最多同时显式选择 $MAX_EDITOR_SUMMARY_SEGMENTS 个摘要段，请先取消部分已选段（当前已选 ${cur.size} 段，不会静默截断）"
+                return
+            }
+            contextEditorDraft.value = contextEditorDraft.value.copy(explicitSegmentKeys = cur + segmentKey)
+        }
         contextPreviewTick.value += 1
     }
 
-    suspend fun computeContextPreview(): ContextPreview = withContext(Dispatchers.Default) {
+    private data class EditorPreviewInputs(
+        val bundle: CheckpointBundle,
+        val selection: SegmentSelection,
+        val branchMessageCount: Int,
+        val segmentCount: Int,
+        val cachedCount: Int,
+        val explicitRefCount: Int,
+        val selectionWarning: String?,
+    )
+
+    private suspend fun loadEditorPinsAndRefs(expectedLeaf: String?): Pair<List<ContextPinEntity>, List<Pair<MessageEntity, String>>> {
+        val pins = container.database.contextPinDao().getByConversation(id)
+        val explicitRefs = withContext(Dispatchers.IO) {
+            container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE).mapNotNull { ref ->
+                container.database.messageDao().get(ref.targetId)?.let { m -> m to (ref.branchLeafId ?: expectedLeaf ?: "") }
+            }
+        }
+        return pins to explicitRefs
+    }
+
+    private suspend fun buildEditorPreviewInputs(): EditorPreviewInputs = withContext(Dispatchers.Default) {
         val allRows = repo.getAllMessages(id)
         val leaf = repo.getConversation(id)?.currentLeafId
         val branchPath = reconstructPath(allRows, leaf)
         val segs = buildSegments(branchPath)
         val draft = contextEditorDraft.value
+        val matchedExplicit = segs.count { it.segmentKey in draft.explicitSegmentKeys }
+        val warning = if (matchedExplicit > MAX_EDITOR_SUMMARY_SEGMENTS) {
+            "已显式勾选 $matchedExplicit 个摘要段，超过上限 $MAX_EDITOR_SUMMARY_SEGMENTS 段，请取消部分勾选后再生成（不会静默截断已选段）"
+        } else null
         val sel = selectSegmentsForSummary(
             path = branchPath, segments = segs, focus = draft.focus,
-            explicitSegmentKeys = draft.explicitSegmentKeys, keepRecentTurns = draft.recentTurns, maxSummarySegments = 16,
+            explicitSegmentKeys = if (warning != null) emptySet() else draft.explicitSegmentKeys,
+            keepRecentTurns = draft.recentTurns, maxSummarySegments = MAX_EDITOR_SUMMARY_SEGMENTS,
         )
-        val previewDemo = demoMode.value
-        val previewProfileId = activeProfile.value.id
-        val previewModel = repo.getConversation(id)?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
-        val lookupKeys = sel.toSummarize.map { segmentSummaryCacheKey(it.segmentKey, previewDemo, previewProfileId, previewModel) }
+        val previewDemo = demoMode.value || container.settingsStore.demoModeEnabled.first()
+        val profileId = activeProfile.value.id
+        val model = repo.getConversation(id)?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
+        val lookupKeys = sel.toSummarize.map {
+            segmentSummaryCacheKey(it.segmentKey, previewDemo, profileId, model, CURRENT_SUMMARY_POLICY_VERSION)
+        }
         val cached = if (lookupKeys.isEmpty()) emptyList() else container.database.segmentSummaryDao().getByKeys(lookupKeys)
         val cachedByKey = cached.associateBy { it.segmentKey }
-        val pins = container.database.contextPinDao().getByConversation(id)
+        val (pins, explicitRefs) = loadEditorPinsAndRefs(leaf)
         val estSummaryItems = sel.toSummarize.map { seg ->
-            SummarySourceItem(seg.title, cachedByKey[segmentSummaryCacheKey(seg.segmentKey, previewDemo, previewProfileId, previewModel)]?.summary ?: ("摘要".repeat(80)), seg.messageIds, seg.segmentKey, leaf)
+            SummarySourceItem(
+                seg.title,
+                cachedByKey[segmentSummaryCacheKey(seg.segmentKey, previewDemo, profileId, model, CURRENT_SUMMARY_POLICY_VERSION)]?.summary ?: ("摘要".repeat(80)),
+                seg.messageIds, seg.segmentKey, leaf,
+            )
         }
-        val bundle = EditableContextEngine.buildCheckpointBundle(branchPath, pins, emptyList(), sel.recentUserOriginals, estSummaryItems, leaf, branchPath.size)
-        ContextPreview(
-            branchMessageCount = branchPath.size,
-            segmentCount = segs.size,
-            selectedSegmentCount = sel.toSummarize.size,
-            cachedSegmentCount = cached.size,
-            v4Tokens = bundle.v4InputTokens,
-            estimatedV6Tokens = bundle.v6InputTokens,
-            reductionRatio = bundle.reductionRatio,
+        val bundle = EditableContextEngine.buildCheckpointBundle(
+            branchPath = branchPath, pins = pins, explicitRefs = explicitRefs,
+            recentUserOriginals = sel.recentUserOriginals, summaryItems = estSummaryItems,
+            previousLeafId = leaf, compressedCount = branchPath.size, recentTurnEntries = sel.recentTurnEntries,
+        )
+        EditorPreviewInputs(bundle, sel, branchPath.size, segs.size, cached.size, explicitRefs.size, warning)
+    }
+
+    internal suspend fun computePreviewBundle(): Pair<CheckpointBundle, SegmentSelection> {
+        val d = buildEditorPreviewInputs()
+        return d.bundle to d.selection
+    }
+
+    suspend fun computeContextPreview(): ContextPreview {
+        val d = buildEditorPreviewInputs()
+        return ContextPreview(
+            branchMessageCount = d.branchMessageCount,
+            segmentCount = d.segmentCount,
+            selectedSegmentCount = d.selection.toSummarize.size,
+            cachedSegmentCount = d.cachedCount,
+            v4Tokens = d.bundle.v4InputTokens,
+            estimatedV6Tokens = d.bundle.v6InputTokens,
+            reductionRatio = d.bundle.reductionRatio,
+            explicitRefCount = d.explicitRefCount,
+            selectionWarning = d.selectionWarning,
         )
     }
 
@@ -1095,16 +1189,16 @@ class ChatViewModel(
                 val branchPath = reconstructPath(allRows, expectedLeaf)
                 require(branchPath.isNotEmpty()) { "当前分支为空，无需压缩" }
                 val draft = contextEditorDraft.value
-                val pins = container.database.contextPinDao().getByConversation(id)
-                val explicitRefs = withContext(Dispatchers.IO) {
-                    container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE).mapNotNull { ref ->
-                        container.database.messageDao().get(ref.targetId)?.let { m -> m to (ref.branchLeafId ?: expectedLeaf ?: "") }
-                    }
-                }
                 val segments = buildSegments(branchPath)
+                val explicitCount = segments.count { it.segmentKey in draft.explicitSegmentKeys }
+                if (explicitCount > MAX_EDITOR_SUMMARY_SEGMENTS) {
+                    throw IllegalArgumentException("已显式勾选 $explicitCount 个摘要段，超过上限 $MAX_EDITOR_SUMMARY_SEGMENTS 段，请减少勾选后再生成（未发起任何摘要请求）")
+                }
+                val (pins, explicitRefs) = loadEditorPinsAndRefs(expectedLeaf)
                 val sel = selectSegmentsForSummary(
                     path = branchPath, segments = segments, focus = draft.focus,
-                    explicitSegmentKeys = draft.explicitSegmentKeys, keepRecentTurns = draft.recentTurns, maxSummarySegments = 16,
+                    explicitSegmentKeys = draft.explicitSegmentKeys, keepRecentTurns = draft.recentTurns,
+                    maxSummarySegments = MAX_EDITOR_SUMMARY_SEGMENTS,
                 )
                 val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
                 val profileId = activeProfile.value.id
@@ -1113,14 +1207,15 @@ class ChatViewModel(
                     segments = sel.toSummarize,
                     branchLeafId = expectedLeaf,
                     cacheLookup = { key ->
-                        container.database.segmentSummaryDao().getByKey(segmentSummaryCacheKey(key, demo, profileId, model))
-                            ?.let { SegmentSummarizer.CachedSummary(it.summary) }
+                        container.database.segmentSummaryDao().getByKey(
+                            segmentSummaryCacheKey(key, demo, profileId, model, CURRENT_SUMMARY_POLICY_VERSION),
+                        )?.let { SegmentSummarizer.CachedSummary(it.summary) }
                     },
                     cacheStore = { seg, summary ->
                         val nowMs = System.currentTimeMillis()
                         container.database.segmentSummaryDao().upsert(
                             SegmentSummaryEntity(
-                                segmentKey = segmentSummaryCacheKey(seg.segmentKey, demo, profileId, model),
+                                segmentKey = segmentSummaryCacheKey(seg.segmentKey, demo, profileId, model, CURRENT_SUMMARY_POLICY_VERSION),
                                 nodeIdsJson = v6Json.encodeToString(seg.nodeKeys),
                                 sourceMessageIdsJson = v6Json.encodeToString(seg.messageIds),
                                 title = seg.title,
@@ -1145,11 +1240,13 @@ class ChatViewModel(
                             }
                         }
                     },
+                    isLocalGenerate = demo,
                 )
                 val bundle = EditableContextEngine.buildCheckpointBundle(
                     branchPath = branchPath, pins = pins, explicitRefs = explicitRefs,
                     recentUserOriginals = sel.recentUserOriginals, summaryItems = summaryItems,
                     previousLeafId = expectedLeaf, compressedCount = branchPath.size,
+                    recentTurnEntries = sel.recentTurnEntries,
                 )
                 val nowMs = System.currentTimeMillis()
                 val rootUser = MessageEntity(
@@ -1180,8 +1277,12 @@ class ChatViewModel(
                         )
                     }
                 }
-                val reductionPct = (bundle.reductionRatio * 100).toInt()
-                val msgText = "可编辑上下文已生成：输入约减 $reductionPct%，分段 ${stats.totalSegments} 段（缓存复用 ${stats.cacheHits} 段，新摘要模型调用 ${stats.modelCallsMade} 次），摘要条目 ${summaryItems.size} 条均可跳原文。"
+                val genDesc = if (stats.localGenerated > 0 && stats.modelCallsMade == 0) {
+                    "本地截取生成 ${stats.localGenerated} 段（离线演示 0 次模型调用）"
+                } else {
+                    "新摘要模型调用 ${stats.modelCallsMade} 次" + if (stats.localGenerated > 0) "，本地生成 ${stats.localGenerated} 段" else ""
+                }
+                val msgText = "可编辑上下文已生成：${reductionSummaryText(bundle.reductionRatio)}（输入约 ${bundle.v6InputTokens}/${bundle.v4InputTokens} tok），分段 ${stats.totalSegments} 段（缓存复用 ${stats.cacheHits} 段，$genDesc），摘要条目 ${summaryItems.size} 条均可跳原文。"
                 withContext(Dispatchers.Main) { onDone(msgText); uiMessage.emit(msgText) }
             } catch (cancel: CancellationException) {
                 throw cancel

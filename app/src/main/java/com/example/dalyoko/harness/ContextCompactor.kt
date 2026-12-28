@@ -38,6 +38,101 @@ object ContextCompactor {
         return text.take(keep) + "\n…（$PRUNE_MARKER：$label 中段 $omitted 字已剪枝）…\n" + text.takeLast(keep)
     }
 
+    val PART_SYSTEM_PROMPT: String
+        get() = "$SYSTEM_MARKER（连续片段要点提炼）。" +
+            "给定内容是同一长对话按时间顺序切分的其中一个连续片段，请完整提炼该片段中的用户目标、具体约束、数值参数、化学式/公式、文件路径、人物设定与承诺、已做决策和未完成事项；" +
+            "不要省略本片段内的具体事实，不要添加片段外信息；用紧凑的要点列表输出，单段控制在 900 字以内。"
+
+    const val MAX_MERGE_INPUT_CHARS = 80_000
+
+    fun buildFullCoverageChunks(path: List<MessageEntity>, maxChars: Int = MAX_TRANSCRIPT_CHARS): List<String> {
+        require(maxChars >= 2_000) { "分片字符上限需 >= 2000" }
+        val headerReserve = 100
+        val sliceMax = (maxChars - headerReserve - 200).coerceAtLeast(500)
+        val overlap = (sliceMax / 20).coerceAtMost(200)
+        val blocks = ArrayList<String>()
+        for (msg in path) {
+            val label = when (msg.role) {
+                MessageRoles.USER -> "【用户】"
+                MessageRoles.ASSISTANT -> if (msg.toolCallsJson.isNullOrBlank()) "【助手】" else "【助手（请求工具）】"
+                MessageRoles.TOOL -> "【工具结果】"
+                else -> continue
+            }
+            val raw = when {
+                msg.role == MessageRoles.TOOL -> msg.content
+                msg.content.isNotBlank() -> msg.content
+                else -> null
+            } ?: continue
+            if (raw.length <= sliceMax) {
+                blocks += "$label\n$raw"
+            } else {
+                val wins = ArrayList<Pair<Int, Int>>()
+                var s = 0
+                while (s + sliceMax < raw.length) {
+                    wins += s to minOf(raw.length, s + sliceMax)
+                    s += (sliceMax - overlap).coerceAtLeast(1)
+                }
+                val lastS = (raw.length - sliceMax).coerceAtLeast(0)
+                if (wins.isEmpty() || wins.last().first < lastS) wins += lastS to raw.length
+                for ((idx, range) in wins.withIndex()) {
+                    val (ws, we) = range
+                    blocks += "$label [本消息连续分片 ${idx + 1}/${wins.size} 字符 ${ws}–${we}]\n" + raw.substring(ws, we)
+                }
+            }
+        }
+        val bodyChunks = ArrayList<String>()
+        var cur = StringBuilder()
+        for (b in blocks) {
+            val addLen = b.length + (if (cur.isEmpty()) 0 else 7)
+            if (cur.isNotEmpty() && cur.length + addLen > maxChars - headerReserve) {
+                bodyChunks += cur.toString()
+                cur = StringBuilder()
+            }
+            if (cur.isNotEmpty()) cur.append("\n\n---\n\n")
+            cur.append(b)
+        }
+        if (cur.isNotEmpty()) bodyChunks += cur.toString()
+        if (bodyChunks.isEmpty()) return listOf("（无可压缩正文）")
+        if (bodyChunks.size == 1) return bodyChunks
+        return bodyChunks.mapIndexed { i, body ->
+            "【连续上下文分片 ${i + 1}/${bodyChunks.size} · 按时间顺序覆盖全部对话，无中段省略】\n" + body
+        }
+    }
+
+    suspend fun summarizeLayers(
+        chunks: List<String>,
+        focus: String,
+        summarizePart: suspend (transcript: String, partIndex: Int, totalParts: Int, focus: String) -> String,
+        mergeSummaries: suspend (combinedSummaries: String, focus: String, isFinalMerge: Boolean) -> String,
+    ): String {
+        if (chunks.isEmpty()) return mergeSummaries("（无对话内容）", focus, true)
+        var level = ArrayList<String>(chunks.size)
+        chunks.forEachIndexed { idx, chunk ->
+            level += summarizePart(chunk, idx, chunks.size, focus)
+        }
+        var guard = 0
+        while (level.size > 1 && guard++ < 12) {
+            val batches = ArrayList<List<String>>()
+            var batch = ArrayList<String>()
+            for (s in level) {
+                val projected = (batch + s).joinToString("\n\n---\n\n").length
+                if (batch.isNotEmpty() && projected > MAX_MERGE_INPUT_CHARS) {
+                    batches += batch
+                    batch = ArrayList()
+                }
+                batch += s
+            }
+            if (batch.isNotEmpty()) batches += batch
+            if (batches.size == 1) {
+                return mergeSummaries(batches.first().joinToString("\n\n---\n\n"), focus, true)
+            }
+            val next = ArrayList<String>(batches.size)
+            for (b in batches) next += mergeSummaries(b.joinToString("\n\n---\n\n"), focus, false)
+            level = next
+        }
+        return mergeSummaries(level.joinToString("\n\n---\n\n"), focus, true)
+    }
+
     fun buildTranscript(path: List<MessageEntity>): String {
         val lines = path.mapNotNull { msg ->
             val body = when {
@@ -94,10 +189,17 @@ object ContextCompactor {
         compressedCount: Int,
         previousLeafId: String?,
         recentUserContents: List<String> = emptyList(),
+        recentTurnEntries: List<String>? = null,
     ): String = buildString {
         append("上下文压缩检查点 · 已接续前序 $compressedCount 条对话\n\n")
         append(summary.trim())
-        if (recentUserContents.isNotEmpty()) {
+        val fullRecent = recentTurnEntries?.filter { it.isNotBlank() }.orEmpty()
+        if (fullRecent.isNotEmpty()) {
+            append("\n\n<recent-context>\n")
+            append("以下为最近若干轮完整对话原文（用户与助手回答及必要工具结果，逐字保留）：\n")
+            for (entry in fullRecent) append('\n').append(entry).append('\n')
+            append("</recent-context>")
+        } else if (recentUserContents.isNotEmpty()) {
             append("\n\n<recent-context>\n")
             append("以下为最近若干条用户原文（逐字保留，优先参照其细节）：\n")
             recentUserContents.forEachIndexed { index, text ->

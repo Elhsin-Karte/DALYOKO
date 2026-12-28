@@ -239,6 +239,16 @@ class SimilarPatternIntegrityInstrumentedTest {
                     existedBefore = true, content = "ORIGINAL_PRE".toByteArray(Charsets.UTF_8), createdAt = 1L,
                 ),
             )
+            db.fileOperationDao().insertIgnore(
+                com.example.dalyoko.data.local.FileOperationEntity(
+                    id = "op-rb2-ok", runId = "rb2", conversationId = "c-rb2",
+                    workspaceKey = ws.root.canonicalPath, relativePath = "ok.txt", toolName = "files_write",
+                    existedBefore = true, preHash = sha256HexBytes("ORIGINAL_PRE".toByteArray(Charsets.UTF_8)),
+                    expectedPostHash = sha256HexBytes("EDITED_CONTENT".toByteArray(Charsets.UTF_8)),
+                    actualPostHash = sha256HexBytes("EDITED_CONTENT".toByteArray(Charsets.UTF_8)),
+                    commitState = FileCommitState.COMMITTED, createdAt = 1L, updatedAt = 1L, snapshotId = "snap-ok-pre",
+                ),
+            )
             val okRes = FileRollbackManager(db) { ws }.rollback("rb2")
             assertEquals(1, okRes.restored)
             assertEquals("ORIGINAL_PRE", String(ws.readBytesIfExists("ok.txt")!!, Charsets.UTF_8))

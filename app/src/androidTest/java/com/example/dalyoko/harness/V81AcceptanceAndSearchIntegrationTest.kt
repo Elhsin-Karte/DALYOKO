@@ -479,12 +479,15 @@ class V81AcceptanceAndSearchIntegrationTest {
 
             val audit = DataIntegrityAudit(db)
             val cleanReport = audit.runAudit()
-            assertEquals("自检必须包含 7 个检查维度", 7, cleanReport.results.size)
+            assertEquals("自检必须包含 8 个检查维度（含父链环路检测）", 8, cleanReport.results.size)
             val nonPassClean = cleanReport.results.filter { it.severity != AuditSeverities.PASS }
-            assertTrue("健康基线数据下 7 项检查应全部 PASS，异常：$nonPassClean", nonPassClean.isEmpty())
+            assertTrue("健康基线数据下 8 项检查应全部 PASS，异常：$nonPassClean", nonPassClean.isEmpty())
 
-            // Seed corruptions across all 7 dimensions (test-only synthetic data in in-memory DB).
+            // Seed corruptions across all 8 dimensions (test-only synthetic data in in-memory DB).
             db.messageDao().insert(MessageEntity("m-orphan", "au-conv", "ghost-parent-id-not-exist", MessageRoles.USER, "孤儿消息", createdAt = 2L))
+            db.messageDao().insert(MessageEntity("cyc-audit-a", "au-conv", null, MessageRoles.USER, "环A", createdAt = 2L))
+            db.messageDao().insert(MessageEntity("cyc-audit-b", "au-conv", "cyc-audit-a", MessageRoles.USER, "环B", createdAt = 2L))
+            db.openHelper.writableDatabase.execSQL("UPDATE messages SET parentId = 'cyc-audit-b' WHERE id = 'cyc-audit-a'")
             db.openHelper.writableDatabase.execSQL("UPDATE conversations SET currentLeafId = ? WHERE id = ?", arrayOf("ghost-leaf-id", "au-conv"))
             db.attachmentDao().insert(
                 AttachmentEntity(
@@ -511,9 +514,9 @@ class V81AcceptanceAndSearchIntegrationTest {
             db.runAcceptanceDao().updateItem(condRow.copy(conditionJson = "{corrupt-condition"))
 
             val report = audit.runAudit()
-            assertEquals(7, report.results.size)
+            assertEquals(8, report.results.size)
             for (r in report.results) {
-                assertTrue("7 类问题播种后每一项都应检出非 PASS：${r.key} -> $r", r.severity != AuditSeverities.PASS)
+                assertTrue("8 类问题播种后每一项都应检出非 PASS：${r.key} -> $r", r.severity != AuditSeverities.PASS)
                 assertTrue("计数必须 >=1：${r.key}", r.count >= 1)
             }
             assertTrue(report.hasIssues)

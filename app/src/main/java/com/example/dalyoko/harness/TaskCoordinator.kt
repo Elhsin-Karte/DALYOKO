@@ -304,6 +304,7 @@ class TaskCoordinator(
                             operations = db.fileOperationDao(),
                             conversationId = id,
                             approvedHashes = approvedWriteHashes,
+                            db = db,
                         )
                     } else tool
                 }

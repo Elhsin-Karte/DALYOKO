@@ -259,10 +259,10 @@ class V82CrossEnvSummaryConsistencyInstrumentedTest {
             assertNull("真实模式按真实键查询绝不能命中演示本地摘要", db.segmentSummaryDao().getByKey(realKey))
             assertNotNull(db.segmentSummaryDao().getByKey(demoKey))
 
-            // Room user_version must remain 10.
+            // Room user_version must be 11 (non-destructive file_snapshots hash columns).
             db.openHelper.readableDatabase.query("PRAGMA user_version").use { cur ->
                 assertTrue(cur.moveToFirst())
-                assertEquals(10, cur.getInt(0))
+                assertEquals(11, cur.getInt(0))
             }
 
             // Part A (ChatViewModel prewarm cache): flipping demo off must invalidate prewarmedSummary/prewarmDoneKey.

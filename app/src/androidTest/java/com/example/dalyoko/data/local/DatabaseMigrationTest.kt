@@ -32,7 +32,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -53,7 +53,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV1Rows(database)
             verifyImportedSourceMessageBackfill(database)
@@ -73,7 +73,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             verifyDefaultWorkspace(database)
 
             database.conversationDao().insert(
@@ -142,7 +142,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             val dao = database.fileSnapshotDao()
@@ -182,7 +182,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             verifyDefaultWorkspace(database)
             verifyV2Rows(database)
             database.fileSnapshotDao().insertIgnore(
@@ -258,7 +258,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             assertEquals(LegacyDatabaseFixture.V2_ANSWER_CONTENT, database.messageDao().get("m2")!!.content)
             assertEquals(2, database.messageDao().getByConversation("c1").size)
@@ -562,7 +562,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool", limitMicros = 500000L, maxRequests = 20, createdAt = 1L, updatedAt = 1L),
@@ -594,7 +594,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             assertEquals(LegacyDatabaseFixture.V2_CONVERSATION_TITLE, database.conversationDao().get("c1")!!.title)
             database.budgetDao().insertPoolIgnore(
                 BudgetPoolEntity(poolKey = "keep-pool-8", limitMicros = 300000L, maxRequests = 10, createdAt = 1L, updatedAt = 1L),
@@ -646,7 +646,7 @@ class DatabaseMigrationTest {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             // Old data preserved
             assertEquals("v8遗留试做组", database.trialGroupDao().get("g8")!!.title)
             assertEquals("v8 分支A的完整成果摘要", database.trialBranchDao().get("b8A")!!.resultSummary)
@@ -702,7 +702,7 @@ class DatabaseMigrationTest {
         var database: AppDatabase? = null
         try {
             database = AppDatabase.build(context, name)
-            assertEquals(10, userVersion(database))
+            assertEquals(11, userVersion(database))
             assertEquals("v9会话保留", database.conversationDao().get("c9")!!.title)
             assertEquals("v9 提问正文", database.messageDao().get("u9")!!.content)
             assertEquals("COMPLETED", database.agentRunDao().get("r9")!!.status)

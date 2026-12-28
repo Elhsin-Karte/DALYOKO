@@ -3,6 +3,7 @@ package com.example.dalyoko.harness
 import com.example.dalyoko.data.local.ContextPinEntity
 import com.example.dalyoko.data.local.MessageEntity
 import com.example.dalyoko.data.local.MessageRoles
+import kotlin.math.roundToInt
 import kotlinx.serialization.Serializable
 
 data class ContextToolGroup(val key: String, val label: String, val toolNames: Set<String>)
@@ -45,6 +46,7 @@ object EditableContextEngine {
         summaryItems: List<SummarySourceItem>,
         previousLeafId: String?,
         compressedCount: Int,
+        recentTurnEntries: List<String>? = null,
     ): CheckpointBundle {
         val sections = mutableListOf<String>()
         if (pins.isNotEmpty()) {
@@ -77,7 +79,13 @@ object EditableContextEngine {
             sb.append("</explicit-refs>")
             sections += sb.toString()
         }
-        if (recentUserOriginals.isNotEmpty()) {
+        val recentEntriesEffective = if (recentTurnEntries != null) recentTurnEntries.filter { it.isNotBlank() } else emptyList()
+        if (recentEntriesEffective.isNotEmpty()) {
+            val sb = StringBuilder("<recent-context>\n以下为最近若干轮完整对话原文（用户提问、助手回答与必要工具结果，逐字保留）：\n")
+            recentEntriesEffective.forEach { entry -> sb.append('\n').append(entry.trim()).append('\n') }
+            sb.append("</recent-context>")
+            sections += sb.toString()
+        } else if (recentUserOriginals.isNotEmpty()) {
             val sb = StringBuilder("<recent-context>\n以下为最近若干轮用户原文（逐字保留）：\n")
             recentUserOriginals.forEachIndexed { i, text -> sb.append('\n').append('[').append(i + 1).append("] ").append(text).append('\n') }
             sb.append("</recent-context>")
@@ -92,7 +100,7 @@ object EditableContextEngine {
         val v4Tokens = branchPath.filter { it.role in listOf(MessageRoles.USER, MessageRoles.ASSISTANT, MessageRoles.TOOL) }
             .sumOf { it.content.length }.toLong() / 3L
         val v6Tokens = (rootText.length + ContextCompactor.CHECKPOINT_ACK.length) / 3L
-        val ratio = if (v4Tokens > 0L) ((v4Tokens - v6Tokens).coerceAtLeast(0L)).toDouble() / v4Tokens.toDouble() else 0.0
+        val ratio = if (v4Tokens > 0L) (v4Tokens - v6Tokens).toDouble() / v4Tokens.toDouble() else 0.0
         return CheckpointBundle(rootText, v4Tokens, v6Tokens, ratio)
     }
 }
@@ -144,7 +152,14 @@ data class SummarizeStats(
     val totalSegments: Int,
     val cacheHits: Int,
     val modelCallsMade: Int,
+    val localGenerated: Int = 0,
 )
+
+fun reductionSummaryText(ratio: Double): String = when {
+    ratio > 0.0005 -> "预计减少 ${(ratio * 100).roundToInt()}%"
+    ratio < -0.0005 -> "预计增加 ${(-ratio * 100).roundToInt()}%"
+    else -> "预计基本不变"
+}
 
 object SegmentSummarizer {
     data class CachedSummary(val summary: String)
@@ -155,10 +170,12 @@ object SegmentSummarizer {
         cacheLookup: suspend (String) -> CachedSummary?,
         cacheStore: suspend (ConversationSegment, String) -> Unit,
         generate: suspend (ConversationSegment) -> String,
+        isLocalGenerate: Boolean = false,
     ): Pair<List<SummarySourceItem>, SummarizeStats> {
         val items = ArrayList<SummarySourceItem>()
         var hits = 0
-        var calls = 0
+        var modelCalls = 0
+        var localCount = 0
         segments.forEachIndexed { idx, seg ->
             val cached = cacheLookup(seg.segmentKey)
             val body = if (cached != null) {
@@ -167,7 +184,7 @@ object SegmentSummarizer {
             } else {
                 val generated = generate(seg).trim()
                 cacheStore(seg, generated)
-                calls++
+                if (isLocalGenerate) localCount++ else modelCalls++
                 generated
             }
             items += SummarySourceItem(
@@ -178,6 +195,6 @@ object SegmentSummarizer {
                 sourceBranchLeafId = branchLeafId,
             )
         }
-        return items to SummarizeStats(segments.size, hits, calls)
+        return items to SummarizeStats(segments.size, hits, modelCalls, localCount)
     }
 }

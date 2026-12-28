@@ -263,6 +263,8 @@ data class FileSnapshotEntity(
     val content: ByteArray? = null,
     val createdAt: Long,
     val rolledBackAt: Long? = null,
+    val originalSha256: String? = null,
+    val originalSizeBytes: Long? = null,
 )
 
 @Entity(

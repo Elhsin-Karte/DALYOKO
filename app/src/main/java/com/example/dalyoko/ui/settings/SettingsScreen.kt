@@ -60,6 +60,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var showIntegrityAudit by remember { mutableStateOf(false) }
+    var showBackupRestore by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -233,6 +234,7 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = { showIntegrityAudit = true }) { Text("数据完整性自检（只读）") }
+            OutlinedButton(onClick = { showBackupRestore = true }) { Text("完整备份与恢复（.dalyoko，不含密钥）") }
 
             HorizontalDivider()
 
@@ -247,6 +249,9 @@ fun SettingsScreen(
 
     if (showIntegrityAudit) {
         DataIntegrityAuditDialog(container = container, onClose = { showIntegrityAudit = false })
+    }
+    if (showBackupRestore) {
+        BackupRestoreDialog(container = container, onClose = { showBackupRestore = false })
     }
 }
 

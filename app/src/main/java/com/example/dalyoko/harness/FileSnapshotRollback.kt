@@ -2,6 +2,7 @@ package com.example.dalyoko.harness
 
 import androidx.room.withTransaction
 import com.example.dalyoko.data.local.AppDatabase
+import com.example.dalyoko.data.local.DiffKind
 import com.example.dalyoko.data.local.DiffLine
 import com.example.dalyoko.data.local.FileOperationDao
 import com.example.dalyoko.data.local.FileOperationEntity
@@ -83,6 +84,7 @@ class SnapshottingTool(
     private val conversationId: String = "",
     private val approvedHashes: ApprovedWriteHashRegistry? = null,
     private val maxSnapshotBytes: Long = WorkspaceFiles.MAX_SNAPSHOT_BYTES,
+    private val db: AppDatabase? = null,
 ) : Tool {
     private val wsProvider: () -> WorkspaceFiles = workspaceProvider ?: when (delegate) {
         is FileWriteTool -> delegate.workspaceProvider
@@ -137,11 +139,8 @@ class SnapshottingTool(
             }
         }
 
-        val savedSnapshot = persistAndVerifySnapshot(canonical, preBytes)
-        val opId = newId()
-        val startAt = now()
-        val opRow = FileOperationEntity(
-            id = opId,
+        var effectiveOpRow = FileOperationEntity(
+            id = newId(),
             runId = runId,
             conversationId = conversationId.ifBlank { runId },
             workspaceKey = ws.root.canonicalPath,
@@ -152,20 +151,42 @@ class SnapshottingTool(
             expectedPostHash = expectedPostHash,
             actualPostHash = null,
             commitState = FileCommitState.PREPARED,
-            createdAt = startAt,
-            updatedAt = startAt,
-            snapshotId = savedSnapshot.id,
+            createdAt = now(),
+            updatedAt = now(),
+            snapshotId = null,
         )
-        if (operations != null) {
-            val inserted = try {
-                operations.insertIgnore(opRow)
+
+        if (operations != null && db != null) {
+            // Atomic snapshot + PREPARED operation record: crash or insert failure leaves neither row behind.
+            try {
+                db.withTransaction {
+                    val saved = persistAndVerifySnapshot(canonical, preBytes)
+                    val row = effectiveOpRow.copy(snapshotId = saved.id, updatedAt = now())
+                    val inserted = operations.insertIgnore(row)
+                    if (inserted == -1L) throw WorkspaceException("文件操作记录冲突，已拒绝写入。请另存为新文件")
+                    effectiveOpRow = row
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
+            } catch (e: WorkspaceException) {
+                throw e
             } catch (e: Throwable) {
-                throw WorkspaceException("文件操作记录写入失败（事务或存储异常），已拒绝写入。请另存为新文件：${e.message.orEmpty().take(120)}")
+                throw WorkspaceException("文件快照与操作记录事务写入失败（已整体回滚，未产生孤儿快照），已拒绝写入。请另存为新文件：${e.message.orEmpty().take(120)}")
             }
-            if (inserted == -1L) {
-                throw WorkspaceException("文件操作记录冲突，已拒绝写入。请另存为新文件")
+        } else {
+            val savedSnapshot = persistAndVerifySnapshot(canonical, preBytes)
+            effectiveOpRow = effectiveOpRow.copy(snapshotId = savedSnapshot.id)
+            if (operations != null) {
+                val inserted = try {
+                    operations.insertIgnore(effectiveOpRow)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Throwable) {
+                    throw WorkspaceException("文件操作记录写入失败（事务或存储异常），已拒绝写入。请另存为新文件：${e.message.orEmpty().take(120)}")
+                }
+                if (inserted == -1L) {
+                    throw WorkspaceException("文件操作记录冲突，已拒绝写入。请另存为新文件")
+                }
             }
         }
 
@@ -173,20 +194,20 @@ class SnapshottingTool(
             delegate.execute(argumentsJson)
         } catch (cancel: CancellationException) {
             withContext(NonCancellable) {
-                recordUncertainOutcome(ws, canonical, opRow, preHash, expectedPostHash)
+                recordUncertainOutcome(ws, canonical, effectiveOpRow, preHash, expectedPostHash)
             }
             throw cancel
         } catch (t: Throwable) {
-            recordUncertainOutcome(ws, canonical, opRow, preHash, expectedPostHash)
+            recordUncertainOutcome(ws, canonical, effectiveOpRow, preHash, expectedPostHash)
             throw t
         }
 
         val actualHash = currentHashOf(ws, canonical)
         if (expectedPostHash == null || actualHash == expectedPostHash) {
-            operations?.update(opRow.copy(actualPostHash = actualHash, commitState = FileCommitState.COMMITTED, updatedAt = now()))
+            operations?.update(effectiveOpRow.copy(actualPostHash = actualHash, commitState = FileCommitState.COMMITTED, updatedAt = now()))
             return result
         }
-        operations?.update(opRow.copy(actualPostHash = actualHash, commitState = FileCommitState.PENDING_REVIEW, updatedAt = now()))
+        operations?.update(effectiveOpRow.copy(actualPostHash = actualHash, commitState = FileCommitState.PENDING_REVIEW, updatedAt = now()))
         throw IOException("文件写入后内容摘要与预期不一致，已标记结果待核对，未自动重试：$canonical")
     }
 
@@ -209,6 +230,8 @@ class SnapshottingTool(
                         existedBefore = preBytes != null,
                         content = preBytes,
                         createdAt = now(),
+                        originalSha256 = preHashFor(preBytes),
+                        originalSizeBytes = preBytes?.size?.toLong(),
                     ),
                 )
             } catch (cancel: CancellationException) {
@@ -256,6 +279,8 @@ class SnapshottingTool(
             }
         }
     }
+
+    private fun preHashFor(bytes: ByteArray?): String? = bytes?.let { sha256HexBytes(it) }
 
     private fun currentHashOf(ws: WorkspaceFiles, canonical: String): String? =
         runCatching { ws.readBytesIfExists(canonical, maxSnapshotBytes) }.getOrNull()?.let { sha256HexBytes(it) }
@@ -318,16 +343,24 @@ class SnapshottingTool(
     )
 }
 
+/** Strict workspace resolver that NEVER creates missing directories and NEVER falls back to default workspace. */
+internal fun resolveStrictExistingWorkspaceDir(rawKey: String): WorkspaceFiles? {
+    if (rawKey.isBlank()) return null
+    val dir = File(rawKey)
+    if (!dir.exists() || !dir.isDirectory || java.nio.file.Files.isSymbolicLink(dir.toPath())) return null
+    val canonical = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+    if (!canonical.exists() || !canonical.isDirectory || java.nio.file.Files.isSymbolicLink(canonical.toPath())) return null
+    return runCatching { WorkspaceFiles(canonical) }.getOrNull()
+}
+
 class FileOperationRecovery(
     private val db: AppDatabase,
-    private val workspaceResolver: (FileOperationEntity) -> WorkspaceFiles = { row ->
-        runCatching { WorkspaceFiles(File(row.workspaceKey)) }.getOrElse { WorkspaceFiles.appWorkspace() }
-    },
+    private val workspaceResolver: ((FileOperationEntity) -> WorkspaceFiles?)? = null,
 ) {
     /**
      * Startup reconciliation only reads files and updates operation metadata. It never
      * writes or deletes workspace files, so a crash after write and before COMMITTED never
-     * triggers a second write or deletion.
+     * triggers a second write or deletion. Missing original workspace is left PENDING_REVIEW (never recreated).
      */
     suspend fun recover(): Int = withContext(Dispatchers.IO) {
         val unsettled = db.fileOperationDao().getUnsettled()
@@ -335,7 +368,19 @@ class FileOperationRecovery(
             .sortedWith(compareBy({ it.createdAt }, { it.id }))
         var reconciled = 0
         for (row in unsettled) {
-            val ws = runCatching { workspaceResolver(row) }.getOrNull() ?: continue
+            val ws = if (workspaceResolver != null) {
+                runCatching { workspaceResolver.invoke(row) }.getOrNull()
+            } else {
+                resolveStrictExistingWorkspaceDir(row.workspaceKey)
+            }
+            if (ws == null) {
+                // Original workspace missing/unavailable: mark DB row PENDING_REVIEW without touching or recreating directories.
+                db.fileOperationDao().update(
+                    row.copy(commitState = FileCommitState.PENDING_REVIEW, actualPostHash = null, updatedAt = now()),
+                )
+                reconciled++
+                continue
+            }
             val lock = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, row.relativePath)
             lock.withLock {
                 val fresh = db.fileOperationDao().get(row.id) ?: return@withLock
@@ -362,6 +407,7 @@ class FileOperationRecovery(
 class FileRollbackManager(
     private val db: AppDatabase,
     private val workspaceProvider: () -> WorkspaceFiles = { WorkspaceFiles.appWorkspace() },
+    private val onAfterFilePersistedHook: (suspend (relativePath: String) -> Unit)? = null,
 ) {
     data class RollbackResult(
         val restored: Int,
@@ -375,11 +421,49 @@ class FileRollbackManager(
 
     private val mutex = Mutex()
 
-    private suspend fun workspaceForRun(runId: String): WorkspaceFiles {
-        val opWs = db.fileOperationDao().getByRun(runId)
-            .firstOrNull { it.workspaceKey.isNotBlank() && File(it.workspaceKey).isDirectory }
-            ?.let { runCatching { WorkspaceFiles(File(it.workspaceKey)) }.getOrNull() }
-        return opWs ?: workspaceProvider()
+    private suspend fun allRunOps(runId: String): List<FileOperationEntity> =
+        db.fileOperationDao().getByRun(runId).sortedWith(compareBy({ it.createdAt }, { it.id }))
+
+    /** Non-null only when all recorded operation workspaceKeys exist and agree on one canonical existing directory. */
+    private fun strictWorkspaceFromOps(ops: List<FileOperationEntity>): WorkspaceFiles? {
+        val keys = ops.map { it.workspaceKey }.filter { it.isNotBlank() }.distinct()
+        if (keys.isEmpty()) return null
+        val resolved = keys.map { resolveStrictExistingWorkspaceDir(it) ?: return null }
+        val distinctRoots = resolved.map { it.root.canonicalPath }.distinct()
+        return if (distinctRoots.size == 1) resolved.first() else null
+    }
+
+    private fun hasWorkspaceKeys(ops: List<FileOperationEntity>): Boolean = ops.any { it.workspaceKey.isNotBlank() }
+
+    private fun opsForSnapshot(allOps: List<FileOperationEntity>, snapshot: FileSnapshotEntity): List<FileOperationEntity> =
+        allOps.filter {
+            it.relativePath == snapshot.relativePath && it.commitState != FileCommitState.CONFLICT &&
+                (it.snapshotId == null || it.snapshotId == snapshot.id)
+        }
+
+    private fun isCommittedState(state: String): Boolean =
+        state == FileCommitState.COMMITTED || state == FileCommitState.ROLLED_BACK
+
+    /** Verifies snapshot bytes against persisted originalSha256/size AND first linked op preHash (never self-referential). */
+    private fun snapshotImageProblem(snapshot: FileSnapshotEntity, pathOps: List<FileOperationEntity>): String? {
+        val bytes = snapshot.content
+        if (snapshot.existedBefore && bytes == null) {
+            return "快照原始字节缺失（existedBefore=true 但 content 为空），拒绝用空内容覆盖或导出"
+        }
+        if (bytes != null) {
+            val sha = sha256HexBytes(bytes)
+            if (snapshot.originalSha256 != null && snapshot.originalSha256 != sha) {
+                return "快照内容与原始校验值不一致（快照已损坏，拒绝回滚或导出）"
+            }
+            if (snapshot.originalSizeBytes != null && bytes.size.toLong() != snapshot.originalSizeBytes) {
+                return "快照字节长度与创建时记录不一致（快照已损坏，拒绝回滚或导出）"
+            }
+            val firstOpPreHash = pathOps.firstOrNull { it.preHash != null }?.preHash
+            if (firstOpPreHash != null && sha != firstOpPreHash) {
+                return "快照内容与首次写前操作 preHash 交叉校验不一致（快照或记录已损坏）"
+            }
+        }
+        return null
     }
 
     suspend fun rollback(runId: String): RollbackResult = mutex.withLock {
@@ -393,96 +477,142 @@ class FileRollbackManager(
                 .sortedBy { it.relativePath }
             if (pending.isEmpty()) return@withContext RollbackResult(0, 0, 0, emptyList())
 
-            val ws = workspaceForRun(runId)
+            val ops = allRunOps(runId)
+            val strictWs = strictWorkspaceFromOps(ops)
+            val anyCommittedEvidence = pending.any { snap ->
+                opsForSnapshot(ops, snap).any { isCommittedState(it.commitState) }
+            }
+            if (strictWs == null && (anyCommittedEvidence || hasWorkspaceKeys(ops))) {
+                throw IllegalStateException("原始工作区已不存在、不可用或跨多个工作区（WORKSPACE_UNAVAILABLE），已拒绝回退到默认工作区；可用「恢复为副本/另选目录恢复」导出快照")
+            }
+
             var restored = 0
             var deleted = 0
+            var healedAlreadyRestored = 0
             var conflicts = 0
-            val succeededIds = mutableListOf<String>()
-            val succeededPaths = mutableListOf<String>()
+            val persistedPaths = mutableListOf<String>()
             val conflictPaths = mutableListOf<String>()
             val errors = mutableListOf<String>()
+
             for (snapshot in pending) {
                 currentCoroutineContext().ensureActive()
                 val canonical = snapshot.relativePath
-                WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
-                    try {
-                        val pathOps = db.fileOperationDao().getAllForPath(runId, canonical)
-                        val latestCommitted = pathOps.lastOrNull {
-                            it.commitState == FileCommitState.COMMITTED || it.commitState == FileCommitState.ROLLED_BACK
-                        }
+                if (strictWs == null) {
+                    // Pure orphan snapshots with zero operation records: never touch ANY workspace bytes.
+                    conflicts++
+                    conflictPaths.add(canonical)
+                    errors.add("$canonical: 缺少可验证的文件操作记录，禁止自动覆盖或删除（可安全恢复为副本或导出快照）")
+                    continue
+                }
+                val ws = strictWs
+                try {
+                    val persisted = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
+                        val pathOps = opsForSnapshot(allRunOps(runId), snapshot)
+                        val committedOps = pathOps.filter { isCommittedState(it.commitState) }
+                        val latestCommitted = committedOps.lastOrNull()
                         val expectedFinalHash = latestCommitted?.let { it.actualPostHash ?: it.expectedPostHash }
                         val hasUnresolved = pathOps.any {
                             it.commitState == FileCommitState.PREPARED || it.commitState == FileCommitState.PENDING_REVIEW
                         }
+                        val imageProblem = snapshotImageProblem(snapshot, pathOps)
                         val readResult = runCatching { ws.readBytesIfExists(canonical) }
                         val readable = readResult.isSuccess
-                        val currentHash = readResult.getOrNull()?.let { sha256HexBytes(it) }
-                        val preImageHash = snapshot.content?.let { sha256HexBytes(it) }
+                        val currentBytes = readResult.getOrNull()
+                        val currentHash = currentBytes?.let { sha256HexBytes(it) }
+                        val preImageSha = snapshot.content?.let { sha256HexBytes(it) }
 
-                        val conflictReason: String? = when {
-                            !readable -> "当前文件不可读取或已超过快照大小上限"
-                            hasUnresolved -> "存在结果待核对的操作记录"
-                            expectedFinalHash != null && currentHash != expectedFinalHash ->
-                                "当前内容与本轮最终内容不一致（可能被后续编辑）"
-                            expectedFinalHash == null && pathOps.isNotEmpty() && currentHash != preImageHash ->
-                                "当前内容与本轮回滚起点不一致"
-                            else -> null
-                        }
-
-                        if (conflictReason != null) {
-                            conflicts++
-                            conflictPaths.add(canonical)
-                            errors.add("$canonical: $conflictReason，已保留当前文件")
+                        // Idempotent recovery for partial rollback interrupted after file write: already at target state.
+                        val alreadyAtTarget = if (snapshot.existedBefore) {
+                            currentHash != null && currentHash == preImageSha
                         } else {
-                            if (snapshot.existedBefore) {
-                                val preImage = snapshot.content
-                                    ?: throw IOException("快照原始字节缺失（existedBefore=true 但 content 为空），已拒绝写入空内容覆盖原文件")
-                                ws.restoreBytes(canonical, preImage)
-                                val restoredHash = ws.readBytesIfExists(canonical)?.let { sha256HexBytes(it) }
-                                if (restoredHash != preImageHash) {
-                                    throw IOException("回滚写入后哈希与快照不一致，已保留记录待人工核对")
-                                }
-                                restored++
-                            } else {
-                                ws.deleteFile(canonical)
-                                deleted++
-                            }
-                            succeededIds.add(snapshot.id)
-                            succeededPaths.add(canonical)
+                            currentBytes == null
                         }
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (e: Exception) {
-                        errors.add("$canonical: ${e.message ?: e.javaClass.simpleName}")
+                        if (imageProblem == null && alreadyAtTarget && (committedOps.isNotEmpty() || currentBytes == null)) {
+                            withContext(NonCancellable) {
+                                val t = now()
+                                db.withTransaction {
+                                    db.fileSnapshotDao().markRolledBack(listOf(snapshot.id), t)
+                                    db.fileOperationDao().markRolledBackForPath(runId, canonical, t)
+                                }
+                            }
+                            healedAlreadyRestored++
+                            persistedPaths.add(canonical)
+                            true
+                        } else {
+                            val conflictReason: String? = when {
+                                pathOps.isEmpty() -> "缺少可验证的文件操作记录，禁止自动覆盖或删除（可安全恢复为副本）"
+                                imageProblem != null -> imageProblem
+                                !readable -> "当前文件不可读取或已超过快照大小上限"
+                                hasUnresolved -> "存在结果待核对的操作记录"
+                                committedOps.isEmpty() -> "没有可证明已成功写入的提交记录，禁止自动覆盖或删除"
+                                expectedFinalHash == null -> "缺少已提交文件的最终版本哈希"
+                                currentHash != expectedFinalHash -> "当前内容与本轮最终内容不一致（可能被后续编辑）"
+                                else -> null
+                            }
+                            if (conflictReason != null) {
+                                conflicts++
+                                conflictPaths.add(canonical)
+                                errors.add("$canonical: $conflictReason，已保留当前文件")
+                                false
+                            } else {
+                                if (snapshot.existedBefore) {
+                                    val preImage = snapshot.content!!
+                                    ws.restoreBytes(canonical, preImage)
+                                    val restoredHash = ws.readBytesIfExists(canonical)?.let { sha256HexBytes(it) }
+                                    if (restoredHash != preImageSha) {
+                                        throw IOException("回滚写入后哈希与快照原始哈希不一致，已保留记录待人工核对")
+                                    }
+                                    restored++
+                                } else {
+                                    ws.deleteFile(canonical)
+                                    if (ws.readBytesIfExists(canonical) != null) {
+                                        throw IOException("回滚删除新建文件后仍存在，已标记待人工核对")
+                                    }
+                                    deleted++
+                                }
+                                // Persist this single file's rollback state immediately, inside lock and NonCancellable.
+                                withContext(NonCancellable) {
+                                    val t = now()
+                                    db.withTransaction {
+                                        db.fileSnapshotDao().markRolledBack(listOf(snapshot.id), t)
+                                        db.fileOperationDao().markRolledBackForPath(runId, canonical, t)
+                                    }
+                                }
+                                persistedPaths.add(canonical)
+                                true
+                            }
+                        }
                     }
+                    if (persisted) runCatching { onAfterFilePersistedHook?.invoke(canonical) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    errors.add("$canonical: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-            if (succeededIds.isNotEmpty() || conflicts > 0) {
+
+            if (persistedPaths.isNotEmpty() || conflicts > 0) {
                 val rolledAt = now()
                 db.withTransaction {
-                    if (succeededIds.isNotEmpty()) {
-                        db.fileSnapshotDao().markRolledBack(succeededIds, rolledAt)
-                        for (path in succeededPaths) {
-                            db.fileOperationDao().markRolledBackForPath(runId, path, rolledAt)
-                        }
-                    }
                     db.agentRunDao().addStep(
                         RunStepEntity(
                             id = newId(),
                             runId = runId,
                             kind = "ROLLBACK",
-                            title = if (conflicts > 0) "部分文件回滚冲突，已保留当前文件" else "已回滚文件快照",
-                            detail = "恢复 $restored 个文件，删除新建 $deleted 个文件，失败 ${errors.size} 个，冲突保留 $conflicts 个",
+                            title = if (conflicts > 0) "部分文件回滚冲突或未执行，已保留当前文件" else "已回滚文件快照",
+                            detail = "恢复 $restored 个文件，删除新建 $deleted 个文件，失败 ${(errors.size - conflicts).coerceAtLeast(0)} 个，冲突保留 $conflicts 个" +
+                                (if (healedAlreadyRestored > 0) "（另核对已恢复 $healedAlreadyRestored 个）" else ""),
                             createdAt = rolledAt,
                         ),
                     )
                 }
             }
+            val nonConflictFailed = (errors.size - conflicts).coerceAtLeast(0)
             RollbackResult(
                 restored = restored,
                 deleted = deleted,
-                failed = errors.size - conflicts,
-                paths = (succeededPaths + conflictPaths).distinct(),
+                failed = nonConflictFailed,
+                paths = (persistedPaths + conflictPaths).distinct(),
                 errors = errors,
                 conflicts = conflicts,
                 conflictPaths = conflictPaths,
@@ -490,33 +620,138 @@ class FileRollbackManager(
         }
     }
 
-    /** Diff lines: left = current file content, right = run's original pre-image snapshot. */
+    /** Full-file hash and full-byte comparison (no silent 64 KiB prefix truncation). Left = current, right = pre-image snapshot. */
     suspend fun rollbackDiff(runId: String, relativePath: String): List<DiffLine> = withContext(Dispatchers.IO) {
-        val ws = workspaceForRun(runId)
+        val ops = allRunOps(runId)
+        val strictWs = strictWorkspaceFromOps(ops)
+        if (strictWs == null && hasWorkspaceKeys(ops)) {
+            throw IllegalStateException("原始工作区已不存在或不可用（WORKSPACE_UNAVAILABLE），无法读取当前文件生成差异；可使用另选目录恢复副本")
+        }
+        val ws = strictWs ?: workspaceProvider()
         val canonical = ws.canonicalRelativePath(relativePath)
         val snapshot = db.fileSnapshotDao().getForPath(runId, canonical)
             ?: throw IllegalArgumentException("未找到该路径的本轮快照")
         WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
-            val currentText = runCatching { ws.readText(canonical).text }.getOrDefault("")
-            val snapshotText = String(snapshot.content ?: ByteArray(0), Charsets.UTF_8)
+            val pathOps = opsForSnapshot(allRunOps(runId), snapshot)
+            snapshotImageProblem(snapshot, pathOps)?.let { throw IOException(it) }
+            val snapshotBytes = snapshot.content
+            val snapshotSha = snapshotBytes?.let { sha256HexBytes(it) }
+            val readRes = runCatching { ws.readBytesIfExists(canonical, WorkspaceFiles.MAX_SNAPSHOT_BYTES) }
+            if (readRes.isFailure) {
+                return@withLock listOf(
+                    DiffLine(DiffKind.SAME, "【差异预览不可用】当前文件不可读取或为目录/符号链接；快照大小 ${snapshotBytes?.size ?: 0} B（未用空字符串伪造对比）"),
+                )
+            }
+            val currentBytes = readRes.getOrNull()
+            val currentSha = currentBytes?.let { sha256HexBytes(it) }
+            if (currentBytes == null && snapshotBytes == null) {
+                return@withLock listOf(DiffLine(DiffKind.SAME, "当前文件与写前快照均不存在（均不存在的同一状态）"))
+            }
+            if (currentSha != null && currentSha == snapshotSha) {
+                return@withLock listOf(DiffLine(DiffKind.SAME, "当前文件与写前快照完整内容一致（SHA-256 全文件哈希校验一致，大小 ${currentBytes.size} B）"))
+            }
+            val isBinary = currentBytes?.any { it == 0.toByte() } == true || snapshotBytes?.any { it == 0.toByte() } == true
+            val tooLargeForLineDiff = (currentBytes?.size ?: 0) > 512 * 1024 || (snapshotBytes?.size ?: 0) > 512 * 1024
+            if (isBinary || tooLargeForLineDiff) {
+                val kindLabel = if (isBinary) "二进制文件" else "大文件（超过 512 KiB）"
+                return@withLock listOf(
+                    DiffLine(DiffKind.SAME, "【$kindLabel · 版本元信息预览】仅按大小与完整 SHA-256 对比，不伪造逐行文本差异"),
+                    DiffLine(DiffKind.LEFT_ONLY, "当前文件：${currentBytes?.size ?: 0} B，sha256=${currentSha?.take(16) ?: "文件不存在"}"),
+                    DiffLine(DiffKind.RIGHT_ONLY, "写前快照：${snapshotBytes?.size ?: 0} B，sha256=${snapshotSha?.take(16) ?: "无"}"),
+                )
+            }
+            val currentText = String(currentBytes ?: ByteArray(0), Charsets.UTF_8)
+            val snapshotText = String(snapshotBytes ?: ByteArray(0), Charsets.UTF_8)
             diffTextLines(currentText, snapshotText)
         }
     }
 
-    /** Restores the run's pre-image into a brand-new copy, never touching the current file. */
+    suspend fun saveCurrentVersionAsCopy(runId: String, relativePath: String): String = withContext(Dispatchers.IO) {
+        val ops = allRunOps(runId)
+        val strictWs = strictWorkspaceFromOps(ops)
+        if (strictWs == null && hasWorkspaceKeys(ops)) {
+            throw IllegalStateException("原始工作区已不存在或不可用，无法在原位置保存当前版本副本")
+        }
+        val ws = strictWs ?: workspaceProvider()
+        val canonical = ws.canonicalRelativePath(relativePath)
+        WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
+            val bytes = ws.readBytesIfExists(canonical) ?: throw IOException("当前文件不存在，无法保存当前版本副本：$canonical")
+            val dot = canonical.lastIndexOf('.')
+            val base = if (dot > 0) canonical.substring(0, dot) else canonical
+            val ext = if (dot > 0) canonical.substring(dot) else ""
+            for (attempt in 1..1000) {
+                val suffix = if (attempt == 1) ".current-copy" else ".current-copy-$attempt"
+                val candidate = ws.canonicalRelativePath("$base$suffix$ext")
+                val created = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, candidate).withLock {
+                    if (!File(ws.root, candidate).exists()) {
+                        ws.restoreBytes(candidate, bytes)
+                        true
+                    } else false
+                }
+                if (created) return@withLock candidate
+            }
+            throw IOException("无法分配不冲突的当前版本副本文件名")
+        }
+    }
+
+    /** Exports snapshot bytes into an explicit user-chosen directory even if original workspace is gone. Returns absolute path. */
+    suspend fun restoreAsCopyToDirectory(runId: String, relativePath: String, targetDirectory: File): String = withContext(Dispatchers.IO) {
+        require(targetDirectory.exists() && targetDirectory.isDirectory && !java.nio.file.Files.isSymbolicLink(targetDirectory.toPath())) {
+            "指定恢复目录不存在或不是普通目录：${targetDirectory.path}"
+        }
+        val targetWs = WorkspaceFiles(targetDirectory.canonicalFile)
+        val ops = allRunOps(runId)
+        val strictWs = strictWorkspaceFromOps(ops)
+        // When original workspace is unavailable, user explicitly chose targetDirectory; still never touch default workspace.
+        val nameRoot = strictWs ?: workspaceProvider()
+        val canonical = nameRoot.canonicalRelativePath(relativePath)
+        val snapshot = db.fileSnapshotDao().getForPath(runId, canonical)
+            ?: throw IllegalArgumentException("未找到该路径的本轮快照")
+        if (!snapshot.existedBefore) {
+            throw IllegalArgumentException("该文件由本轮任务新建，没有可供恢复的历史版本（如需备份当前文件请用「保存当前版本副本」）")
+        }
+        snapshotImageProblem(snapshot, opsForSnapshot(ops, snapshot))?.let { throw IOException(it) }
+        val bytes = snapshot.content ?: throw IOException("快照原始字节缺失，无法恢复副本")
+        for (attempt in 1..1000) {
+            val candidateName = java.io.File(rollbackCopyCandidate(canonical, attempt)).name
+            val candidate = targetWs.canonicalRelativePath(candidateName)
+            val created = WorkspacePathLocks.mutexFor(targetWs.root.canonicalPath, candidate).withLock {
+                if (!File(targetWs.root, candidate).exists()) {
+                    targetWs.restoreBytes(candidate, bytes)
+                    true
+                } else false
+            }
+            if (created) {
+                val outFile = File(targetWs.root, candidate).canonicalFile
+                val writtenSha = sha256HexBytes(outFile.readBytes())
+                if (writtenSha != sha256HexBytes(bytes)) throw IOException("恢复副本写入后哈希校验不一致")
+                return@withContext outFile.absolutePath
+            }
+        }
+        throw IOException("无法分配不冲突的副本文件名")
+    }
+
+    /** Restores the run's pre-image into a brand-new workspace copy (workspace-relative path), never touching current file. */
     suspend fun restoreAsCopy(runId: String, relativePath: String): String = withContext(Dispatchers.IO) {
-        val ws = workspaceForRun(runId)
+        val ops = allRunOps(runId)
+        val strictWs = strictWorkspaceFromOps(ops)
+        if (strictWs == null && hasWorkspaceKeys(ops)) {
+            throw IllegalStateException("原始工作区已不存在或不可用（WORKSPACE_UNAVAILABLE），可使用「另选目录恢复」导出快照副本")
+        }
+        val ws = strictWs ?: workspaceProvider()
         val canonical = ws.canonicalRelativePath(relativePath)
         val snapshot = db.fileSnapshotDao().getForPath(runId, canonical)
             ?: throw IllegalArgumentException("未找到该路径的本轮快照")
-        if (snapshot.existedBefore && snapshot.content == null) {
-            throw IOException("快照原始字节缺失，无法恢复原文件副本")
+        if (!snapshot.existedBefore) {
+            throw IllegalArgumentException("该文件由本轮任务新建，没有可供恢复的历史版本（如需备份当前文件请用「保存当前版本副本」）")
         }
+        snapshotImageProblem(snapshot, opsForSnapshot(ops, snapshot))?.let { throw IOException(it) }
+        val bytes = snapshot.content ?: throw IOException("快照原始字节缺失，无法恢复原文件副本")
         for (attempt in 1..1000) {
             val candidate = ws.canonicalRelativePath(rollbackCopyCandidate(canonical, attempt))
             val created = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, candidate).withLock {
                 if (!File(ws.root, candidate).exists()) {
-                    ws.restoreBytes(candidate, snapshot.content ?: ByteArray(0))
+                    ws.restoreBytes(candidate, bytes)
                     true
                 } else false
             }

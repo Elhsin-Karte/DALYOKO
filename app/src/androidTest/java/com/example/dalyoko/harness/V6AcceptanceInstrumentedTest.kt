@@ -382,7 +382,7 @@ class V6AcceptanceInstrumentedTest {
         vm1.draft.value = "未发送的草稿：明天整理实验数据与温度约束"
         vm1.flushDraftToDisk()
         withTimeout(4_000) { while (db1.persistentDraftDao().get(cid) == null) delay(40) }
-        vm1.viewModelScope.cancel()
+        vm1.viewModelScope.coroutineContext[kotlinx.coroutines.Job]?.let { j -> j.cancel(); j.join() }
         db1.close()
 
         val db2 = AppDatabase.build(context, dbName)
@@ -392,7 +392,7 @@ class V6AcceptanceInstrumentedTest {
             withTimeout(5_000) { while (vm2.draft.value.isBlank()) delay(50) }
             assertEquals("未发送的草稿：明天整理实验数据与温度约束", vm2.draft.value)
         } finally {
-            vm2.viewModelScope.cancel()
+            vm2.viewModelScope.coroutineContext[kotlinx.coroutines.Job]?.let { j -> j.cancel(); j.join() }
             db2.close()
             context.deleteDatabase(dbName)
         }
@@ -402,10 +402,16 @@ class V6AcceptanceInstrumentedTest {
     fun contextEditorSheetComposeAddPinGeneratesTraceableItemsAndJumpButtonWorks() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         val cid = "ui-ctx-conv"
-        val u1 = MessageEntity("u1", cid, null, MessageRoles.USER, "第一条提问内容", createdAt = 1L)
-        val a1 = MessageEntity("a1", cid, "u1", MessageRoles.ASSISTANT, "第一条回复内容", createdAt = 2L)
-        db.conversationDao().insert(ConversationEntity(cid, "UI 上下文测试", "a1", "deepseek-flash", 1L, 1L))
-        db.messageDao().insertAll(listOf(u1, a1))
+        val branchMsgs = ArrayList<MessageEntity>()
+        var prevId: String? = null
+        repeat(5) { i ->
+            val u = MessageEntity("u${i + 1}", cid, prevId, MessageRoles.USER, "第 ${i + 1} 条提问内容", createdAt = 1L + i * 2)
+            val a = MessageEntity("a${i + 1}", cid, u.id, MessageRoles.ASSISTANT, "第 ${i + 1} 条回复内容详细推导", createdAt = 2L + i * 2)
+            branchMsgs += u; branchMsgs += a
+            prevId = a.id
+        }
+        db.conversationDao().insert(ConversationEntity(cid, "UI 上下文测试", "a5", "deepseek-flash", 1L, 1L))
+        db.messageDao().insertAll(branchMsgs)
         val container = AppContainer(context, db)
         container.settingsStore.setDemoMode(true)
         val vm = ChatViewModel(container, cid, fresh = false)

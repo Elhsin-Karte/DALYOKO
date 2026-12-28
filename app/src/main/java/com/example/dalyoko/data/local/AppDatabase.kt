@@ -41,7 +41,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RunAcceptanceSpecEntity::class,
         RunExpectedArtifactEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -710,6 +710,64 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE file_snapshots ADD COLUMN originalSha256 TEXT")
+                db.execSQL("ALTER TABLE file_snapshots ADD COLUMN originalSizeBytes INTEGER")
+                // Non-destructive backfill in bounded keyset pages; cross-check first operation preHash when present.
+                var lastId = ""
+                while (true) {
+                    val page = ArrayList<Array<Any?>>(50)
+                    db.query(
+                        "SELECT id, runId, relativePath, existedBefore, content FROM file_snapshots WHERE id > ? ORDER BY id ASC LIMIT 50",
+                        arrayOf(lastId),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            val contentIdx = c.getColumnIndexOrThrow("content")
+                            page.add(
+                                arrayOf(
+                                    c.getString(c.getColumnIndexOrThrow("id")),
+                                    c.getString(c.getColumnIndexOrThrow("runId")),
+                                    c.getString(c.getColumnIndexOrThrow("relativePath")),
+                                    c.getInt(c.getColumnIndexOrThrow("existedBefore")) == 1,
+                                    if (c.isNull(contentIdx)) null else c.getBlob(contentIdx),
+                                ),
+                            )
+                        }
+                    }
+                    if (page.isEmpty()) break
+                    for (row in page) {
+                        val id = row[0] as String
+                        val runId = row[1] as String
+                        val rel = row[2] as String
+                        val existedBefore = row[3] as Boolean
+                        val bytes = row[4] as ByteArray?
+                        lastId = id
+                        val firstOpPreHash = runCatching {
+                            db.query(
+                                "SELECT preHash FROM file_operations WHERE runId = ? AND relativePath = ? AND preHash IS NOT NULL ORDER BY createdAt ASC, rowid ASC LIMIT 1",
+                                arrayOf(runId, rel),
+                            ).use { oc -> if (oc.moveToFirst() && !oc.isNull(0)) oc.getString(0) else null }
+                        }.getOrNull()
+                        val contentHash = if (bytes != null) {
+                            java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                        } else null
+                        val originalSha = if (existedBefore) (firstOpPreHash ?: contentHash) else null
+                        val originalSize: Long? = when {
+                            bytes != null -> bytes.size.toLong()
+                            !existedBefore -> 0L
+                            else -> null
+                        }
+                        db.execSQL(
+                            "UPDATE file_snapshots SET originalSha256 = ?, originalSizeBytes = ? WHERE id = ?",
+                            arrayOf(originalSha, originalSize, id),
+                        )
+                    }
+                    if (page.size < 50) break
+                }
+            }
+        }
+
         val defaultWorkspaceCallback: RoomDatabase.Callback = object : RoomDatabase.Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
@@ -729,7 +787,7 @@ abstract class AppDatabase : RoomDatabase() {
                 context.applicationContext,
                 AppDatabase::class.java,
                 databaseName,
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                 .addCallback(defaultWorkspaceCallback)
                 .build()
     }

@@ -67,11 +67,15 @@ class FileRollbackInstrumentedTest {
     @Test
     fun snapshotsFirstPreImagePerRunAndRollsBackIdempotently() = runBlocking {
         insertRun("run-a")
-        val write = SnapshottingTool(FileWriteTool { ws }, "run-a", db.fileSnapshotDao())
+        val write = SnapshottingTool(
+            FileWriteTool { ws }, "run-a", db.fileSnapshotDao(),
+            workspaceProvider = { ws }, operations = db.fileOperationDao(), conversationId = "c-run-a", db = db,
+        )
         val edit = SnapshottingTool(
             FileEditTool { ws },
             "run-a",
             db.fileSnapshotDao(),
+            workspaceProvider = { ws }, operations = db.fileOperationDao(), conversationId = "c-run-a", db = db,
         )
 
         ws.writeText("existing.txt", "初始版本")
@@ -108,7 +112,10 @@ class FileRollbackInstrumentedTest {
     @Test
     fun rejectsRollbackWhileRunningAndPreservesPreExistingNewlineBytes() = runBlocking {
         insertRun("run-live", RunStatuses.RUNNING)
-        val write = SnapshottingTool(FileWriteTool { ws }, "run-live", db.fileSnapshotDao())
+        val write = SnapshottingTool(
+            FileWriteTool { ws }, "run-live", db.fileSnapshotDao(),
+            workspaceProvider = { ws }, operations = db.fileOperationDao(), conversationId = "c-run-live", db = db,
+        )
         write.execute("""{"path":"live.txt","content":"changed"}""")
 
         var threw = false

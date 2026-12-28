@@ -48,15 +48,16 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
     var report by remember { mutableStateOf<DataIntegrityAuditReport?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var runTick by remember { mutableIntStateOf(0) }
+    var deepHashCheck by remember { mutableStateOf(true) }
     var showMaintenanceConfirm by remember { mutableStateOf(false) }
     var maintenanceBusy by remember { mutableStateOf(false) }
     var maintenanceMsg by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(runTick) {
+    LaunchedEffect(runTick, deepHashCheck) {
         loading = true
         error = null
         try {
-            val r = withContext(Dispatchers.IO) { DataIntegrityAudit(container.database).runAudit() }
+            val r = withContext(Dispatchers.IO) { DataIntegrityAudit(container.database).runAudit(deepSnapshotHashCheck = deepHashCheck) }
             report = r
         } catch (ce: CancellationException) {
             throw ce
@@ -102,12 +103,20 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
                     }
                 }
                 error?.let { Text("检查失败：$it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                TextButton(onClick = { deepHashCheck = !deepHashCheck }, enabled = !loading) {
+                    Text(if (deepHashCheck) "当前：深度自检（含快照字节哈希）· 点击切换快速自检" else "当前：快速自检（仅结构）· 点击切换深度哈希自检")
+                }
                 report?.let { r ->
                     val passCount = r.results.count { it.severity == AuditSeverities.PASS }
                     Text(
-                        if (passCount == r.results.size) "7 项检查全部通过 ✓" else "7 项中 $passCount 项正常，${r.results.size - passCount} 项需关注",
+                        if (passCount == r.results.size) "${r.results.size} 项检查全部通过 ✓" else "${r.results.size} 项中 $passCount 项正常，${r.results.size - passCount} 项需关注",
                         fontWeight = FontWeight.Bold,
                         color = if (passCount == r.results.size) Color(0xFF1B7A3D) else Color(0xFFB26A00),
+                    )
+                    Text(
+                        "一致性读事务完成 · 自检时活跃任务 ${r.activeTasksDuringAudit} · 耗时 ${r.finishedAt - r.startedAt} ms",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     r.results.forEach { item ->
                         val color = when (item.severity) {

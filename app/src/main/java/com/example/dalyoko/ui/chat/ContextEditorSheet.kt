@@ -40,6 +40,8 @@ data class ContextPreview(
     val v4Tokens: Long = 0L,
     val estimatedV6Tokens: Long = 0L,
     val reductionRatio: Double = 0.0,
+    val explicitRefCount: Int = 0,
+    val selectionWarning: String? = null,
 )
 
 @Composable
@@ -90,8 +92,10 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                         Text("发送预览（同口径 Token 估算）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                         val p = preview
                         if (p != null) {
-                            Text("当前分支 ${p.branchMessageCount} 条消息 · 本机分段 ${p.segmentCount} 段 · 选中摘要 ${p.selectedSegmentCount} 段（缓存复用 ${p.cachedSegmentCount} 段，0 模型调用）", style = MaterialTheme.typography.labelSmall)
-                            Text("V4 完整分支约 ${p.v4Tokens} tok → 本次上下文约 ${p.estimatedV6Tokens} tok · 预计减少 ${(p.reductionRatio * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            Text("当前分支 ${p.branchMessageCount} 条消息 · 本机分段 ${p.segmentCount} 段 · 选中摘要 ${p.selectedSegmentCount} 段（缓存复用 ${p.cachedSegmentCount} 段，其余 ${(p.selectedSegmentCount - p.cachedSegmentCount).coerceAtLeast(0)} 段待新生成）", style = MaterialTheme.typography.labelSmall)
+                            Text("V4 完整分支约 ${p.v4Tokens} tok → 本次上下文约 ${p.estimatedV6Tokens} tok · ${com.example.dalyoko.harness.reductionSummaryText(p.reductionRatio)}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            if (p.explicitRefCount > 0) Text("已计入 ${p.explicitRefCount} 条显式引用消息原文（与实际生成一致）", style = MaterialTheme.typography.labelSmall)
+                            if (p.selectionWarning != null) Text(p.selectionWarning.orEmpty(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                         } else Text("正在计算预览…", style = MaterialTheme.typography.labelSmall)
                         Text("默认只取当前分支；其他分支消息仅在下方显式勾选引用后才进入。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -118,7 +122,7 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
 
-                Text("最近几轮原文保留", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                Text("最近几轮完整对话保留（含助手回答与工具结果）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(1, 2, 3, 5, 8).forEach { n ->
                         FilterChip(selected = draft.recentTurns == n, onClick = { vm.setEditorRecentTurns(n) }, label = { Text("最近 $n 轮") })
