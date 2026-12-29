@@ -56,6 +56,7 @@ object ContextCompactor {
                 MessageRoles.USER -> "【用户】"
                 MessageRoles.ASSISTANT -> if (msg.toolCallsJson.isNullOrBlank()) "【助手】" else "【助手（请求工具）】"
                 MessageRoles.TOOL -> "【工具结果】"
+                MessageRoles.SYSTEM -> "【系统】"
                 else -> continue
             }
             val raw = when {
@@ -147,6 +148,7 @@ object ContextCompactor {
                 MessageRoles.USER -> "【用户】"
                 MessageRoles.ASSISTANT -> if (msg.toolCallsJson.isNullOrBlank()) "【助手】" else "【助手（请求工具）】"
                 MessageRoles.TOOL -> "【工具结果】"
+                MessageRoles.SYSTEM -> "【系统】"
                 else -> return@mapNotNull null
             }
             "$label\n$body"

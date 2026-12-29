@@ -11,6 +11,7 @@ object MessageRoles {
     const val ASSISTANT = "ASSISTANT"
     const val TOOL = "TOOL"
     const val SYSTEM = "SYSTEM"
+    const val SOURCE_IMPORT_UNKNOWN_ROLE = "IMPORT_UNKNOWN_ROLE"
 }
 
 object RunStatuses {

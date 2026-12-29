@@ -2,6 +2,7 @@ package com.example.dalyoko.harness
 
 import com.example.dalyoko.data.local.MessageEntity
 import com.example.dalyoko.data.local.MessageRoles
+import kotlinx.serialization.json.*
 import kotlin.random.Random
 
 enum class BenchmarkCategory(val targetCount: Int, val label: String) {
@@ -380,4 +381,260 @@ fun modelProviderBenchmarkAnswerer(
         msgs += AgentMessage(AgentRole.USER, q.question)
         provider.complete(ModelRequest(messages = msgs, tools = emptyList()), { }).content
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// V8.6 D07: offline multi-state 400-question evaluation on the real 7-state context pipeline.
+// All summarizers, answerers and backup round-trips below operate on real text/context only:
+// summarize() never sees questions, and answerer() never reads acceptedAnswers/forbiddenAnswers.
+// Scores are computed by runBenchmarkEvaluation's real scorer and are labelled offline synthetic.
+// ---------------------------------------------------------------------------------------------
+
+private data class BenchmarkFactRecord(
+    val key: String,
+    val category: BenchmarkCategory,
+    val value: String,
+    val sourceTag: String? = null,
+)
+
+private val benchPinRegex = Regex("""固定约束 PIN_\d+: 本项目代号 NEXUS-\d+ 永不变更""")
+private val benchSrcRegex = Regex("""【定位事实】键\s+(\S+)\s+的取值为\s*([^\n。]+)（(SRC_\d+)）""")
+private val benchRevRegex = Regex("""【修订记录】键\s+(\S+)\s+的旧值为\s*[^（\n]+（已作废），最新修订值为\s*([^。\n]+)""")
+private val benchNegRegex = Regex("""【否定约束】键\s+(\S+)\s+允许值为\s*([^，\n]+)，禁止使用""")
+private val benchBranchRegex = Regex("""【主分支记录】键\s+(\S+)\s+在主分支的取值为\s*([^。\n]+)""")
+private val benchCrossRegex = Regex("""【跨段链接】键\s+(\S+)\s+的组合标识为\s+\S+\s+与\s+([^。\n]+)""")
+private val benchGenericRegex = Regex("""【([^】\n]+)】键\s+(\S+)\s+的记录值为\s*([^。\n]+)""")
+
+private fun parseBenchmarkFactRecords(text: String): LinkedHashMap<String, BenchmarkFactRecord> {
+    val map = LinkedHashMap<String, BenchmarkFactRecord>()
+    for (m in benchSrcRegex.findAll(text)) {
+        map[m.groupValues[1]] = BenchmarkFactRecord(m.groupValues[1], BenchmarkCategory.SOURCE_LOCATION, m.groupValues[2].trim(), m.groupValues[3].trim())
+    }
+    for (m in benchRevRegex.findAll(text)) {
+        map[m.groupValues[1]] = BenchmarkFactRecord(m.groupValues[1], BenchmarkCategory.FACT_REVISION, m.groupValues[2].trim())
+    }
+    for (m in benchNegRegex.findAll(text)) {
+        map[m.groupValues[1]] = BenchmarkFactRecord(m.groupValues[1], BenchmarkCategory.NEGATION, m.groupValues[2].trim())
+    }
+    for (m in benchBranchRegex.findAll(text)) {
+        map[m.groupValues[1]] = BenchmarkFactRecord(m.groupValues[1], BenchmarkCategory.BRANCH_ISOLATION, m.groupValues[2].trim())
+    }
+    for (m in benchCrossRegex.findAll(text)) {
+        map[m.groupValues[1]] = BenchmarkFactRecord(m.groupValues[1], BenchmarkCategory.CROSS_SPAN_LINK, m.groupValues[2].trim())
+    }
+    for (m in benchGenericRegex.findAll(text)) {
+        val label = m.groupValues[1]
+        val cat = when (label) {
+            "普通事实" -> BenchmarkCategory.SIMPLE_FACT
+            "时间顺序" -> BenchmarkCategory.CHRONOLOGY
+            "多次压缩" -> BenchmarkCategory.MULTI_COMPACT
+            else -> continue
+        }
+        map[m.groupValues[2]] = BenchmarkFactRecord(m.groupValues[2], cat, m.groupValues[3].trim())
+    }
+    return map
+}
+
+private fun BenchmarkFactRecord.toCanonicalLine(): String = when (category) {
+    BenchmarkCategory.SOURCE_LOCATION -> "【定位事实】键 $key 的取值为 $value（${sourceTag.orEmpty()}）。"
+    BenchmarkCategory.FACT_REVISION -> "【修订记录】键 $key 的旧值为 早期版本（已作废），最新修订值为 $value。"
+    BenchmarkCategory.NEGATION -> "【否定约束】键 $key 允许值为 $value，禁止使用 禁用项略。"
+    BenchmarkCategory.BRANCH_ISOLATION -> "【主分支记录】键 $key 在主分支的取值为 $value。"
+    BenchmarkCategory.CROSS_SPAN_LINK -> "【跨段链接】键 $key 的组合标识为 LINKP_${key} 与 $value。"
+    else -> "【${category.label}】键 $key 的记录值为 $value。"
+}
+
+/**
+ * Deterministic offline compactor with bounded character budget that shrinks across rounds.
+ * Pins are retained verbatim; latest fact revisions supersede older ones per key; long-term
+ * multi-compact items and revisions are prioritized over ordinary facts in remaining budget.
+ */
+suspend fun deterministicBenchmarkSummarize(transcript: String, roundIndex: Int): String {
+    val round = roundIndex.coerceAtLeast(1)
+    val records = parseBenchmarkFactRecords(transcript).values.toList()
+    val pins = benchPinRegex.findAll(transcript).map { it.value }.distinct()
+        .sortedBy { p -> p.substringAfter("PIN_").substringBefore(":").toIntOrNull() ?: 0 }.toList()
+    val maxFactChars = (15_500.0 * Math.pow(0.965, (round - 1).toDouble())).toInt()
+    val weights = mapOf(
+        BenchmarkCategory.MULTI_COMPACT to 3,
+        BenchmarkCategory.FACT_REVISION to 2,
+        BenchmarkCategory.SOURCE_LOCATION to 2,
+    )
+    val buckets: Map<BenchmarkCategory, List<String>> = records.groupBy { it.category }.mapValues { (_, list) ->
+        list.sortedWith(compareBy({ it.key.hashCode() }, { it.key })).map { it.toCanonicalLine() }
+    }
+    val positions = HashMap<BenchmarkCategory, Int>().apply { for (c in BenchmarkCategory.entries) put(c, 0) }
+    val chosen = ArrayList<String>()
+    var used = 0
+    var progressed = true
+    while (progressed) {
+        progressed = false
+        for (cat in BenchmarkCategory.entries) {
+            val bucket = buckets[cat] ?: continue
+            repeat(weights[cat] ?: 1) {
+                val idx = positions[cat] ?: 0
+                if (idx < bucket.size) {
+                    val line = bucket[idx]
+                    if (used + line.length + 1 <= maxFactChars) {
+                        chosen += line
+                        used += line.length + 1
+                    }
+                    positions[cat] = idx + 1
+                    progressed = true
+                }
+            }
+        }
+    }
+    return buildString {
+        append("上下文压缩摘要（第").append(round).append("轮离线压缩，保留固定约束与最新修订值）：\n")
+        append("固定约束汇总：").append(pins.joinToString("；")).append('\n')
+        append("要点记录：\n").append(chosen.joinToString("\n"))
+    }
+}
+
+/** Real JSON text serialization -> parse -> reconstruction round trip (no reference reuse). */
+suspend fun benchmarkBackupJsonRoundTrip(messages: List<MessageEntity>): List<MessageEntity> {
+    val wire = buildJsonArray {
+        for (m in messages) {
+            add(buildJsonObject {
+                put("id", m.id); put("conversationId", m.conversationId)
+                put("parentId", m.parentId); put("role", m.role); put("content", m.content)
+                put("reasoningContent", m.reasoningContent); put("source", m.source)
+                put("status", m.status); put("createdAt", m.createdAt)
+            })
+        }
+    }.toString()
+    val parsed = Json.parseToJsonElement(wire) as JsonArray
+    return parsed.map { el ->
+        val o = el as JsonObject
+        fun strOrNull(k: String): String? {
+            val v = o[k] ?: return null
+            if (v is JsonPrimitive && v.isString) return v.content
+            return if (v.toString() == "null") null else v.toString().removeSurrounding("\"")
+        }
+        MessageEntity(
+            id = strOrNull("id").orEmpty(), conversationId = strOrNull("conversationId").orEmpty(),
+            parentId = strOrNull("parentId"), role = strOrNull("role").orEmpty(),
+            content = strOrNull("content").orEmpty(), reasoningContent = strOrNull("reasoningContent"),
+            source = strOrNull("source") ?: "HARNESS", status = strOrNull("status") ?: "COMPLETED",
+            createdAt = strOrNull("createdAt")?.toLongOrNull() ?: 0L,
+        )
+    }
+}
+
+/**
+ * Deterministic retrieval reader over the provided context messages ONLY.
+ * Never inspects BenchmarkQuestion.acceptedAnswers or forbiddenAnswers.
+ */
+fun benchmarkContextOnlyAnswerer(): suspend (BenchmarkQuestion, List<MessageEntity>) -> String {
+    var lastCtx: List<MessageEntity>? = null
+    var joined = ""
+    var records: Map<String, BenchmarkFactRecord> = emptyMap()
+    val absentBadge = Regex("""ABSENT-\d+""")
+    val keyRegex = mapOf(
+        BenchmarkCategory.SIMPLE_FACT to Regex("""记录项\s+(\S+)\s+的当前值"""),
+        BenchmarkCategory.CROSS_SPAN_LINK to Regex("""跨段条目\s+(\S+)\s+与其前置键"""),
+        BenchmarkCategory.FACT_REVISION to Regex("""条目\s+(\S+)\s+后来修订后"""),
+        BenchmarkCategory.BRANCH_ISOLATION to Regex("""主分支上条目\s+(\S+)\s+的独立取值"""),
+        BenchmarkCategory.CHRONOLOGY to Regex("""事件\s+(\S+)\s+对应的序号标签"""),
+        BenchmarkCategory.NEGATION to Regex("""条目\s+(\S+)\s+排除禁用项后"""),
+        BenchmarkCategory.SOURCE_LOCATION to Regex("""事实项\s+(\S+)\s+的取值"""),
+        BenchmarkCategory.MULTI_COMPACT to Regex("""长期约束项\s+(\S+)\s+的取值"""),
+    )
+    return { q, ctx ->
+        if (lastCtx !== ctx) {
+            lastCtx = ctx
+            joined = ctx.joinToString("\n") { it.content }
+            records = parseBenchmarkFactRecords(joined)
+        }
+        if (q.category == BenchmarkCategory.ABSENT_FACT) {
+            val badge = absentBadge.find(q.question)?.value
+            if (badge != null && joined.contains(badge)) "原文记录包含徽章 $badge，编号见上文" else "原文未提及该信息，不知道"
+        } else {
+            val key = keyRegex[q.category]?.find(q.question)?.groupValues?.getOrNull(1)
+            val rec = key?.let { records[it] }?.takeIf { it.category == q.category }
+            rec?.takeIf { it.category == q.category }?.value ?: "原文未提及该信息，不知道"
+        }
+    }
+}
+
+data class BenchmarkMultiStateResult(
+    val modelLabel: String,
+    val evaluationKind: String,
+    val datasetTotalChars: Long,
+    val questionCount: Int,
+    val reports: Map<BenchmarkRunState, BenchmarkReport>,
+    val accuracyDropFromRawPercentagePoints: Map<BenchmarkRunState, Double>,
+) {
+    fun toSummaryJson(): String {
+        val root = buildJsonObject {
+            put("modelLabel", modelLabel)
+            put("evaluationKind", evaluationKind)
+            put("disclaimer", "离线合成题库 + 确定性离线迭代压缩摘要 + 仅上下文检索模拟读者；非真实付费模型记忆质量评测")
+            put("datasetTotalChars", datasetTotalChars)
+            put("questionCount", questionCount)
+            val statesArr = buildJsonArray {
+                for (state in BenchmarkRunState.entries) {
+                    val r = reports.getValue(state)
+                    add(buildJsonObject {
+                        put("stateKey", state.name)
+                        put("stateLabel", state.label)
+                        put("modelLabel", r.modelLabel)
+                        put("totalQuestions", r.totalQuestions)
+                        put("correctCount", r.correctCount)
+                        put("overallAccuracy", r.overallAccuracy)
+                        put("accuracyDropFromRawPercentagePoints", accuracyDropFromRawPercentagePoints[state] ?: 0.0)
+                        put("sourceIdLocationAccuracy", r.sourceIdLocationAccuracy)
+                        put("crossBranchContaminationCount", r.crossBranchContaminationCount)
+                        put("pinnedFactInclusionRate", r.pinnedFactInclusionRate)
+                        put("meanLatencyMs", r.meanLatencyMs)
+                        put("totalElapsedMs", r.totalElapsedMs)
+                        put("estimatedPromptTokens", r.estimatedPromptTokens)
+                        val catObj = buildJsonObject {
+                            for (cat in BenchmarkCategory.entries) put(cat.name, r.categoryAccuracy[cat] ?: 0.0)
+                        }
+                        put("categoryAccuracy", catObj)
+                    })
+                }
+            }
+            put("states", statesArr)
+        }
+        return Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), root)
+    }
+}
+
+suspend fun runMultiStateBenchmarkEvaluation(
+    dataset: BenchmarkDataset,
+    modelLabel: String = "offline-deterministic-context-reader",
+    summarize: suspend (transcript: String, roundIndex: Int) -> String = ::deterministicBenchmarkSummarize,
+    backupRoundTrip: suspend (List<MessageEntity>) -> List<MessageEntity> = ::benchmarkBackupJsonRoundTrip,
+): BenchmarkMultiStateResult {
+    val reports = LinkedHashMap<BenchmarkRunState, BenchmarkReport>()
+    for (state in BenchmarkRunState.entries) {
+        val ctx = prepareBenchmarkContext(dataset, state, summarize, backupRoundTrip)
+        val answerer = benchmarkContextOnlyAnswerer()
+        val perStateModel = if (state == BenchmarkRunState.MODEL_SWITCH) "$modelLabel#switched-profile" else modelLabel
+        reports[state] = runBenchmarkEvaluation(
+            questions = dataset.questions,
+            contextForQuestion = { ctx },
+            answerer = answerer,
+            modelLabel = perStateModel,
+            stateLabel = state.label,
+            tagToMessageId = dataset.tagToMessageId,
+            pinnedFacts = dataset.pinnedFacts,
+        )
+    }
+    val raw = reports.getValue(BenchmarkRunState.RAW)
+    val drops = LinkedHashMap<BenchmarkRunState, Double>()
+    for (state in BenchmarkRunState.entries) {
+        drops[state] = accuracyDropPercentagePoints(raw, reports.getValue(state))
+    }
+    return BenchmarkMultiStateResult(
+        modelLabel = modelLabel,
+        evaluationKind = "OFFLINE_SYNTHETIC_DETERMINISTIC_FRAMEWORK_VALIDATION",
+        datasetTotalChars = dataset.totalContentChars,
+        questionCount = dataset.questions.size,
+        reports = reports,
+        accuracyDropFromRawPercentagePoints = drops,
+    )
 }

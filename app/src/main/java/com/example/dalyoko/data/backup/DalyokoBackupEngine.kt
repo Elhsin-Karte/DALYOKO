@@ -1090,7 +1090,7 @@ class DalyokoBackupEngine(
                 tbIdMap[old] = if (mode == RestoreMode.INDEPENDENT_COPY) "imp-tb-${UUID.randomUUID().toString().replace("-", "")}" else old
             }
 
-            fun mapMsgRef(id: String): String = msgIdMap[id] ?: id
+            fun mapMsgRef(id: String): String? = msgIdMap[id] ?: if (mode == RestoreMode.INDEPENDENT_COPY) null else id
 
             var importedConvs = 0
             var importedMsgs = 0
@@ -1291,23 +1291,26 @@ class DalyokoBackupEngine(
                 for (r in refs) {
                     val cidNew = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[r.getString("conversationId")] ?: continue) else r.getString("conversationId")
                     val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
+                    var insertRef = true
                     if (mode == RestoreMode.INDEPENDENT_COPY) {
                         overrides["id"] = "imp-r-${UUID.randomUUID().toString().replace("-", "")}"
                         val oldTarget = r.getString("targetId")
                         val mapped = when (r.getString("kind")) {
                             "MESSAGE" -> mapMsgRef(oldTarget)
-                            "ATTACHMENT" -> attIdMap[oldTarget] ?: oldTarget
+                            "ATTACHMENT" -> attIdMap[oldTarget]
                             else -> oldTarget
                         }
+                        if (mapped == null) insertRef = false
                         overrides["targetId"] = mapped
                         if (!r.isNull("branchLeafId")) overrides["branchLeafId"] = mapMsgRef(r.getString("branchLeafId"))
                     }
-                    sdb.insert(TABLE_REFS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(r, overrides))
+                    if (insertRef) sdb.insert(TABLE_REFS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(r, overrides))
                 }
                 for (ck in ckMetas) {
                     val cidNew = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[ck.getString("conversationId")] ?: continue) else ck.getString("conversationId")
                     val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
                     val newRoot = mapMsgRef(ck.getString("rootMessageId"))
+                    if (newRoot != null) {
                     overrides["rootMessageId"] = newRoot
                     if (!ck.isNull("sourceLeafId")) overrides["sourceLeafId"] = mapMsgRef(ck.getString("sourceLeafId"))
                     if (mode == RestoreMode.INDEPENDENT_COPY) {
@@ -1320,7 +1323,8 @@ class DalyokoBackupEngine(
                             val out = JSONArray()
                             for (i in 0 until arr.length()) {
                                 val oldId = arr.getString(i)
-                                out.put(attIdMap[oldId] ?: oldId)
+                                val mappedAtt = attIdMap[oldId] ?: if (mode == RestoreMode.INDEPENDENT_COPY) null else oldId
+                                if (mappedAtt != null) out.put(mappedAtt)
                             }
                             out.toString()
                         }.getOrDefault(rawSel)
@@ -1337,13 +1341,16 @@ class DalyokoBackupEngine(
                                     val out = JSONArray()
                                     for (j in 0 until idsArr.length()) {
                                         val oldId = idsArr.getString(j)
-                                        out.put(mapMsgRef(oldId))
+                                        val mappedMid = mapMsgRef(oldId)
+                                        if (mappedMid != null) out.put(mappedMid)
                                     }
                                     obj.put("sourceMessageIds", out)
                                 }
                                 if (obj.has("sourceBranchLeafId") && !obj.isNull("sourceBranchLeafId")) {
                                     val oldLeaf = obj.optString("sourceBranchLeafId", "")
-                                    if (oldLeaf.isNotBlank()) obj.put("sourceBranchLeafId", msgIdMap[oldLeaf] ?: JSONObject.NULL)
+                                    if (oldLeaf.isNotBlank()) {
+                                        obj.put("sourceBranchLeafId", msgIdMap[oldLeaf] ?: if (mode == RestoreMode.INDEPENDENT_COPY) JSONObject.NULL else oldLeaf)
+                                    }
                                 }
                             }
                             arr.toString()
@@ -1351,6 +1358,7 @@ class DalyokoBackupEngine(
                         overrides["summaryItemsJson"] = mappedItems
                     }
                     sdb.insert(TABLE_CK_META, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(ck, overrides))
+                    }
                 }
 
                 // A02 trial lineage optional tables: remap conversation, group, branch and node IDs.

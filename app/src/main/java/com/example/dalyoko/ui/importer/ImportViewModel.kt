@@ -34,6 +34,7 @@ data class ImportUiState(
     val selectedSourceIds: Set<String> = emptySet(),
     val query: String = "",
     val duplicatePolicy: ImportDuplicatePolicy = ImportDuplicatePolicy.SKIP,
+    val sessionActions: Map<String, com.example.dalyoko.data.importer.ImportSessionAction> = emptyMap(),
     val progress: ImportProgress? = null,
     val result: ImportSummary? = null,
     val errorMessage: String? = null,
@@ -55,6 +56,7 @@ class ImportViewModel(private val container: AppContainer) : ViewModel() {
                 preview = null,
                 selectedSourceIds = emptySet(),
                 query = "",
+                sessionActions = emptyMap(),
                 progress = null,
                 result = null,
                 errorMessage = null,
@@ -136,6 +138,15 @@ class ImportViewModel(private val container: AppContainer) : ViewModel() {
         _state.update { it.copy(duplicatePolicy = policy) }
     }
 
+    fun setSessionAction(sourceId: String, action: com.example.dalyoko.data.importer.ImportSessionAction?) {
+        if (_state.value.phase == ImportUiPhase.IMPORTING) return
+        _state.update { state ->
+            val next = state.sessionActions.toMutableMap()
+            if (action == null) next.remove(sourceId) else next[sourceId] = action
+            state.copy(sessionActions = next)
+        }
+    }
+
     fun startImport() {
         val snapshot = _state.value
         if (snapshot.phase != ImportUiPhase.READY) return
@@ -164,6 +175,7 @@ class ImportViewModel(private val container: AppContainer) : ViewModel() {
                     uri = uri,
                     selectedSourceIds = chosen,
                     duplicatePolicy = policy,
+                    sessionActions = snapshot.sessionActions,
                     onProgress = { progress ->
                         _state.update { current ->
                             if (current.phase == ImportUiPhase.IMPORTING) {

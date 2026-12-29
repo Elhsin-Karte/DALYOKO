@@ -873,7 +873,12 @@ private fun ToolResultRow(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (isTool) "工具结果" else "消息",
+                        text = when {
+                            isTool -> "工具结果"
+                            message.source == MessageRoles.SOURCE_IMPORT_UNKNOWN_ROLE -> "归档消息（未知来源角色，不发送给模型）"
+                            message.role == MessageRoles.SYSTEM -> "系统消息"
+                            else -> "消息"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         modifier = Modifier.weight(1f),
                     )

@@ -432,7 +432,7 @@ internal data class ChatTreeNode(
  * and tool results are process steps; the complete answer after them is selectable.
  */
 internal fun MessageEntity.isSelectableNode(): Boolean =
-    role != MessageRoles.TOOL && toolCallsJson == null
+    (role == MessageRoles.USER || role == MessageRoles.ASSISTANT) && toolCallsJson == null
 
 /**
  * Read-only view over the whole message tree. Ordering is stable: siblings are sorted by
@@ -620,6 +620,7 @@ internal fun roleLabel(role: String): String = when (role) {
     MessageRoles.USER -> "用户"
     MessageRoles.ASSISTANT -> "DALЁKO"
     MessageRoles.TOOL -> "工具"
+    MessageRoles.SYSTEM -> "系统"
     else -> role
 }
 
@@ -627,6 +628,7 @@ internal fun roleAliases(role: String): List<String> = when (role) {
     MessageRoles.USER -> listOf("用户", "user", "提问")
     MessageRoles.ASSISTANT -> listOf("助手", "assistant", "dalёko", "daleko", "回答")
     MessageRoles.TOOL -> listOf("工具", "tool")
+    MessageRoles.SYSTEM -> listOf("系统", "system", "归档")
     else -> listOf(role)
 }
 

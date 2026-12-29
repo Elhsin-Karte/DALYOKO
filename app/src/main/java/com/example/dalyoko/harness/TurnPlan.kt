@@ -40,15 +40,21 @@ data class TurnPlan(
     val expectedDemoMode: Boolean? = null,
     val preserveBrowserLeaf: Boolean = false,
     val permissionCeiling: AgentPermissionMode? = null,
+    val selectedAttachmentIds: Set<String>? = null,
 ) {
     val user get() = path.last()
-    val selected: List<MessageEntity> = historyLimit?.let { limit ->
+    val selected: List<MessageEntity> = (historyLimit?.let { limit ->
         val tail = path.takeLast(limit)
         tail.dropWhile { it.role != MessageRoles.USER }
-    } ?: path
+    } ?: path).filter { it.source != MessageRoles.SOURCE_IMPORT_UNKNOWN_ROLE }
     val selectedFiles = if (includeFiles) {
         val ids = selected.filter { it.role == MessageRoles.USER }.mapTo(hashSetOf()) { it.id }
-        files.filter { it.messageId in ids && !it.localPath.isNullOrEmpty() }
+        files.filter {
+            !it.localPath.isNullOrEmpty() && (
+                it.messageId in ids ||
+                    (selectedAttachmentIds != null && it.id in selectedAttachmentIds && it.conversationId == conversationId)
+                )
+        }
     } else emptyList()
     val actualModel = if (providerProfileId == DEEPSEEK_PROFILE_ID && selectedFiles.any { it.isImage }) "deepseek-flash" else preferredModel
     val charCount = selected.sumOf { it.content.length.toLong() + if (taskMode && it.toolCallsJson != null) (it.reasoningContent?.length ?: 0) else 0 }
@@ -165,16 +171,46 @@ internal suspend fun stageAttachment(context: Context, uri: Uri): AttachmentEnti
     }
 }
 
+internal suspend fun TurnPlan.withCheckpointAttachmentSelection(
+    db: AppDatabase,
+    allowedAttachmentIds: Set<String>? = null,
+): TurnPlan {
+    val root = path.firstOrNull { it.conversationId == conversationId && it.parentId == null }
+        ?: path.firstOrNull { it.conversationId == conversationId }
+        ?: return this
+    val meta = db.contextCheckpointMetaDao().getByRootMessageId(root.id) ?: return this
+    if (meta.conversationId != conversationId) return this
+    val ids = runCatching {
+        Json.parseToJsonElement(meta.selectedAttachmentIdsJson).jsonArray
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+            .toSet()
+    }.getOrDefault(emptySet())
+    val effectiveIds = if (allowedAttachmentIds != null) ids.intersect(allowedAttachmentIds) else ids
+    val extra = if (effectiveIds.isEmpty()) {
+        emptyList()
+    } else {
+        db.attachmentDao().getByConversation(conversationId).filter { it.id in effectiveIds && !it.localPath.isNullOrEmpty() }
+    }
+    return copy(
+        files = (files + extra).distinctBy { it.id },
+        selectedAttachmentIds = effectiveIds,
+    )
+}
+
 internal suspend fun TurnPlan.toRequestMessages(
     canReuseRemoteFileId: (AttachmentEntity) -> Boolean = { it.remoteFileId != null },
     upload: suspend (AttachmentEntity, File) -> String,
 ): List<AgentMessage> {
     require(!tooLarge) { "本次内容过长，请缩短发送范围" }
     val byMessage = selectedFiles.groupBy { it.messageId }
+    val selectedIds = selected.mapTo(hashSetOf()) { it.id }
+    val orphanParts = byMessage.filterKeys { it !in selectedIds }.values.flatten()
+    val anchorUserId = selected.lastOrNull { it.role == MessageRoles.USER }?.id ?: user.id
     val result = mutableListOf<AgentMessage>()
     var bytesLeft = TurnPlan.MAX_IMAGES
     for (entity in selected) {
         currentCoroutineContext().ensureActive()
+        if (entity.source == MessageRoles.SOURCE_IMPORT_UNKNOWN_ROLE) continue
         if (!taskMode && (entity.role == MessageRoles.TOOL || entity.toolCallsJson != null)) continue
         val strictToolCalls = if (entity.toolCallsJson.isNullOrBlank()) null else try {
             decodeToolCallsStrict(entity.toolCallsJson)
@@ -183,7 +219,7 @@ internal suspend fun TurnPlan.toRequestMessages(
         } catch (e: Exception) {
             throw IllegalArgumentException("历史消息中的工具调用记录损坏（消息 ${entity.id.take(8)}），已停止发送以防丢失工具调用或工具结果上下文", e)
         }
-        val parts = byMessage[entity.id].orEmpty()
+        val parts = byMessage[entity.id].orEmpty() + (if (entity.id == anchorUserId) orphanParts else emptyList())
         if (parts.isEmpty() && entity.content.isBlank() && entity.toolCallsJson == null && entity.role != MessageRoles.TOOL) continue
         val blocks = if (parts.isEmpty()) null else buildJsonArray {
             if (entity.content.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", entity.content) })
@@ -226,7 +262,7 @@ internal suspend fun TurnPlan.toRequestMessages(
         )
     }
     val paired = result.withStrictToolPairing()
-    require(paired.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true)) { "当前问题没有可发送的文字或附件" }
+    require(paired.lastOrNull()?.role == AgentRole.USER && (user.content.isNotBlank() || byMessage[user.id]?.isNotEmpty() == true || orphanParts.isNotEmpty())) { "当前问题没有可发送的文字或附件" }
     return paired
 }
 

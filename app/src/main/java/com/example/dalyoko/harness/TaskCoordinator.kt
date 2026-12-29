@@ -208,6 +208,7 @@ class TaskCoordinator(
         val root = plan.path.firstOrNull() ?: return null
         val meta = db.contextCheckpointMetaDao().getByRootMessageId(root.id) ?: return null
         if (meta.conversationId != root.conversationId) return emptySet()
+        if (meta.selectedToolGroupsJson.trim() == ContextToolGroups.UNRESTRICTED_SENTINEL_JSON) return null
         return when (val parsed = ScheduledTaskPayloadCodec.parseToolScope(meta.selectedToolGroupsJson)) {
             is ToolScope.Restricted -> parsed.names
             // Unlike scheduled task payloads, an empty checkpoint selection means no tools.

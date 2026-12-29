@@ -137,6 +137,7 @@ private fun roleLabel(role: String): String = when (role) {
     MessageRoles.USER -> "用户"
     MessageRoles.ASSISTANT -> "助手"
     MessageRoles.TOOL -> "工具"
+    MessageRoles.SYSTEM -> "系统"
     else -> role
 }
 

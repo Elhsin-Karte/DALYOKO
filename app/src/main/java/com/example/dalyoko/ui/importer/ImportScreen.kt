@@ -164,6 +164,7 @@ fun ImportScreen(
                     onQueryChange = viewModel::setQuery,
                     onPolicyChange = viewModel::setDuplicatePolicy,
                     onOpenConversation = onOpenConversation,
+                    onSessionActionChange = viewModel::setSessionAction,
                 )
             }
         }
@@ -377,6 +378,7 @@ private fun ImportReadyContent(
     onQueryChange: (String) -> Unit,
     onPolicyChange: (ImportDuplicatePolicy) -> Unit,
     onOpenConversation: (String) -> Unit,
+    onSessionActionChange: (String, com.example.dalyoko.data.importer.ImportSessionAction?) -> Unit = { _, _ -> },
 ) {
     val preview = state.preview ?: return
     val validSessions = remember(preview) { preview.sessions.filter { it.error == null } }
@@ -456,6 +458,8 @@ private fun ImportReadyContent(
                     selected = session.sourceId in state.selectedSourceIds,
                     importing = importing,
                     onToggle = { onToggle(session.sourceId) },
+                    action = state.sessionActions[session.sourceId],
+                    onActionChange = { act -> onSessionActionChange(session.sourceId, act) },
                 )
             }
         }
@@ -914,6 +918,8 @@ private fun SessionCard(
     selected: Boolean,
     importing: Boolean,
     onToggle: () -> Unit,
+    action: com.example.dalyoko.data.importer.ImportSessionAction? = null,
+    onActionChange: (com.example.dalyoko.data.importer.ImportSessionAction?) -> Unit = {},
 ) {
     val isError = session.error != null
     val selectable = !isError && !importing
@@ -995,6 +1001,34 @@ private fun SessionCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (session.issueCount > 0 || session.issues.isNotEmpty()) {
+                        val issueLines = session.issues
+                        Text(
+                            text = "结构检查提示（${session.issueCount.coerceAtLeast(issueLines.size)} 项）：" + issueLines.take(3).joinToString("；"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        if (!importing) {
+                            Text("该会话处理方式：", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                androidx.compose.material3.FilterChip(
+                                    selected = action == com.example.dalyoko.data.importer.ImportSessionAction.IMPORT_COPY,
+                                    onClick = { onActionChange(if (action == com.example.dalyoko.data.importer.ImportSessionAction.IMPORT_COPY) null else com.example.dalyoko.data.importer.ImportSessionAction.IMPORT_COPY) },
+                                    label = { Text("副本导入", style = MaterialTheme.typography.labelSmall) },
+                                )
+                                androidx.compose.material3.FilterChip(
+                                    selected = action == com.example.dalyoko.data.importer.ImportSessionAction.REPAIR_TO_ROOT,
+                                    onClick = { onActionChange(if (action == com.example.dalyoko.data.importer.ImportSessionAction.REPAIR_TO_ROOT) null else com.example.dalyoko.data.importer.ImportSessionAction.REPAIR_TO_ROOT) },
+                                    label = { Text("断链修复", style = MaterialTheme.typography.labelSmall) },
+                                )
+                                androidx.compose.material3.FilterChip(
+                                    selected = action == com.example.dalyoko.data.importer.ImportSessionAction.SKIP,
+                                    onClick = { onActionChange(if (action == com.example.dalyoko.data.importer.ImportSessionAction.SKIP) null else com.example.dalyoko.data.importer.ImportSessionAction.SKIP) },
+                                    label = { Text("跳过", style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {

@@ -31,6 +31,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -71,6 +73,18 @@ data class ImportLimits(
     val maxTotalAttachmentBytes: Long = 512L * 1024 * 1024,
 )
 
+/** Per-session choice for damaged or partially damaged DeepSeek export sessions. */
+enum class ImportSessionAction {
+    /** Import as an independent copy without rewriting message parent links. */
+    IMPORT_COPY,
+
+    /** Import and repair missing-parent / cycle / self-parent edges to root with warning notes. */
+    REPAIR_TO_ROOT,
+
+    /** Skip this session. */
+    SKIP,
+}
+
 /**
  * One conversation listed in the package index, with the counters the selection UI needs.
  * [attachmentCount] counts file references, while [imageCount] and [distinctAttachmentFiles]
@@ -89,6 +103,8 @@ data class ImportSessionPreview(
     val updatedAt: Long? = null,
     /** Non-null when this entry cannot be imported; such rows are not selectable. */
     val error: String? = null,
+    val issues: List<String> = emptyList(),
+    val issueCount: Int = 0,
 )
 
 /** Result of reading a package index without writing to the database. */
@@ -221,12 +237,13 @@ class DeepSeekExportImporter(
         uri: Uri,
         selectedSourceIds: Set<String>,
         duplicatePolicy: ImportDuplicatePolicy = ImportDuplicatePolicy.SKIP,
+        sessionActions: Map<String, ImportSessionAction> = emptyMap(),
         onProgress: (ImportProgress) -> Unit = {},
     ): ImportSummary = withZipFromUri(uri) { zip ->
         if (selectedSourceIds.isEmpty()) {
             return@withZipFromUri ImportSummary(0, 0, 0, 0)
         }
-        importSelectedSessions(zip, selectedSourceIds, duplicatePolicy, onProgress)
+        importSelectedSessions(zip, selectedSourceIds, duplicatePolicy, sessionActions, onProgress)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -368,10 +385,12 @@ class DeepSeekExportImporter(
                 val title = resolveTitle(dto, indexEntry)
                 val messageDtos = dto.messages.orEmpty()
                 val stats = sessionStats(zip, dto)
+                val structure = analyzeSessionStructure(dto)
                 val error = when {
                     dto.id.isBlank() -> "会话 id 为空"
                     !seenSourceIds.add(dto.id) -> "导出包内存在重复的会话 id"
                     messageDtos.none { it.id != null } -> "会话没有可导入的消息"
+                    structure.hasDuplicateMessageIds -> "会话内存在重复的消息 ID（${structure.duplicateMessageIds.size} 个），禁止静默覆盖"
                     stats.oversizedAttachment -> {
                         "包含超过单文件大小上限（${formatBytes(limits.maxAttachmentBytes)}）的附件"
                     }
@@ -390,6 +409,8 @@ class DeepSeekExportImporter(
                     currentLeafSourceId = resolveCurrentLeafSourceId(dto),
                     updatedAt = updatedAt,
                     error = error,
+                    issues = structure.issues,
+                    issueCount = structure.issues.size,
                 )
             } catch (failure: DeepSeekExportException) {
                 ImportSessionPreview(
@@ -404,6 +425,8 @@ class DeepSeekExportImporter(
                     currentLeafSourceId = null,
                     updatedAt = null,
                     error = failure.message ?: "无法解析会话文件",
+                    issues = listOf(failure.message ?: "无法解析会话文件"),
+                    issueCount = 1,
                 )
             }
         }.sortedWith(
@@ -413,6 +436,97 @@ class DeepSeekExportImporter(
         return ImportPreview(
             exportFormatVersion = bundle.exportFormatVersion,
             sessions = sessions,
+        )
+    }
+
+    private data class SessionStructureAnalysis(
+        val issues: List<String>,
+        val hasDuplicateMessageIds: Boolean,
+        val duplicateMessageIds: Set<Long>,
+        val cutParentMessageIds: Set<Long>,
+    )
+
+    /** Pure message-tree & fragment integrity analysis shared by preview and selected import. */
+    private fun analyzeSessionStructure(dto: ExportConversationDto): SessionStructureAnalysis {
+        val messageDtos = dto.messages.orEmpty()
+        val idList = messageDtos.mapNotNull { it.id }
+        val idSet = idList.toSet()
+        val dupIds = idList.groupingBy { it }.eachCount().filterValues { it > 1 }.keys.sorted()
+        val issues = ArrayList<String>()
+        val cutParents = LinkedHashSet<Long>()
+
+        if (dupIds.isNotEmpty()) {
+            issues += "重复消息 ID：${dupIds.take(5).joinToString("、")}（共 ${dupIds.size} 个，禁止静默覆盖）"
+        }
+        val missingParentCount = messageDtos.count { m ->
+            val p = m.parentId
+            m.id != null && p != null && p !in idSet
+        }
+        if (missingParentCount > 0) {
+            issues += "缺失父节点：$missingParentCount 条消息的原父节点不在会话内（默认留作断点，修复模式将置为根并记录警告）"
+            messageDtos.forEach { m -> if (m.id != null && m.parentId != null && m.parentId !in idSet) cutParents.add(m.id) }
+        }
+        val selfParentIds = messageDtos.mapNotNull { m -> m.id?.takeIf { m.parentId == it } }.distinct()
+        if (selfParentIds.isNotEmpty()) {
+            issues += "自引用父节点：${selfParentIds.size} 条消息 parent_id 指向自身"
+            cutParents.addAll(selfParentIds)
+        }
+
+        val parentMap = HashMap<Long, Long>()
+        for (m in messageDtos) {
+            val mid = m.id ?: continue
+            val p = m.parentId ?: continue
+            if (p in idSet && p != mid) parentMap.putIfAbsent(mid, p)
+        }
+        val color = HashMap<Long, Int>()
+        val cycleNodes = LinkedHashSet<Long>()
+        for (start in parentMap.keys) {
+            if (color.getOrDefault(start, 0) != 0) continue
+            val chain = ArrayList<Long>()
+            var cur: Long? = start
+            while (cur != null && color.getOrDefault(cur, 0) == 0) {
+                color[cur] = 1
+                chain += cur
+                cur = parentMap[cur]
+            }
+            if (cur != null && color[cur] == 1) {
+                val idx = chain.indexOf(cur)
+                if (idx >= 0) cycleNodes.addAll(chain.subList(idx, chain.size))
+            }
+            for (id in chain) color[id] = 2
+        }
+        if (cycleNodes.isNotEmpty()) {
+            issues += "环形父链：${cycleNodes.size} 条消息处于父节点循环中（修复模式将把循环边断开为根）"
+            cutParents.addAll(cycleNodes)
+        }
+        if (dto.currentMessageId != null && dto.currentMessageId !in idSet) {
+            issues += "非法当前叶节点：current_message_id=${dto.currentMessageId} 不在消息列表中（导入时将回退到有效叶节点）"
+        }
+        val unlinkedAttMessages = messageDtos.count { m ->
+            m.id == null && extractAttachmentRefs(m.fragments.orEmpty().mapNotNull { f -> f as? JsonObject }, dto.id).isNotEmpty()
+        }
+        if (unlinkedAttMessages > 0) {
+            issues += "无法关联的附件：$unlinkedAttMessages 条无 ID 消息上的附件引用无法挂接"
+        }
+        val unknownRoles = messageDtos.map { it.role.trim() }
+            .filter { r -> val u = r.uppercase(Locale.ROOT); u != "USER" && u != "ASSISTANT" && u != "SYSTEM" }
+            .distinct()
+        if (unknownRoles.isNotEmpty()) {
+            val shown = unknownRoles.take(5).joinToString("、") { if (it.isBlank()) "(空角色)" else it }
+            issues += "未识别角色：$shown（将作为归档系统消息保留原文与 SOURCE_ROLE 片段，不发送给模型）"
+        }
+        val knownFragmentTypes = setOf("REQUEST", "RESPONSE", "THINK", "FILE", "SOURCE_ROLE", "IMPORT_REPAIR_NOTE")
+        val unknownFragmentTypes = messageDtos.flatMap { m ->
+            m.fragments.orEmpty().mapNotNull { f -> (f as? JsonObject)?.text("type") }
+        }.distinct().filter { it !in knownFragmentTypes }
+        if (unknownFragmentTypes.isNotEmpty()) {
+            issues += "未识别片段类型：${unknownFragmentTypes.take(5).joinToString("、")}（原始片段保留于 fragmentsJson）"
+        }
+        return SessionStructureAnalysis(
+            issues = issues,
+            hasDuplicateMessageIds = dupIds.isNotEmpty(),
+            duplicateMessageIds = dupIds.toSet(),
+            cutParentMessageIds = cutParents,
         )
     }
 
@@ -507,6 +621,9 @@ class DeepSeekExportImporter(
                 skipped++
                 continue
             }
+            if (analyzeSessionStructure(dto).hasDuplicateMessageIds) {
+                throw DeepSeekExportException("会话 ${dto.id} 存在重复消息 ID，拒绝静默覆盖导入")
+            }
 
             val outcome = importOne(
                 zip = zip,
@@ -549,12 +666,14 @@ class DeepSeekExportImporter(
         val indexEntry: IndexEntryDto?,
         val title: String,
         val updatedAt: Long,
+        val structure: SessionStructureAnalysis,
     )
 
     private suspend fun importSelectedSessions(
         zip: ZipFile,
         selectedSourceIds: Set<String>,
         duplicatePolicy: ImportDuplicatePolicy,
+        sessionActions: Map<String, ImportSessionAction>,
         onProgress: (ImportProgress) -> Unit,
     ): ImportSummary {
         val bundle = readExport(zip)
@@ -587,6 +706,7 @@ class DeepSeekExportImporter(
                 indexEntry = indexEntry,
                 title = resolveTitle(dto, indexEntry),
                 updatedAt = updatedAt,
+                structure = analyzeSessionStructure(dto),
             )
         }
         candidates.sortWith(
@@ -610,6 +730,7 @@ class DeepSeekExportImporter(
             onProgress(
                 ImportProgress(current = index, total = total, sessionTitle = candidate.title),
             )
+            val explicitAction = sessionActions[dto.id]
             val firstOccurrence = processedSourceIds.add(dto.id)
             when {
                 !firstOccurrence -> {
@@ -618,6 +739,93 @@ class DeepSeekExportImporter(
                         title = candidate.title,
                         message = "导出包内存在重复的会话 id，已跳过",
                     )
+                }
+
+                candidate.structure.hasDuplicateMessageIds -> {
+                    failures += ImportFailure(
+                        sourceId = dto.id,
+                        title = candidate.title,
+                        message = "会话内存在重复的消息 ID（${candidate.structure.duplicateMessageIds.size} 个），已拒绝导入以避免静默覆盖",
+                    )
+                }
+
+                explicitAction == ImportSessionAction.SKIP -> {
+                    skipped++
+                }
+
+                explicitAction == ImportSessionAction.IMPORT_COPY -> {
+                    try {
+                        val targetConversationId = generateCopyId(dto.id)
+                        val outcome = importOne(
+                            zip = zip,
+                            dto = dto,
+                            indexEntry = candidate.indexEntry,
+                            targetConversationId = targetConversationId,
+                            sourceConversationId = dto.id,
+                            copy = true,
+                            defaultModel = defaultModel,
+                            now = now,
+                            budget = budget,
+                        )
+                        conversations++
+                        messages += outcome.messageCount
+                        attachments += outcome.attachmentCount
+                        copied++
+                        imported += ImportedConversation(
+                            conversationId = outcome.conversationId,
+                            sourceId = dto.id,
+                            title = outcome.title,
+                            copied = true,
+                            messageCount = outcome.messageCount,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        failures += ImportFailure(
+                            sourceId = dto.id,
+                            title = candidate.title,
+                            message = "导入失败：${failure.describe()}",
+                        )
+                    }
+                }
+
+                explicitAction == ImportSessionAction.REPAIR_TO_ROOT -> {
+                    try {
+                        val existingTargets = findExistingTargets(dto.id)
+                        val targetConversationId = if (existingTargets.isEmpty()) dto.id else generateCopyId(dto.id)
+                        val isCopy = existingTargets.isNotEmpty()
+                        val outcome = importOne(
+                            zip = zip,
+                            dto = dto,
+                            indexEntry = candidate.indexEntry,
+                            targetConversationId = targetConversationId,
+                            sourceConversationId = dto.id,
+                            copy = isCopy,
+                            defaultModel = defaultModel,
+                            now = now,
+                            budget = budget,
+                            repairTree = true,
+                        )
+                        conversations++
+                        messages += outcome.messageCount
+                        attachments += outcome.attachmentCount
+                        if (isCopy) copied++
+                        imported += ImportedConversation(
+                            conversationId = outcome.conversationId,
+                            sourceId = dto.id,
+                            title = outcome.title,
+                            copied = isCopy,
+                            messageCount = outcome.messageCount,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        failures += ImportFailure(
+                            sourceId = dto.id,
+                            title = candidate.title,
+                            message = "导入失败：${failure.describe()}",
+                        )
+                    }
                 }
 
                 dto.id.isBlank() || dto.messages.orEmpty().none { it.id != null } -> {
@@ -962,6 +1170,7 @@ class DeepSeekExportImporter(
         defaultModel: String,
         now: Long,
         budget: AttachmentWriteBudget,
+        repairTree: Boolean = false,
     ): ImportedOne {
         val fileStore = AttachmentFileStore(
             zip = zip,
@@ -971,6 +1180,7 @@ class DeepSeekExportImporter(
         )
         try {
             val messageDtos = dto.messages.orEmpty()
+            val structure = analyzeSessionStructure(dto)
             val targetIdBySource = messageDtos.asSequence()
                 .mapNotNull { message -> message.id?.let { it to targetMessageId(targetConversationId, it) } }
                 .toMap()
@@ -987,33 +1197,57 @@ class DeepSeekExportImporter(
 
             messageDtos.forEachIndexed { messageIndex, messageDto ->
                 val oldId = messageDto.id ?: return@forEachIndexed
+                if (oldId in structure.duplicateMessageIds) {
+                    throw IllegalArgumentException("会话内存在重复的消息 ID $oldId，拒绝静默覆盖")
+                }
                 val newMessageId = targetIdBySource.getValue(oldId)
-                val role = if (messageDto.role.equals("USER", ignoreCase = true)) {
-                    MessageRoles.USER
-                } else {
-                    MessageRoles.ASSISTANT
+                val normRole = messageDto.role.trim().uppercase(Locale.ROOT)
+                val unknownRole = normRole != "USER" && normRole != "ASSISTANT" && normRole != "SYSTEM"
+                val role = when {
+                    normRole == "USER" -> MessageRoles.USER
+                    normRole == "SYSTEM" || unknownRole -> MessageRoles.SYSTEM
+                    else -> MessageRoles.ASSISTANT
                 }
                 val fragments = messageDto.fragments.orEmpty()
                 val fragmentObjects = fragments.mapNotNull { it as? JsonObject }
                 val requestText = fragmentContent(fragmentObjects, "REQUEST")
                 val responseText = fragmentContent(fragmentObjects, "RESPONSE")
                 val thinkText = fragmentContent(fragmentObjects, "THINK")
-                val content = when (role) {
-                    MessageRoles.USER -> requestText.ifBlank { responseText }
-                    else -> responseText.ifBlank { requestText }
+                val content = when {
+                    normRole == "USER" -> requestText.ifBlank { responseText }
+                    normRole == "ASSISTANT" -> responseText.ifBlank { requestText }
+                    else -> messageDto.content.orEmpty().ifBlank { responseText.ifBlank { requestText } }
                 }.ifBlank { messageDto.content.orEmpty() }
                 val messageTime = parseTimestamp(messageDto.insertedAt)
                     ?: (fallbackMessageTime + messageIndex)
+                val extraFragments = ArrayList<JsonElement>()
+                if (unknownRole) {
+                    extraFragments += buildJsonObject {
+                        put("type", JsonPrimitive("SOURCE_ROLE"))
+                        put("content", JsonPrimitive(messageDto.role))
+                    }
+                }
+                val origParent = messageDto.parentId
+                val mappedParent = origParent?.let { targetIdBySource[it] }
+                val finalParent: String? = if (repairTree && oldId in structure.cutParentMessageIds) {
+                    extraFragments += buildJsonObject {
+                        put("type", JsonPrimitive("IMPORT_REPAIR_NOTE"))
+                        put("content", JsonPrimitive("原父节点 ${origParent ?: "未知"} 缺失、自引用或处于父链环中，已修复为根节点"))
+                    }
+                    null
+                } else {
+                    mappedParent
+                }
 
                 importedMessages += MessageEntity(
                     id = newMessageId,
                     conversationId = targetConversationId,
-                    parentId = messageDto.parentId?.let { targetIdBySource[it] },
+                    parentId = finalParent,
                     role = role,
                     content = content,
                     reasoningContent = thinkText.takeIf { it.isNotBlank() },
-                    fragmentsJson = JsonArray(fragments).toString(),
-                    source = "IMPORT",
+                    fragmentsJson = JsonArray(fragments + extraFragments).toString(),
+                    source = if (unknownRole) MessageRoles.SOURCE_IMPORT_UNKNOWN_ROLE else "IMPORT",
                     status = "COMPLETED",
                     provider = "deepseek",
                     createdAt = messageTime,

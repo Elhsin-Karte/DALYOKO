@@ -85,7 +85,7 @@ class V832DiagnosticApprovalAndSettingsUiInstrumentedTest {
             )
 
             val report = collectDiagnosticReport(context, db)
-            assertTrue(report.contains("8.3.2"))
+            assertTrue(report.contains("8.6.0"))
             assertTrue("报告应含数据库版本行", report.contains("数据库版本") || report.contains("Database"))
             assertTrue(report.contains("可用存储") && report.contains("HTTP_401") && report.contains("内存") && report.contains("备份"))
             for (secret in listOf("ENC_CHAT_CANARY_9911", "sk-canary-diag-77777", "bearer-canary-888", "query-canary-123", "私人秘密文件", "CANARY_TITLE_55")) {

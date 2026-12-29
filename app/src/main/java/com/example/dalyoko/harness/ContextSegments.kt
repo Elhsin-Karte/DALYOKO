@@ -61,6 +61,7 @@ fun extractKeywords(text: String, limit: Int = 24): Set<String> {
 private fun roleLabel(m: MessageEntity): String = when (m.role) {
     MessageRoles.USER -> "【用户】"
     MessageRoles.ASSISTANT -> if (m.toolCallsJson.isNullOrBlank()) "【助手】" else "【助手·工具调用】"
+    MessageRoles.SYSTEM -> "【系统】"
     else -> "【工具结果】"
 }
 

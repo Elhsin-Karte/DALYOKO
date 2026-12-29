@@ -50,8 +50,8 @@ android {
         } else "com.example.dalyoko"
         minSdk = 26
         targetSdk = 37
-        versionCode = 80302
-        versionName = "8.3.2"
+        versionCode = 80600
+        versionName = "8.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
         buildConfigField("String", "GIT_SHA", "\"${buildInfoGitShortSha()}\"")

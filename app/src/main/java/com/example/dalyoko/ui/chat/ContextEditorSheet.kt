@@ -60,7 +60,26 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
     var pinInput by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<ContextPreview?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var showAllAtts by remember { mutableStateOf(false) }
+    var peekState by remember { mutableStateOf<Triple<String, String?, List<MessageEntity>>?>(null) }
+    var peekLoadingId by remember { mutableStateOf<String?>(null) }
+    var peekRequest by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var sourceListItem by remember { mutableStateOf<SummarySourceItem?>(null) }
     val previewTick by vm.contextPreviewTick.collectAsState()
+
+    LaunchedEffect(Unit) { vm.loadContextEditorDefaults() }
+
+    LaunchedEffect(peekRequest) {
+        val req = peekRequest ?: return@LaunchedEffect
+        peekLoadingId = req.first
+        val ctx = vm.loadSourcePeek(req.first, req.second)
+        peekLoadingId = null
+        if (ctx.isEmpty()) notice = "未找到该原文消息（可能已删除）" else peekState = Triple(req.first, req.second, ctx)
+    }
+
+    fun openSourcePeek(messageId: String, branchLeafId: String?) {
+        peekRequest = messageId to branchLeafId
+    }
 
     LaunchedEffect(draft, previewTick, pins.size, refs.size) {
         preview = runCatching { vm.computeContextPreview() }.getOrNull()
@@ -116,7 +135,7 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                             Text(if (pin.sourceMessageId != null) "溯源消息：${pin.sourceMessageId.take(8)}" else "手动添加", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (pin.sourceMessageId != null) {
-                            TextButton(onClick = { vm.jumpToSourceMessage(pin.sourceMessageId!!, pin.sourceBranchLeafId); onClose() }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("原文", style = MaterialTheme.typography.labelSmall) }
+                            TextButton(onClick = { openSourcePeek(pin.sourceMessageId!!, pin.sourceBranchLeafId) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("原文", style = MaterialTheme.typography.labelSmall) }
                         }
                         TextButton(onClick = { vm.deletePin(pin.id) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("删", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
                     }
@@ -129,13 +148,33 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
 
-                Text("按需附件（仅勾选的附件 ID 进入本次上下文）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                Text("按需附件（仅勾选的附件 ID 进入后续模型请求与预算）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                 if (attachments.isEmpty()) Text("当前会话暂无附件", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                attachments.take(8).forEach { att ->
+                val sortedAtts = remember(attachments, draft.selectedAttachmentIds) {
+                    attachments.sortedWith(compareByDescending<com.example.dalyoko.data.local.AttachmentEntity> { it.id in draft.selectedAttachmentIds }.thenBy { it.createdAt }.thenBy { it.id })
+                }
+                val shownAtts = if (showAllAtts) sortedAtts else sortedAtts.take(20)
+                shownAtts.forEach { att ->
                     val checked = att.id in draft.selectedAttachmentIds
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = checked, onCheckedChange = { vm.toggleAttachmentInEditor(att.id) })
-                        Text(att.fileName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val owner = all.firstOrNull { it.id == att.messageId }
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = checked, onCheckedChange = { vm.toggleAttachmentInEditor(att.id) })
+                            Column(Modifier.weight(1f)) {
+                                Text(att.fileName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val originText = if (owner != null) {
+                                    "来源消息 ${att.messageId.take(8)}（${owner.role}）：${owner.content.replace('\n', ' ').take(28)}"
+                                } else {
+                                    "来源消息 ${att.messageId.take(8)}（不在当前分支路径）"
+                                }
+                                Text("$originText · ${att.sizeBytes / 1024} KB", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                if (sortedAtts.size > 20) {
+                    TextButton(onClick = { showAllAtts = !showAllAtts }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(if (showAllAtts) "收起附件列表" else "展开全部 ${sortedAtts.size} 个附件", style = MaterialTheme.typography.labelSmall)
                     }
                 }
 
@@ -193,10 +232,7 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                         Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(item.label, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-                                TextButton(onClick = {
-                                    val first = item.sourceMessageIds.firstOrNull()
-                                    if (first != null) { vm.jumpToSourceMessage(first, item.sourceBranchLeafId); onClose() }
-                                }, enabled = item.sourceMessageIds.isNotEmpty(), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                TextButton(onClick = { sourceListItem = item }, enabled = item.sourceMessageIds.isNotEmpty(), contentPadding = PaddingValues(horizontal = 4.dp)) {
                                     Text("跳原文(${item.sourceMessageIds.size})", style = MaterialTheme.typography.labelSmall)
                                 }
                             }
@@ -219,6 +255,78 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
         },
         dismissButton = { TextButton(onClick = onClose) { Text("完成 / 关闭") } },
     )
+
+    sourceListItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { sourceListItem = null },
+            title = { Text("摘要来源列表（${item.sourceMessageIds.size} 条）", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("对应摘要句：", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelSmall)
+                    Text(item.text, style = MaterialTheme.typography.bodySmall)
+                    item.sourceMessageIds.forEachIndexed { idx, mid ->
+                        val msg = all.firstOrNull { it.id == mid }
+                        Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                            val roleName = when (msg?.role) {
+                                MessageRoles.USER -> "用户"
+                                MessageRoles.ASSISTANT -> "助手"
+                                MessageRoles.SYSTEM -> "系统"
+                                null -> "已删除"
+                                else -> msg?.role ?: "未知"
+                            }
+                            val dateStr = msg?.let { java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it.createdAt)) } ?: "-"
+                            Text("${idx + 1}. [$roleName] $dateStr · 分支 ${item.sourceBranchLeafId?.take(8) ?: "-"}", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.labelSmall)
+                            if (msg == null) {
+                                Text("已删除（原文已不存在，不可跳转）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            } else {
+                                Text(msg.content.replace('\n', ' ').take(60), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(onClick = { sourceListItem = null; openSourcePeek(msg.id, item.sourceBranchLeafId) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                        Text("查看原文", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    TextButton(onClick = { sourceListItem = null; vm.continueFromSourceMessage(msg.id, item.sourceBranchLeafId); onClose() }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                        Text("从这里继续", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { sourceListItem = null }) { Text("关闭") } },
+        )
+    }
+
+    peekState?.let { state ->
+        val (mid, leafId, ctxMsgs) = state
+        val targetMsg = ctxMsgs.firstOrNull { it.id == mid } ?: ctxMsgs.lastOrNull()
+        AlertDialog(
+            onDismissRequest = { peekState = null },
+            title = { Text("查看原文（只读，不改变续聊位置）", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("当前分支锚点保持不变；点击下方「从这里继续」才会显式切换分支。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    ctxMsgs.takeLast(12).forEach { m ->
+                        val highlight = m.id == mid
+                        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                            val rName = when (m.role) { MessageRoles.USER -> "用户"; MessageRoles.ASSISTANT -> "助手"; MessageRoles.SYSTEM -> "系统"; else -> m.role }
+                            Text("${if (highlight) "▶ " else ""}$rName · ${java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(m.createdAt))}", fontWeight = if (highlight) FontWeight.Bold else FontWeight.Medium, style = MaterialTheme.typography.labelSmall)
+                            Text(m.content.take(if (highlight) 600 else 120), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    peekState = null
+                    targetMsg?.let { vm.continueFromSourceMessage(it.id, leafId) }
+                    onClose()
+                }) { Text("从这里继续") }
+            },
+            dismissButton = { TextButton(onClick = { peekState = null }) { Text("关闭（不改位置）") } },
+        )
+    }
 }
 
 @Composable

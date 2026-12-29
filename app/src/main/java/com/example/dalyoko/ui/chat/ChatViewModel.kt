@@ -158,6 +158,7 @@ class ChatViewModel(
                             null, null, permissionMode.value, profile.id,
                         )
                         val scoped = (if (scopeLimit != null) rawPlan.copy(historyLimit = scopeLimit) else rawPlan)
+                            .withCheckpointAttachmentSelection(container.database)
                             .copy(budgetPoolKey = "task:user:${rawPlan.user.id}")
                         val (msgs, specs) = buildReadOnlyRequestProjection(container, scoped)
                         container.budgetGate.previewEstimate(
@@ -502,6 +503,7 @@ class ChatViewModel(
             val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
             val mode = permissionMode.value
             planTurn(id, chat, allRows, files, msg.content, emptyList(), model, thinking.value, mode != AgentPermissionMode.CHAT, null, msg.id, mode, activeProfile.value.id)
+                .withCheckpointAttachmentSelection(container.database)
                 .withTrialOriginContext(container.database)
                 .copy(expectedDemoMode = container.settingsStore.demoModeEnabled.first())
         }
@@ -589,7 +591,9 @@ class ChatViewModel(
                 drafts, model,
                 thinking.value, permissionMode.value != AgentPermissionMode.CHAT,
                 edit?.id, retry?.id, permissionMode.value,
-                providerProfileId = activeProfile.value.id).withTrialOriginContext(container.database)
+                providerProfileId = activeProfile.value.id)
+                .withCheckpointAttachmentSelection(container.database)
+                .withTrialOriginContext(container.database)
         }
         val scopeLimit = historyLimit ?: (if (edit == null && retry == null) previewScopeLimit.value else null)
         val finalPlan = (if (scopeLimit != null) plan.copy(historyLimit = scopeLimit) else plan)
@@ -765,6 +769,7 @@ class ChatViewModel(
         val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
         val mode = permissionMode.value
         val raw = planTurn(id, chat, allRows, files, continuationPrompt, emptyList(), model, thinking.value, mode != AgentPermissionMode.CHAT, null, null, mode, activeProfile.value.id)
+            .withCheckpointAttachmentSelection(container.database)
         val prevUserId = raw.path.dropLast(1).lastOrNull { it.role == MessageRoles.USER }?.id
         raw.copy(
             expectedDemoMode = container.settingsStore.demoModeEnabled.first(),
@@ -1040,6 +1045,7 @@ class ChatViewModel(
                         planTurn(id, chat, allRows, allFiles, text, files, model, thinking.value,
                             permissionMode.value != AgentPermissionMode.CHAT,
                             permissionMode = permissionMode.value, providerProfileId = activeProfile.value.id)
+                            .withCheckpointAttachmentSelection(container.database)
                             .withTrialOriginContext(container.database)
                     }
                     if (plan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
@@ -1161,12 +1167,18 @@ class ChatViewModel(
                 val nowMs = System.currentTimeMillis()
                 val recentUsers = ContextCompactor.selectRecentUserContents(branchPath)
                 val recentTurnEntries = selectSegmentsForSummary(branchPath, emptyList(), keepRecentTurns = 3).recentTurnEntries
+                val pinsSnapshot = withContext(Dispatchers.IO) { container.database.contextPinDao().getByConversation(id) }
+                val pinnedBlock = if (pinsSnapshot.isEmpty()) "" else buildString {
+                    append("\n\n<固定约束（跨压缩保留）>\n")
+                    pinsSnapshot.forEach { append("- ").append(it.text).append('\n') }
+                    append("</固定约束>")
+                }
                 val rootUser = MessageEntity(
                     id = UUID.randomUUID().toString(),
                     conversationId = id,
                     parentId = null,
                     role = MessageRoles.USER,
-                    content = ContextCompactor.checkpointUserContent(summary, branchPath.size, expectedLeaf, recentUsers, recentTurnEntries),
+                    content = ContextCompactor.checkpointUserContent(summary + pinnedBlock, branchPath.size, expectedLeaf, recentUsers, recentTurnEntries),
                     provider = profileId,
                     model = model,
                     createdAt = nowMs,
@@ -1184,11 +1196,39 @@ class ChatViewModel(
                     status = "COMPLETED",
                 )
                 withContext(Dispatchers.IO) {
+                    val priorMeta = branchPath.firstOrNull()?.let { root ->
+                        container.database.contextCheckpointMetaDao().getByRootMessageId(root.id)?.takeIf { it.conversationId == id }
+                    }
+                    val priorItems = priorMeta?.summaryItemsJson?.let { raw ->
+                        runCatching { v6Json.decodeFromString<List<SummarySourceItem>>(raw) }.getOrNull()
+                    }.orEmpty()
+                    val newItem = SummarySourceItem(
+                        label = "压缩摘要（前序 ${branchPath.size} 条）",
+                        text = summary.take(500),
+                        sourceMessageIds = branchPath.map { it.id },
+                        segmentKey = null,
+                        sourceBranchLeafId = expectedLeaf,
+                    )
+                    val mergedItems = (priorItems + newItem).distinctBy { it.label to it.text }.takeLast(60)
+                    val toolGroupsJson = priorMeta?.selectedToolGroupsJson
+                        ?: com.example.dalyoko.harness.ContextToolGroups.UNRESTRICTED_SENTINEL_JSON
+                    val attIdsJson = priorMeta?.selectedAttachmentIdsJson ?: "[]"
+                    val metaEntity = ContextCheckpointMetaEntity(
+                        id = rootUser.id, conversationId = id, sourceLeafId = expectedLeaf, rootMessageId = rootUser.id,
+                        summaryItemsJson = v6Json.encodeToString(mergedItems),
+                        selectedToolGroupsJson = toolGroupsJson,
+                        selectedAttachmentIdsJson = attIdsJson,
+                        recentTurns = priorMeta?.recentTurns ?: 3,
+                        v4InputTokens = branchPath.sumOf { it.content.length.toLong() } / 4L,
+                        v6InputTokens = rootUser.content.length.toLong() / 4L,
+                        createdAt = nowMs,
+                    )
                     container.database.withTransaction {
                         val current = repo.getConversation(id)
                         require(current?.currentLeafId == expectedLeaf) { "压缩期间分支已变化，未写入检查点，请重试" }
                         container.database.messageDao().insertAll(listOf(rootUser, ack))
                         container.database.conversationDao().updateLeaf(id, ack.id, nowMs + 1)
+                        container.database.contextCheckpointMetaDao().upsert(metaEntity)
                     }
                 }
                 uiMessage.emit("已压缩 ${branchPath.size} 条历史为新分支（旧分支完整保留在分支树中）")
@@ -1589,6 +1629,47 @@ class ChatViewModel(
                 withContext(Dispatchers.Main) { uiMessage.emit("已跳转定位到原文消息 ${messageId.take(8)}（非破坏切换分支锚点，可随时切回）") }
             }
         }
+    }
+
+    private var editorSeededBranchRootId: String? = null
+
+    suspend fun loadContextEditorDefaults() = withContext(Dispatchers.IO) {
+        container.recovered.await()
+        val chat = repo.getConversation(id)
+        val branchPath = reconstructPath(repo.getAllMessages(id), chat?.currentLeafId)
+        val root = branchPath.firstOrNull() ?: return@withContext
+        if (editorSeededBranchRootId == root.id) return@withContext
+        editorSeededBranchRootId = root.id
+        val meta = container.database.contextCheckpointMetaDao().getByRootMessageId(root.id)?.takeIf { it.conversationId == id } ?: return@withContext
+        val priorGroups = (ScheduledTaskPayloadCodec.parseToolScope(meta.selectedToolGroupsJson) as? ToolScope.Restricted)?.groupKeys
+        val priorAtts = runCatching {
+            val arr = Json.parseToJsonElement(meta.selectedAttachmentIdsJson) as? kotlinx.serialization.json.JsonArray
+            arr.orEmpty().mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.filter { it.isNotBlank() }.toSet()
+        }.getOrDefault(emptySet())
+        contextEditorDraft.value = contextEditorDraft.value.copy(
+            selectedToolGroups = priorGroups ?: ContextToolGroups.ALL.map { it.key }.toSet(),
+            selectedAttachmentIds = priorAtts,
+            recentTurns = meta.recentTurns.coerceIn(1, 12),
+        )
+    }
+
+    suspend fun loadSourcePeek(messageId: String, branchLeafId: String? = null): List<MessageEntity> = withContext(Dispatchers.IO) {
+        val rows = repo.getAllMessages(id)
+        val target = rows.firstOrNull { it.id == messageId }
+            ?: container.database.messageDao().get(messageId)?.takeIf { it.conversationId == id }
+            ?: return@withContext emptyList()
+        val curLeaf = repo.getConversation(id)?.currentLeafId
+        val effectiveBranch = branchLeafId?.takeIf { bl -> rows.any { it.id == bl } } ?: run {
+            val candidates = rows.filter { it.id != curLeaf }
+            candidates.firstOrNull { cand -> reconstructPath(rows, cand.id).any { it.id == messageId } }?.id ?: target.id
+        }
+        val pathRows = reconstructPath(rows, effectiveBranch)
+        val idx = pathRows.indexOfFirst { it.id == target.id }
+        if (idx >= 0) pathRows.subList(maxOf(0, idx - 20), minOf(pathRows.size, idx + 21)) else listOf(target)
+    }
+
+    fun continueFromSourceMessage(messageId: String, branchLeafId: String? = null) {
+        jumpToSourceMessage(messageId, branchLeafId)
     }
 
     fun enqueueCurrentDraftToPersistentSchedule() {

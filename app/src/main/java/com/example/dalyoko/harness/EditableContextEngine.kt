@@ -14,6 +14,7 @@ object ContextToolGroups {
     val NETWORK = ContextToolGroup("network", "联网检索", setOf("web_fetch"))
     val ALL = listOf(WORKSPACE_FILES, PLANNING, NETWORK)
     val DEFAULT_KEYS = setOf(WORKSPACE_FILES.key, PLANNING.key)
+    const val UNRESTRICTED_SENTINEL_JSON = "[\"*\"]"
 
     fun namesFor(keys: Set<String>): Set<String> =
         ALL.filter { it.key in keys }.flatMap { it.toolNames }.toSet()

@@ -312,7 +312,8 @@ class SendSnapshotManager(private val container: AppContainer) {
             sendSnapshotId = snap.id,
             editMessageId = snap.editMessageId,
             budgetPoolKey = "task:user:${base.user.id}",
-        ).withTrialOriginContext(db)
+        ).withCheckpointAttachmentSelection(db, allowedAttachmentIds = stamps.mapTo(hashSetOf()) { it.id })
+            .withTrialOriginContext(db)
     }
 
     suspend fun markConsumed(id: String) {
