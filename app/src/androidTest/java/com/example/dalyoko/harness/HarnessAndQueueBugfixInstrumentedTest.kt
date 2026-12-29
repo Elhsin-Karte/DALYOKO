@@ -500,7 +500,7 @@ class HarnessAndQueueBugfixInstrumentedTest {
             )
             model.draft.value = "不能被吞掉的提问"
             model.staged.value = listOf(att)
-            model.prepare()
+            model.prepare(reviewConfirmed = true)
             var waitedMs = 0
             while ((model.busy.value || brokenCoordinator.busy(cid) || brokenCoordinator.tasks.value[cid]?.outcome == null) && waitedMs < 10_000) {
                 delay(40)

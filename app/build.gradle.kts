@@ -1,3 +1,4 @@
+import java.time.LocalDate
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -6,6 +7,38 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
+
+private fun buildInfoGitShortSha(): String = runCatching {
+    fun findGitDir(start: File): File? {
+        var cur: File? = start
+        while (cur != null) {
+            val dotGit = File(cur, ".git")
+            if (dotGit.isDirectory) return dotGit
+            if (dotGit.isFile) {
+                val line = dotGit.readLines().firstOrNull { it.startsWith("gitdir:") }?.substringAfter("gitdir:")?.trim()
+                if (!line.isNullOrBlank()) {
+                    val gd = File(line)
+                    return if (gd.isAbsolute) gd else File(cur, line).canonicalFile
+                }
+            }
+            cur = cur.parentFile
+        }
+        return null
+    }
+    val gitDir = findGitDir(rootDir) ?: return@runCatching "unknown"
+    val head = File(gitDir, "HEAD").readText().trim()
+    val fullSha = if (head.startsWith("ref:")) {
+        val refName = head.substringAfter("ref:").trim()
+        val refFile = File(gitDir, refName)
+        if (refFile.isFile) {
+            refFile.readText().trim()
+        } else {
+            val packed = File(gitDir, "packed-refs")
+            if (packed.isFile) packed.readLines().firstOrNull { it.endsWith(" $refName") }?.substringBefore(' ') ?: "" else ""
+        }
+    } else head
+    if (fullSha.matches(Regex("[0-9a-f]{40}"))) fullSha.take(7) else "unknown"
+}.getOrDefault("unknown")
 
 android {
     namespace = "com.example.dalyoko"
@@ -17,13 +50,42 @@ android {
         } else "com.example.dalyoko"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 80302
+        versionName = "8.3.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
+        buildConfigField("String", "GIT_SHA", "\"${buildInfoGitShortSha()}\"")
+        buildConfigField("String", "BUILD_DATE", "\"${LocalDate.now()}\"")
     }
 
-    buildFeatures.compose = true
+    val releaseStoreFile = providers.environmentVariable("DALYOKO_RELEASE_STORE_FILE").orNull
+    val releaseStorePassword = providers.environmentVariable("DALYOKO_RELEASE_STORE_PASSWORD").orNull
+    val releaseKeyAlias = providers.environmentVariable("DALYOKO_RELEASE_KEY_ALIAS").orNull
+    val releaseKeyPassword = providers.environmentVariable("DALYOKO_RELEASE_KEY_PASSWORD").orNull
+    val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11

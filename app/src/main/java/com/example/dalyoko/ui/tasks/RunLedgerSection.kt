@@ -2,6 +2,7 @@ package com.example.dalyoko.ui.tasks
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -39,7 +40,7 @@ fun RunLedgerSummaryContent(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onToggleExpand) { Text(if (expanded) "收起账本" else "逐条账本 (${entries.size})") }
-                if (entries.isNotEmpty() && summary.poolKey == "run:${entries.first().runId}" && summary.remainingMicros < summary.limitMicros / 10) {
+                if (entries.isNotEmpty() && (summary.poolKey == "run:${entries.first().runId}" || summary.poolKey.startsWith("task:")) && summary.remainingMicros < summary.limitMicros / 10) {
                     TextButton(onClick = onAddBudget) { Text("追加预算") }
                 }
             }
@@ -110,36 +111,70 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
         )
     }
     reconcileEntry?.let { target ->
-        var inTokens by remember(target.attemptId) { mutableStateOf("") }
-        var outTokens by remember(target.attemptId) { mutableStateOf("") }
+        var missTokens by remember(target.attemptId) { mutableStateOf(target.cacheMissTokens?.toString() ?: "") }
+        var hitTokens by remember(target.attemptId) { mutableStateOf((target.cacheHitTokens ?: 0L).toString()) }
+        var writeTokens by remember(target.attemptId) { mutableStateOf((target.cacheWriteTokens ?: 0L).toString()) }
+        var outTokens by remember(target.attemptId) { mutableStateOf(target.completionTokens?.toString() ?: "") }
+        var confirmedAmountYuan by remember(target.attemptId) { mutableStateOf("") }
         var askZeroConfirm by remember(target.attemptId) { mutableStateOf(false) }
+        val parsedAmountMicros: Long? = runCatching {
+            if (confirmedAmountYuan.isBlank()) null
+            else java.math.BigDecimal(confirmedAmountYuan.trim()).movePointRight(6).setScale(0, java.math.RoundingMode.UNNECESSARY).toLong().also { require(it >= 0L) }
+        }.getOrNull()
+        val amountInputInvalid = confirmedAmountYuan.isNotBlank() && parsedAmountMicros == null
+        val parsedCounts: LongArray? = runCatching {
+            val hit = if (hitTokens.isBlank()) 0L else hitTokens.toLong().also { require(it >= 0L) }
+            val miss = if (missTokens.isBlank()) 0L else missTokens.toLong().also { require(it >= 0L) }
+            val write = if (writeTokens.isBlank()) 0L else writeTokens.toLong().also { require(it >= 0L) }
+            val out = if (outTokens.isBlank()) 0L else outTokens.toLong().also { require(it >= 0L) }
+            val total = Math.addExact(Math.addExact(hit, write), miss)
+            longArrayOf(total, hit, miss, write, out)
+        }.getOrNull()
         AlertDialog(
             onDismissRequest = { reconcileEntry = null },
             title = { Text("核对尝试 ${target.attemptId.take(8)} 用量") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("请输入服务商账单中的非缓存输入 Token 与输出 Token，本地按价格快照核算；重复核对不会重复扣减。若已确认该请求未计费，可点下方「零费用确认」。", style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(value = inTokens, onValueChange = { inTokens = it.filter(Char::isDigit) }, label = { Text("输入 Token") }, singleLine = true)
+                Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()).heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("方式一：按服务商账单分类填写缓存命中、缓存未命中、缓存写入与输出 Token，本地按价格快照分项单价核算；方式二：直接填入账单实际扣款人民币金额（优先采用，保留原预留记录）。重复核对不会重复扣减。", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(value = confirmedAmountYuan, onValueChange = { confirmedAmountYuan = it }, label = { Text("账单实际扣款 ¥（可选，填写后优先采用）") }, singleLine = true, isError = amountInputInvalid)
+                    OutlinedTextField(value = hitTokens, onValueChange = { hitTokens = it.filter(Char::isDigit) }, label = { Text("缓存命中 Token") }, singleLine = true)
+                    OutlinedTextField(value = missTokens, onValueChange = { missTokens = it.filter(Char::isDigit) }, label = { Text("缓存未命中 Token") }, singleLine = true)
+                    OutlinedTextField(value = writeTokens, onValueChange = { writeTokens = it.filter(Char::isDigit) }, label = { Text("缓存写入 Token") }, singleLine = true)
                     OutlinedTextField(value = outTokens, onValueChange = { outTokens = it.filter(Char::isDigit) }, label = { Text("输出 Token") }, singleLine = true)
                     TextButton(onClick = { askZeroConfirm = true }) { Text("零费用确认（释放该笔预留）") }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val i = inTokens.toLongOrNull() ?: -1L
-                    val o = outTokens.toLongOrNull() ?: -1L
-                    if (i >= 0L && o >= 0L) {
-                        reconcileEntry = null
-                        scope.launch(Dispatchers.IO) {
-                            val ok = container.budgetGate.reconcileAttempt(target.attemptId, """{"prompt_tokens":$i,"completion_tokens":$o}""")
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(container.context, if (ok) "已核对用量" else "用量无效或状态已变化，未修改账本", Toast.LENGTH_SHORT).show()
+                    val amount = parsedAmountMicros
+                    val v = parsedCounts
+                    when {
+                        amount != null -> {
+                            reconcileEntry = null
+                            scope.launch(Dispatchers.IO) {
+                                val usageJson = v?.let { """{"prompt_tokens":${it[0]},"prompt_cache_hit_tokens":${it[1]},"prompt_cache_miss_tokens":${it[2]},"prompt_cache_write_tokens":${it[3]},"completion_tokens":${it[4]}}""" }
+                                val ok = container.budgetGate.reconcileConfirmedAmount(target.attemptId, amount, usageJson)
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(container.context, if (ok) "已按账单确认金额结算（原预留已记录保留）" else "状态已变化，未修改账本", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
-                    } else {
-                        Toast.makeText(container.context, "请输入有效的非负整数 Token", Toast.LENGTH_SHORT).show()
+                        amountInputInvalid -> Toast.makeText(container.context, "请输入有效的非负金额（最多 6 位小数）", Toast.LENGTH_SHORT).show()
+                        v != null -> {
+                            reconcileEntry = null
+                            scope.launch(Dispatchers.IO) {
+                                val ok = container.budgetGate.reconcileAttempt(
+                                    target.attemptId,
+                                    """{"prompt_tokens":${v[0]},"prompt_cache_hit_tokens":${v[1]},"prompt_cache_miss_tokens":${v[2]},"prompt_cache_write_tokens":${v[3]},"completion_tokens":${v[4]}}""",
+                                )
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(container.context, if (ok) "已核对用量（含缓存分项）" else "用量无效或状态已变化，未修改账本", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        else -> Toast.makeText(container.context, "请填写实际扣款金额或有效的 Token 用量", Toast.LENGTH_SHORT).show()
                     }
-                }, enabled = inTokens.toLongOrNull() != null && outTokens.toLongOrNull() != null) { Text("确认核对") }
+                }, enabled = parsedAmountMicros != null || (!amountInputInvalid && parsedCounts != null)) { Text("确认核对") }
             },
             dismissButton = { TextButton(onClick = { reconcileEntry = null }) { Text("取消") } },
         )

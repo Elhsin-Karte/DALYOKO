@@ -36,6 +36,26 @@ class SendSnapshotManager(private val container: AppContainer) {
             val baseUrl = normalizedBaseUrl(profile.baseUrl)
             val stamps = plan.selectedFiles.map { it.toStamp() }
             val nowMs = now()
+            val cfg = container.settingsStore.budgetConfigSnapshot()
+            val budgetInputEstimate: Pair<Long, Long?> = runCatching {
+                val (msgs, specs) = buildReadOnlyRequestProjection(container, plan)
+                val prev = container.budgetGate.previewEstimate(
+                    messages = msgs, tools = specs, model = plan.actualModel,
+                    providerProfileId = profile.id, host = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
+                    providerType = profile.type.name, defaultMaxTokens = cfg.limits.maxOutputTokens,
+                    poolKey = plan.budgetPoolKey,
+                )
+                (prev.estimate.upperInputTokens to prev.highCnyMicros)
+            }.getOrElse { estimateTokens(plan) to null }
+            val poolKeyToFreeze = plan.budgetPoolKey ?: "task:user:${plan.user.id}"
+            db.budgetDao().insertPoolIgnore(
+                com.example.dalyoko.data.local.BudgetPoolEntity(
+                    poolKey = poolKeyToFreeze,
+                    limitMicros = cfg.limits.taskLimitMicros,
+                    maxRequests = cfg.limits.taskMaxRequests,
+                    createdAt = nowMs, updatedAt = nowMs,
+                ),
+            )
             val snap = SendSnapshotEntity(
                 id = newId(),
                 conversationId = plan.conversationId,
@@ -58,11 +78,13 @@ class SendSnapshotManager(private val container: AppContainer) {
                 updatedAt = nowMs,
                 previousRunId = null,
                 resultLeafId = null,
-                estimatedInputTokens = estimateTokens(plan),
+                estimatedInputTokens = budgetInputEstimate.first,
                 editMessageId = plan.editMessageId,
                 retryMessageId = if (!plan.insertUser) plan.user.id else null,
                 historyLimit = plan.historyLimit,
                 includeFiles = plan.includeFiles,
+                budgetLimitMicros = cfg.limits.taskLimitMicros,
+                estimatedCostMicros = budgetInputEstimate.second,
             )
             db.sendSnapshotDao().upsert(snap)
             snap
@@ -98,15 +120,22 @@ class SendSnapshotManager(private val container: AppContainer) {
         profileId: String,
         previousRunId: String?,
         expectedLeaf: String?,
+        baseUrlOverride: String? = null,
+        credentialVersionOverride: String? = null,
+        demoModeOverride: Boolean? = null,
+        policyRevisionOverride: Long? = null,
+        initialStatus: String = SendSnapshotStatuses.QUEUED,
+        pauseReasonOverride: String? = null,
     ): SendSnapshotEntity = withContext(Dispatchers.IO) {
         val profile = container.profileForIdOrNull(profileId)
             ?: throw IllegalArgumentException("所选服务商配置不存在或已删除，请重新选择服务商")
         val policy = container.settingsStore.policySnapshot()
         val demo = container.settingsStore.demoModeEnabled.first()
-        val baseUrl = normalizedBaseUrl(profile.baseUrl)
+        val baseUrl = baseUrlOverride ?: normalizedBaseUrl(profile.baseUrl)
         val stamps = draftAttachments.map { it.toStamp() }
         val resultLeaf = previousRunId?.let { runId -> resultLeafOf(conversationId, runId) }
         val nowMs = now()
+        val cfg = container.settingsStore.budgetConfigSnapshot()
         val snap = SendSnapshotEntity(
             id = newId(),
             conversationId = conversationId,
@@ -114,22 +143,25 @@ class SendSnapshotManager(private val container: AppContainer) {
             providerLabel = profile.label,
             baseUrl = baseUrl,
             endpointHost = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
-            credentialVersion = container.apiKeyStore.credentialVersion(profile.id),
+            credentialVersion = credentialVersionOverride ?: container.apiKeyStore.credentialVersion(profile.id),
             model = model,
             thinking = thinking,
             expectedLeaf = expectedLeaf,
             permissionMode = permissionMode.storageKey,
             taskMode = permissionMode != AgentPermissionMode.CHAT,
-            policyRevision = policy.revision,
+            policyRevision = policyRevisionOverride ?: policy.revision,
             attachmentManifestJson = encodeAttachmentStamps(stamps),
-            demoMode = demo,
+            demoMode = demoModeOverride ?: demo,
             draftText = draftText.trim(),
-            status = SendSnapshotStatuses.QUEUED,
+            status = initialStatus,
+            pauseReason = pauseReasonOverride,
             createdAt = nowMs,
             updatedAt = nowMs,
             previousRunId = previousRunId,
             resultLeafId = resultLeaf,
-            estimatedInputTokens = (draftText.length / 3L) + 32L,
+            estimatedInputTokens = (draftText.length / 3L) + 32L + draftAttachments.sumOf { (it.sizeBytes / 8).coerceAtLeast(64L) },
+            budgetLimitMicros = cfg.limits.taskLimitMicros,
+            estimatedCostMicros = null,
         )
         db.sendSnapshotDao().upsert(snap)
         val position = (db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L
@@ -279,6 +311,7 @@ class SendSnapshotManager(private val container: AppContainer) {
             includeFiles = snap.includeFiles,
             sendSnapshotId = snap.id,
             editMessageId = snap.editMessageId,
+            budgetPoolKey = "task:user:${base.user.id}",
         )
     }
 

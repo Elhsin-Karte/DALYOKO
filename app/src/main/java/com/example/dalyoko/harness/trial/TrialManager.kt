@@ -39,6 +39,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -124,6 +125,8 @@ class TrialManager(
     private val modelProvider: () -> String = { "deepseek-flash" },
     private val demoWorkspaceProvider: () -> WorkspaceFiles = { WorkspaceFiles.demoWorkspace() },
     private val demoModeProvider: () -> Boolean = { false },
+    private val baseUrlProvider: (String) -> String = { "" },
+    private val credentialVersionProvider: (String) -> String = { "" },
     private val baselineWriteHook: ((String) -> Unit)? = null,
     private val adoptBeforeWriteHook: ((String) -> Unit)? = null,
     private val adoptAfterWriteBeforeCommitHook: ((String) -> Unit)? = null,
@@ -151,6 +154,21 @@ class TrialManager(
 
     private fun baselinesRoot(): File = File(trialResultRootProvider(), "baselines")
     private fun branchFilesRoot(): File = File(trialResultRootProvider(), "branch-files")
+
+    private fun writeTrialEnvToDir(dir: File, envJson: String) {
+        val target = File(dir, ".trial-env.json")
+        val tmp = File(dir, ".trial-env.json.tmp-${UUID.randomUUID().toString().take(6)}")
+        tmp.writeText(envJson, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(envJson, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun readTrialEnvFromDir(dir: File): kotlinx.serialization.json.JsonObject? = runCatching {
+        val f = File(dir, ".trial-env.json")
+        if (!f.isFile) null else json.parseToJsonElement(f.readText(Charsets.UTF_8)).jsonObject
+    }.getOrNull()
 
     suspend fun createTrialGroup(
         sourceConversationId: String,
@@ -181,11 +199,22 @@ class TrialManager(
             status = TrialStatuses.CREATED, createdAt = now, updatedAt = now,
         )
 
-        // Freeze baseline ONCE per trial group before any branch executes.
+        // Freeze baseline ONCE per trial group before any branch executes, together with model/provider/demo env.
         val isDemo = demoModeProvider()
+        val frozenProfileId = profileIdProvider()
+        val frozenModel = modelProvider()
+        val envJson = buildJsonObject {
+            put("profileId", frozenProfileId)
+            put("model", frozenModel)
+            put("baseUrl", baseUrlProvider(frozenProfileId))
+            put("credentialVersion", credentialVersionProvider(frozenProfileId))
+            put("demoMode", isDemo)
+            put("budgetLimitMicros", group.sharedBudgetLimitMicros)
+            put("maxRequests", group.sharedMaxRequests)
+        }.toString()
         val srcWs = if (isDemo) demoWorkspaceProvider() else baseWorkspaceProvider()
         val srcKey = if (isDemo) "demo" else "default"
-        freezeBaselineSnapshot(gid, srcWs, srcKey)
+        freezeBaselineSnapshot(gid, srcWs, srcKey, envJson)
 
         budgetDao.insertPoolIgnore(BudgetPoolEntity(poolKey, group.sharedBudgetLimitMicros, group.sharedMaxRequests, now, now))
         budgetDao.updatePool(poolKey, group.sharedBudgetLimitMicros, group.sharedMaxRequests, now)
@@ -198,7 +227,7 @@ class TrialManager(
     }
 
     /** Copy at most 200 files and 32 MiB from a workspace; anything skipped is recorded with an explicit reason. */
-    private suspend fun freezeBaselineSnapshot(groupId: String, srcWs: WorkspaceFiles, srcKey: String) {
+    private suspend fun freezeBaselineSnapshot(groupId: String, srcWs: WorkspaceFiles, srcKey: String, envJson: String? = null) {
         val rootDir = baselinesRoot().apply { mkdirs() }
         val finalDir = File(rootDir, groupId)
         val tmpDir = File(rootDir, "$groupId.building-${UUID.randomUUID().toString().take(6)}")
@@ -257,6 +286,7 @@ class TrialManager(
                     }
                 }
             }
+            if (envJson != null) writeTrialEnvToDir(tmpDir, envJson)
             val finalCanonical = finalDir.canonicalFile
             if (!tmpDir.renameTo(finalCanonical)) {
                 throw java.io.IOException("冻结基准目录落盘重命名失败：$groupId")
@@ -374,6 +404,43 @@ class TrialManager(
         val baselineFiles = db.trialBaselineFileDao().getByGroup(groupId)
         val includedBaselineFiles = baselineFiles.filter { it.included }
 
+        var envObj = readTrialEnvFromDir(frozenDir)
+        if (envObj == null) {
+            val legacyPid = profileIdProvider()
+            val legacyJson = buildJsonObject {
+                put("profileId", legacyPid)
+                put("model", modelProvider())
+                put("baseUrl", baseUrlProvider(legacyPid))
+                put("credentialVersion", credentialVersionProvider(legacyPid))
+                put("demoMode", demoModeProvider())
+                put("budgetLimitMicros", group.sharedBudgetLimitMicros)
+                put("maxRequests", group.sharedMaxRequests)
+            }.toString()
+            runCatching { writeTrialEnvToDir(frozenDir, legacyJson) }
+            envObj = readTrialEnvFromDir(frozenDir)
+        }
+        val envProfileId = envObj?.get("profileId")?.jsonPrimitive?.contentOrNull ?: profileIdProvider()
+        val envModel = envObj?.get("model")?.jsonPrimitive?.contentOrNull ?: modelProvider()
+        val envBaseUrl = envObj?.get("baseUrl")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val envCredVer = envObj?.get("credentialVersion")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val envDemo = envObj?.get("demoMode")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: demoModeProvider()
+        if (demoModeProvider() != envDemo) {
+            return@withContext failBeforeAttemptWithoutSandbox(
+                group, branch,
+                "试做演示环境与创建时不一致（创建时演示=$envDemo，当前=${demoModeProvider()}），已停止运行且未发起模型请求；请切回创建时的演示环境后重跑",
+            )
+        }
+        if (envBaseUrl.isNotBlank() && baseUrlProvider(envProfileId) != envBaseUrl) {
+            return@withContext failBeforeAttemptWithoutSandbox(
+                group, branch, "试做服务商接口地址自创建后已变更，已停止运行且未发起模型请求；请确认端点后新建试做组",
+            )
+        }
+        if (credentialVersionProvider(envProfileId) != envCredVer) {
+            return@withContext failBeforeAttemptWithoutSandbox(
+                group, branch, "试做服务商凭据版本自创建后已变更，已停止运行且未发起模型请求；请重新确认凭据后新建试做组",
+            )
+        }
+
         val attemptId = UUID.randomUUID().toString()
         val trialDir = File(trialWorkRootProvider(), "$groupId/attempt-${attemptId.take(10)}")
         trialDir.mkdirs()
@@ -404,8 +471,8 @@ class TrialManager(
 
         val sourceAll = db.messageDao().getByConversation(group.sourceConversationId)
         val commonPrefix = runCatching { reconstructPath(sourceAll, group.baseNodeId) }.getOrDefault(emptyList())
-        val model = modelProvider()
-        val profileId = profileIdProvider()
+        val model = envModel
+        val profileId = envProfileId
 
         var execResult: BranchExecResult? = null
         var cancelled = false
@@ -432,6 +499,7 @@ class TrialManager(
                 permissionMode = AgentPermissionMode.AUTO_EDIT, providerProfileId = profileId,
                 toolWhitelist = TRIAL_ALLOWED_TOOLS, budgetPoolKey = group.sharedPoolKey,
                 customWorkspaceRoot = trialDir.absolutePath,
+                expectedDemoMode = envDemo,
             )
             try {
                 execResult = runBranchExecutor(branch, plan!!, trialWs)

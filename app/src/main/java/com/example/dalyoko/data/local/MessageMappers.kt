@@ -30,6 +30,7 @@ fun MessageEntity.toAgentMessage(): AgentMessage = AgentMessage(
         MessageRoles.USER -> AgentRole.USER
         MessageRoles.ASSISTANT -> AgentRole.ASSISTANT
         MessageRoles.TOOL -> AgentRole.TOOL
+        MessageRoles.SYSTEM -> AgentRole.SYSTEM
         else -> error("Unsupported stored message role: $role")
     },
     content = content,

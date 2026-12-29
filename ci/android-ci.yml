@@ -1,0 +1,99 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_instrumented:
+        description: "Run isolated emulator tests (core migration/backup/budget subset, or full if tag push)"
+        type: boolean
+        default: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 37 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: JVM unit tests
+        run: ./gradlew :app:testDebugUnitTest --console=plain --stacktrace
+
+      - name: Lint check (0 Error required)
+        run: ./gradlew :app:lintDebug --console=plain --stacktrace
+
+      - name: Assemble formal Debug APK (package com.example.dalyoko)
+        run: ./gradlew :app:assembleDebug --console=plain --stacktrace
+
+      - name: Verify release build & signing wiring (assembleRelease, R8/lintVital)
+        run: ./gradlew :app:assembleRelease --console=plain --stacktrace
+
+      - name: Upload lint and test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-reports
+          path: |
+            app/build/reports/
+            app/build/test-results/
+
+  instrumented-core:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.run_instrumented)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 37
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run core migration, backup and strict-budget instrumented tests (isolated package)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_7
+          ram-size: 2048M
+          cores: 2
+          script: |
+            ./gradlew :app:connectedDebugAndroidTest -PisolatedTest=true --console=plain \
+              -Pandroid.testInstrumentationRunnerArguments.class=com.example.dalyoko.data.local.DatabaseMigrationTest,com.example.dalyoko.data.local.MigrationMatrixInstrumentedTest,com.example.dalyoko.harness.StrictAttachmentBudgetInstrumentedTest,com.example.dalyoko.harness.StrictAttachmentBudgetUiAndExampleInstrumentedTest,com.example.dalyoko.data.backup.DalyokoBackupInstrumentedTest

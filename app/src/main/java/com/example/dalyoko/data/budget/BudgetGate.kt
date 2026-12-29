@@ -47,13 +47,13 @@ class BudgetGate(
     private val _attachmentCostWarnings = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val attachmentCostWarnings: SharedFlow<String> = _attachmentCostWarnings.asSharedFlow()
 
-    suspend fun precheckUnboundedAttachments(poolKey: String, count: Int, label: String) {
+    suspend fun precheckUnboundedAttachments(poolKey: String, count: Int, label: String, poolLimitMicros: Long? = null) {
         val config = configProvider()
         val limits = config.limits
         val day = dayKeyProvider()
         val failure: BudgetExceededException? = mutex.withLock {
             val poolRow = store.getPool(poolKey)
-            val poolLimit = poolRow?.limitMicros ?: limits.taskLimitMicros
+            val poolLimit = poolRow?.limitMicros ?: poolLimitMicros ?: limits.taskLimitMicros
             val poolMaxRequests = poolRow?.maxRequests ?: limits.taskMaxRequests
             val poolUsed = store.sumOccupiedByPool(poolKey)
             val dayUsed = store.sumOccupiedByDay(day)
@@ -189,6 +189,12 @@ class BudgetGate(
                 // Unparseable/missing usage must remain PENDING_REVIEW with reservation intact, never zero-settled.
                 val usage = UsageParser.parse(usageJson) ?: return@transaction false
                 val rule = PriceCalculator.parseSnapshot(entry.priceSnapshotJson)
+                if (entry.pricingStatus == PricingStatuses.PRICED && !entry.priceSnapshotJson.isNullOrBlank() && rule == null) {
+                    return@transaction false
+                }
+                if (rule != null && rule.currency.uppercase() != "CNY" && runCatching { BigDecimal(rule.fxRateToCny) }.isFailure) {
+                    return@transaction false
+                }
                 val now = nowMillis()
                 val updated = if (rule != null) {
                     val cny = try {
@@ -227,6 +233,39 @@ class BudgetGate(
                         settledAt = now,
                     )
                 }
+                store.saveEntry(updated)
+                store.upsertReservation(
+                    BudgetReservationEntity(attemptId, entry.poolKey, updated.settledCostMicros ?: 0L, ReservationStatuses.CONSUMED, entry.createdAt, now),
+                )
+                true
+            }
+        }
+    }
+
+    /** User-confirmed actual charged amount from provider bill; preserves original reservation and token fields. */
+    suspend fun reconcileConfirmedAmount(attemptId: String, confirmedCnyMicros: Long, usageJson: String? = null): Boolean {
+        if (confirmedCnyMicros < 0L) return false
+        return mutex.withLock {
+            if (attemptId in activePermits) return@withLock false
+            store.transaction {
+                val entry = store.getEntry(attemptId) ?: return@transaction false
+                if (entry.settlementState != SettlementStates.PENDING_REVIEW || attemptId in activePermits) {
+                    return@transaction false
+                }
+                val usage = if (usageJson.isNullOrBlank()) null else UsageParser.parse(usageJson)
+                val now = nowMillis()
+                val updated = entry.copy(
+                    settlementState = SettlementStates.SETTLED,
+                    settledCostMicros = confirmedCnyMicros,
+                    promptTokens = usage?.totalInputTokens ?: entry.promptTokens,
+                    cacheHitTokens = usage?.cacheHitTokens ?: entry.cacheHitTokens,
+                    cacheMissTokens = usage?.cacheMissTokens ?: entry.cacheMissTokens,
+                    cacheWriteTokens = usage?.cacheWriteTokens ?: entry.cacheWriteTokens,
+                    completionTokens = usage?.outputTokens ?: entry.completionTokens,
+                    reasoningTokens = usage?.reasoningTokens ?: entry.reasoningTokens,
+                    updatedAt = now,
+                    settledAt = now,
+                )
                 store.saveEntry(updated)
                 store.upsertReservation(
                     BudgetReservationEntity(attemptId, entry.poolKey, updated.settledCostMicros ?: 0L, ReservationStatuses.CONSUMED, entry.createdAt, now),

@@ -43,6 +43,13 @@ class SettingsStore(private val context: Context) {
     private val maxOutputTokensBudgetKey = intPreferencesKey("max_output_tokens_budget")
     private val customPriceRulesKey = stringPreferencesKey("custom_price_rules_json")
     private val usdToCnyRateKey = stringPreferencesKey("usd_to_cny_rate")
+    private val proUiModeKey = booleanPreferencesKey("pro_ui_mode_enabled")
+
+    val proUiModeEnabled: Flow<Boolean> = context.dataStore.data.map { it[proUiModeKey] ?: false }
+
+    suspend fun setProUiModeEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[proUiModeKey] = enabled }
+    }
 
     private val json = Json { ignoreUnknownKeys = true }
 

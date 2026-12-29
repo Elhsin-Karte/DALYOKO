@@ -223,6 +223,9 @@ class TaskCoordinator(
         var lastDeltaUiEmitMs = 0L
         val text = StringBuilder()
         val thinking = StringBuilder()
+        var modelRequestsStarted = 0
+        var lastModelRequestCompleted = false
+        var committedFileOpsCount = 0
         val browserLeafBefore = if (original.preserveBrowserLeaf) db.conversationDao().get(id)?.currentLeafId else null
         val backgroundWrittenIds = HashSet<String>()
         suspend fun persistRunMessage(row: MessageEntity) {
@@ -242,7 +245,10 @@ class TaskCoordinator(
             }
             val initialSnap = container.settingsStore.policySnapshot()
             val initialDemo = original.expectedDemoMode ?: container.isDemoModeActive()
-            val startMode = ExecutionPolicy.resolveEffectiveMode(original.permissionMode, original.taskMode)
+            val startMode = ExecutionPolicy.capMode(
+                ExecutionPolicy.resolveEffectiveMode(original.permissionMode, original.taskMode),
+                original.permissionCeiling,
+            )
             val checkpointScope = checkpointToolNames(original)
             val normalized = original.copy(
                 taskMode = startMode != AgentPermissionMode.CHAT,
@@ -265,14 +271,16 @@ class TaskCoordinator(
             }
             val key = resolveKey(profileId, isOneShot = false, allowDemoFallback = initialDemo)
             val attachmentPoolKey = normalized.budgetPoolKey ?: "run:$run"
+            val frozenSnapBudget = normalized.sendSnapshotId?.let { sid -> runCatching { db.sendSnapshotDao().get(sid) }.getOrNull() }?.budgetLimitMicros
             if (!initialDemo && normalized.selectedFiles.isNotEmpty()) {
                 container.budgetGate.precheckUnboundedAttachments(
                     poolKey = attachmentPoolKey,
                     count = normalized.selectedFiles.size,
                     label = "本次发送的 ${normalized.selectedFiles.size} 个文档/图片附件",
+                    poolLimitMicros = frozenSnapBudget,
                 )
             }
-            val plan = commit(normalized, run)
+            val plan = commit(normalized, run, policyRevision = initialSnap.revision)
             saved = true
             // Fail-closed sandbox binding: when customWorkspaceRoot is specified, never fall back to app/demo workspace.
             val customWs: WorkspaceFiles? = original.customWorkspaceRoot?.let { rawRoot -> openRequiredCustomWorkspace(rawRoot) }
@@ -292,6 +300,7 @@ class TaskCoordinator(
                 poolKey = attachmentPoolKey, runId = run, conversationId = id,
                 kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
                 providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
+                poolLimitMicros = frozenSnapBudget,
             )
             val request = withContext(com.example.dalyoko.data.budget.AttemptContextElement(uploadBudgetMeta)) {
                 plan.toRequestMessages(
@@ -322,6 +331,7 @@ class TaskCoordinator(
                     workspaceKey = workspaceKeyOf(initialSnap),
                     revision = initialSnap.revision,
                     offlineDemo = initialDemo,
+                    permissionCeiling = normalized.permissionCeiling,
                 ),
             )
             val lastSettingsMode = AtomicReference(initialSnap.mode)
@@ -375,8 +385,18 @@ class TaskCoordinator(
             var parent = plan.user.id
             var calls = emptyMap<String, ToolCall>()
             val questionDeclined = java.util.concurrent.atomic.AtomicBoolean(false)
+            val delegateModelProvider = provider(key, plan)
+            val countingModelProvider = object : ModelProvider {
+                override suspend fun complete(request: ModelRequest, onDelta: suspend (ModelStreamDelta) -> Unit): ModelResponse {
+                    modelRequestsStarted++
+                    lastModelRequestCompleted = false
+                    val resp = delegateModelProvider.complete(request, onDelta)
+                    lastModelRequestCompleted = true
+                    return resp
+                }
+            }
             val engine = AgentEngine(
-                provider(key, plan),
+                countingModelProvider,
                 ToolRegistry(scopedCandidates),
                 ApprovalHandler { call, spec ->
                     if (plan.toolWhitelist != null && call.name !in plan.toolWhitelist) false
@@ -448,6 +468,7 @@ class TaskCoordinator(
                                     workspaceKey = workspaceKeyOf(snap),
                                     revision = snap.revision,
                                     offlineDemo = old.offlineDemo,
+                                    permissionCeiling = old.permissionCeiling,
                                 ),
                             )
                         }
@@ -458,7 +479,7 @@ class TaskCoordinator(
                         poolKey = plan.budgetPoolKey ?: "run:$run", runId = run, conversationId = id,
                         workspaceKey = livePolicy.get().workspaceKey, kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
                         providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
-                        logicalRequestId = newId(),
+                        logicalRequestId = newId(), poolLimitMicros = frozenSnapBudget,
                     )
                     withContext(com.example.dalyoko.data.budget.AttemptContextElement(budgetMeta)) {
                     engine.run(initial, onMessage = msgHandler@{ msg ->
@@ -499,6 +520,7 @@ class TaskCoordinator(
                     }
                     step(id, run, "TOOL_RESULT", "${call?.name ?: "工具"} · $label", if (ok) "" else msg.content)
                     if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME)) {
+                        committedFileOpsCount++
                         recordFile(run, call, initialDemo, customWs)
                     }
                 } else {
@@ -537,7 +559,7 @@ class TaskCoordinator(
             throw e
         } catch (e: com.example.dalyoko.data.budget.BudgetExceededException) {
             status = RunStatuses.FAILED
-            error = e.message
+            error = com.example.dalyoko.data.budget.formatBudgetRunError(e)
             if (saved) runCatching { step(id, run, "BUDGET", "预算限制已暂停发送", e.message.orEmpty()) }
         } catch (e: Exception) {
             error = e.message ?: "运行失败，请稍后重试。"
@@ -559,6 +581,19 @@ class TaskCoordinator(
                     db.withTransaction {
                         partial?.let { db.messageDao().update(it.copy(status = status, content = text.toString(), reasoningContent = thinking.toString())) }
                         repo.finishRun(run, status, safeError)
+                        if (status == RunStatuses.CANCELLED) {
+                            val summaryText = buildStopSummaryText(
+                                StopSummaryInput(
+                                    generatedChars = text.length,
+                                    modelRequestsStarted = modelRequestsStarted,
+                                    lastModelRequestCompleted = lastModelRequestCompleted,
+                                    committedFileOpsCount = committedFileOpsCount,
+                                    filesTouchedCount = committedFileOpsCount,
+                                    remainingPlannedSteps = 0,
+                                ),
+                            )
+                            db.agentRunDao().addStep(RunStepEntity(newId(), run, "STOP_SUMMARY", "任务已停止 · 停止说明", summaryText.take(400), now()))
+                        }
                     }
                 }.onFailure { status = RunStatuses.INTERRUPTED }
                 update(id) { it.copy(outcome = status, error = safeError ?: if (status == RunStatuses.INTERRUPTED) "保存状态失败" else null) }
@@ -569,7 +604,7 @@ class TaskCoordinator(
         }
     }
 
-    private suspend fun commit(plan: TurnPlan, run: String): TurnPlan {
+    private suspend fun commit(plan: TurnPlan, run: String, policyRevision: Long = 0L): TurnPlan {
         val id = plan.conversationId
         val copied = mutableListOf<File>()
         val draftRoot = File(container.context.cacheDir, "drafts").canonicalFile
@@ -612,6 +647,15 @@ class TaskCoordinator(
                 }
                 db.agentRunDao().insert(AgentRunEntity(run, id, plan.user.id, RunStatuses.RUNNING,
                     modelId = plan.actualModel, startedAt = now(), taskMode = plan.taskMode))
+                val envJson = org.json.JSONObject()
+                    .put("permissionMode", plan.permissionMode.storageKey)
+                    .put("demoMode", plan.expectedDemoMode == true)
+                    .put("providerProfileId", plan.providerProfileId)
+                    .put("model", plan.actualModel)
+                    .put("policyRevision", policyRevision)
+                    .put("workspaceRoot", plan.customWorkspaceRoot ?: "")
+                    .toString()
+                db.agentRunDao().addStep(RunStepEntity(newId(), run, "RUN_ENV", "运行环境快照", envJson, now()))
             }
             staged.forEach { it.delete() }
             return committed
@@ -712,6 +756,7 @@ class TaskCoordinator(
                 workspaceKey = workspaceKeyOf(nowSnap),
                 revision = nowSnap.revision,
                 offlineDemo = livePolicy.get().offlineDemo,
+                                permissionCeiling = livePolicy.get().permissionCeiling,
             )
             val wsKeyNow = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(nowSnap)
             val stale = nowSnap.revision != prompt.policyRevisionAtPrompt ||
@@ -852,6 +897,7 @@ class TaskCoordinator(
                                 workspaceKey = workspaceKeyOf(afterSnap),
                                 revision = afterSnap.revision,
                                 offlineDemo = livePolicy.get().offlineDemo,
+                                permissionCeiling = livePolicy.get().permissionCeiling,
                             ),
                         )
                     }

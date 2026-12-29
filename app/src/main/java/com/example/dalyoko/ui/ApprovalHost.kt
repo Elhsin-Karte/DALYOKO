@@ -117,6 +117,10 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
             } else {
                 Text(params, style = MaterialTheme.typography.bodySmall)
             }
+            val revInfo = remember(request.id, request.overwrites) {
+                describeOperationReversibility(request.spec.name, request.call.argumentsJson, request.overwrites)
+            }
+            Text(reversibilityBadgeText(revInfo), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             Text("可稍后在任务记录中处理，5 分钟后自动拒绝。", style = MaterialTheme.typography.labelSmall)
         }
     }, confirmButton = {

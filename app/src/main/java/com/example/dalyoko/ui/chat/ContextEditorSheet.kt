@@ -228,17 +228,21 @@ fun PersistentScheduleCard(
     onConfirm: (String) -> Unit,
     onStop: (String) -> Unit,
     onDelete: (String) -> Unit,
+    onRebind: (String) -> Unit = {},
+    onOpenAll: () -> Unit = {},
 ) {
-    if (allTasks.isEmpty() && tasks.isEmpty()) return
+    if (tasks.isEmpty()) return
+    var showAllInConv by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("持久化调度队列（离开本页与重启均保留，不自动扣费）", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+            Text("本会话持久化调度队列（离开本页与重启均保留，不自动扣费）", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
             val counts = ScheduleStates.DISPLAY_STATES.joinToString(" · ") { st ->
-                val n = allTasks.count { it.state == st }
+                val n = tasks.count { it.state == st }
                 "${ScheduleStates.label(st)} $n"
             }
-            Text(counts, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            val display = (if (tasks.isNotEmpty()) tasks else allTasks).take(3)
+            Text("本会话统计：$counts", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            val ordered = tasks.sortedByDescending { it.updatedAt }
+            val display = if (showAllInConv) ordered else ordered.take(3)
             display.forEach { t ->
                 Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -251,11 +255,30 @@ fun PersistentScheduleCard(
                                 Text(if (t.state == ScheduleStates.RESULT_REVIEW) "已核对重试" else "确认执行", style = MaterialTheme.typography.labelSmall)
                             }
                         }
+                        if (t.snapshotId != null && t.state in setOf(ScheduleStates.PENDING_CONFIRM, ScheduleStates.RESULT_REVIEW, ScheduleStates.WAITING_BUDGET)) {
+                            TextButton(onClick = { onRebind(t.id) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                Text("按当前环境重绑", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                         if (t.state == ScheduleStates.RUNNING || t.state == ScheduleStates.PENDING_CONFIRM) {
                             TextButton(onClick = { onStop(t.id) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("停止", style = MaterialTheme.typography.labelSmall) }
                         }
                         TextButton(onClick = { onDelete(t.id) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("移除", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
                     }
+                }
+            }
+            if (ordered.size > 3) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { showAllInConv = !showAllInConv }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text(if (showAllInConv) "收起" else "展开本会话全部 ${ordered.size} 项", style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(onClick = onOpenAll, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text("持久任务中心", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            } else {
+                TextButton(onClick = onOpenAll, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text("持久任务中心", style = MaterialTheme.typography.labelSmall)
                 }
             }
             Text("后台类别：进程内与切页执行持续有效；JobScheduler 唤醒只做状态核对。未确认完成的任务重启后进入「结果待核对」，绝不自动重跑扣费。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

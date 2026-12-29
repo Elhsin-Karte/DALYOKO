@@ -10,6 +10,7 @@ object MessageRoles {
     const val USER = "USER"
     const val ASSISTANT = "ASSISTANT"
     const val TOOL = "TOOL"
+    const val SYSTEM = "SYSTEM"
 }
 
 object RunStatuses {

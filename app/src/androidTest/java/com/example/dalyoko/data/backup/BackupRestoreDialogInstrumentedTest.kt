@@ -32,8 +32,8 @@ class BackupRestoreDialogInstrumentedTest {
             composeRule.onNodeWithText(".dalyoko 聊天记录完整备份与恢复", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("绝不导出 API Key", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("不读取应用凭据库", substring = true).assertIsDisplayed()
-            composeRule.onNodeWithText("选择位置导出 .dalyoko", substring = true).assertIsDisplayed()
-            composeRule.onNodeWithText("选择 .dalyoko 备份文件并先校验完整性", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("创建聊天备份", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("选择备份文件并先检查完整性", substring = true).assertIsDisplayed()
             composeRule.onNodeWithText("关闭").assertIsDisplayed()
             assertTrue(container.database.isOpen)
         } finally {

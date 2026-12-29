@@ -13,8 +13,9 @@ data class ExecutionPolicy(
     val workspaceKey: String = "default",
     val revision: Long = 0L,
     val offlineDemo: Boolean = false,
+    val permissionCeiling: AgentPermissionMode? = null,
 ) {
-    val effectiveMode: AgentPermissionMode = resolveEffectiveMode(requestedMode, taskMode)
+    val effectiveMode: AgentPermissionMode = capMode(resolveEffectiveMode(requestedMode, taskMode), permissionCeiling)
 
     fun systemPromptAllowed(): Boolean = effectiveMode != AgentPermissionMode.CHAT
 
@@ -65,5 +66,18 @@ data class ExecutionPolicy(
 
         fun resolveEffectiveMode(requested: AgentPermissionMode, taskMode: Boolean): AgentPermissionMode =
             if (!taskMode || requested == AgentPermissionMode.CHAT) AgentPermissionMode.CHAT else requested
+
+        fun permissionRank(mode: AgentPermissionMode): Int = when (mode) {
+            AgentPermissionMode.CHAT -> 0
+            AgentPermissionMode.PLAN -> 1
+            AgentPermissionMode.ASK -> 2
+            AgentPermissionMode.AUTO_EDIT -> 3
+        }
+
+        fun capMode(mode: AgentPermissionMode, ceiling: AgentPermissionMode?): AgentPermissionMode =
+            if (ceiling == null || permissionRank(mode) <= permissionRank(ceiling)) mode else ceiling
+
+        fun minMode(a: AgentPermissionMode, b: AgentPermissionMode): AgentPermissionMode =
+            if (permissionRank(a) <= permissionRank(b)) a else b
     }
 }

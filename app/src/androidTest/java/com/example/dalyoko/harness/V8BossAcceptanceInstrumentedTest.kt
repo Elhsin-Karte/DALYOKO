@@ -497,6 +497,7 @@ class V8BossAcceptanceInstrumentedTest {
                     ExpectedArtifactSpec("缺失 CSV", "missing.csv", TrialResultFormats.CSV),
                 ),
                 workspaceRootPath = ws.root.absolutePath,
+                permissionMode = AgentPermissionMode.AUTO_EDIT.storageKey,
             )
             val before = manager.verifyRun("orig-run-1")
             assertEquals("部分完成 · 1/2", before.statusLabel)

@@ -45,6 +45,7 @@ class ChatViewModel(
     private val fresh: Boolean,
     coordinatorOverride: TaskCoordinator? = null,
     private val draftStoreOverride: com.example.dalyoko.harness.PersistentDraftStore? = null,
+    private val workspaceProviderOverride: (() -> WorkspaceFiles)? = null,
 ) : ViewModel() {
     private val draftStore get() = draftStoreOverride ?: container.persistentDraftStore
     private val draftRestoreDone = MutableStateFlow(false)
@@ -104,8 +105,9 @@ class ChatViewModel(
     private val uncommittedSends = java.util.concurrent.ConcurrentHashMap<String, UncommittedSend>()
 
     private data class BudgetPreviewInputs(
-        val draft: String, val path: List<MessageEntity>, val profile: ProviderProfile, val maxOut: Int, val scopeLimit: Int?
-)
+        val draft: String, val path: List<MessageEntity>, val profile: ProviderProfile, val maxOut: Int, val scopeLimit: Int?,
+        val stagedList: List<AttachmentEntity>, val chosenDefaultModel: String,
+    )
     private data class PrewarmSignal(
         val ratio: Float,
         val enabled: Boolean,
@@ -134,38 +136,77 @@ class ChatViewModel(
 
     init {
         refreshSkills()
+        viewModelScope.launch { container.settingsStore.demoModeEnabled.drop(1).collect { refreshSkills() } }
         viewModelScope.launch {
             @OptIn(kotlinx.coroutines.FlowPreview::class)
-            combine(draft, path, activeProfile, container.settingsStore.maxOutputTokensBudget, previewScopeLimit) { d, p, profile, maxOut, scopeLimit ->
-                BudgetPreviewInputs(d, p, profile, maxOut, scopeLimit)
-            }.debounce { input -> if (input.draft.isEmpty()) 0L else 180L }
-                .collectLatest { (d, p, profile, maxOut, scopeLimit) ->
+            val previewExtra = combine(previewScopeLimit, staged, defaultModel) { s, st, m -> Triple(s, st, m) }
+            combine(draft, path, activeProfile, container.settingsStore.maxOutputTokensBudget, previewExtra) { d, p, profile, maxOut, extra ->
+                BudgetPreviewInputs(d, p, profile, maxOut, extra.first, extra.second, extra.third)
+            }.debounce { input -> if (input.draft.isEmpty() && input.stagedList.isEmpty()) 0L else 180L }
+                .collectLatest { (d, p, profile, maxOut, scopeLimit, stg, defModel) ->
                 withContext(Dispatchers.IO) {
-                    runCatching {
-                        val rows = (if (scopeLimit != null) p.takeLast(scopeLimit) else p).filter { it.role in listOf(MessageRoles.USER, MessageRoles.ASSISTANT) }
-                        val baseMsgs = rows.map { m ->
-                            AgentMessage(if (m.role == MessageRoles.USER) AgentRole.USER else AgentRole.ASSISTANT, m.content)
-                        } + (if (d.isBlank()) emptyList() else listOf(AgentMessage(AgentRole.USER, d)))
-                        val msgs = if (baseMsgs.isEmpty()) listOf(AgentMessage(AgentRole.USER, " ")) else baseMsgs
-                        val tools = if (taskMode.value) ToolCatalog.tools.map { it.spec } else emptyList()
-                        budgetPreview.value = container.budgetGate.previewEstimate(
-                            messages = msgs, tools = tools,
-                            model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: profile.defaultModel,
+                    val fullPreview = runCatching {
+                        container.recovered.await()
+                        val chat = repo.getConversation(id)
+                        val allRows = repo.getAllMessages(id)
+                        val files = container.database.attachmentDao().getByConversation(id)
+                        val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defModel
+                        val rawPlan = planTurn(
+                            id, chat, allRows, files, d.ifBlank { "（上下文预览）" }, stg, model,
+                            thinking.value, permissionMode.value != AgentPermissionMode.CHAT,
+                            null, null, permissionMode.value, profile.id,
+                        )
+                        val scoped = (if (scopeLimit != null) rawPlan.copy(historyLimit = scopeLimit) else rawPlan)
+                            .copy(budgetPoolKey = "task:user:${rawPlan.user.id}")
+                        val (msgs, specs) = buildReadOnlyRequestProjection(container, scoped)
+                        container.budgetGate.previewEstimate(
+                            messages = msgs, tools = specs,
+                            model = scoped.actualModel,
                             providerProfileId = profile.id,
                             host = profile.baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
                             providerType = profile.type.name,
-                            defaultMaxTokens = maxOut, poolKey = "conv:$id",
+                            defaultMaxTokens = maxOut, poolKey = null,
                         )
-                    }.onFailure { /* keep previous preview */ }
+                    }.getOrNull()
+                    if (fullPreview != null) {
+                        budgetPreview.value = fullPreview
+                    } else {
+                        runCatching {
+                            val rows = (if (scopeLimit != null) p.takeLast(scopeLimit) else p).filter { it.role in listOf(MessageRoles.USER, MessageRoles.ASSISTANT) }
+                            val baseMsgs = rows.map { m ->
+                                AgentMessage(if (m.role == MessageRoles.USER) AgentRole.USER else AgentRole.ASSISTANT, m.content)
+                            } + (if (d.isBlank()) emptyList() else listOf(AgentMessage(AgentRole.USER, d)))
+                            val msgs = if (baseMsgs.isEmpty()) listOf(AgentMessage(AgentRole.USER, " ")) else baseMsgs
+                            val tools = if (taskMode.value) ToolCatalog.tools.map { it.spec } else emptyList()
+                            budgetPreview.value = container.budgetGate.previewEstimate(
+                                messages = msgs, tools = tools,
+                                model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first(),
+                                providerProfileId = profile.id,
+                                host = profile.baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
+                                providerType = profile.type.name,
+                                defaultMaxTokens = maxOut, poolKey = null,
+                            )
+                        }
+                    }
                 }
             }
         }
         viewModelScope.launch {
             container.budgetGate.budgetBlocks.collect { e ->
                 val runId = coordinator.tasks.value[id]?.runId
-                if (e.poolKey == "conv:$id" || (runId != null && e.poolKey == "run:$runId")) {
-                    budgetBlock.value = e
-                }
+                val belongsHere = e.poolKey == "conv:$id" || e.poolKey.startsWith("conv:$id:") ||
+                    (runId != null && e.poolKey == "run:$runId") || withContext(Dispatchers.IO) {
+                        when {
+                            e.poolKey.startsWith("task:user:") -> runCatching {
+                                container.database.messageDao().get(e.poolKey.removePrefix("task:user:"))?.conversationId == id
+                            }.getOrDefault(false)
+                            e.poolKey.startsWith("task:snap:") -> runCatching {
+                                container.database.sendSnapshotDao().get(e.poolKey.removePrefix("task:snap:"))?.conversationId == id
+                            }.getOrDefault(false)
+                            else -> false
+                        }
+                    }
+                if (belongsHere) budgetBlock.value = e
             }
         }
         viewModelScope.launch {
@@ -351,7 +392,7 @@ class ChatViewModel(
                             thinking = "off",
                             providerProfileId = signal.profileId,
                             budgetKind = com.example.dalyoko.data.budget.AttemptKinds.PREWARM,
-                            budgetPoolKey = "conv:$id",
+                            budgetPoolKey = taskSharedSummaryPoolKey(),
                             budgetConversationId = id,
                             expectedDemoMode = signal.demoMode,
                         )
@@ -379,10 +420,14 @@ class ChatViewModel(
             }
         }
     }
+    private fun skillWorkspace(demo: Boolean): WorkspaceFiles =
+        workspaceProviderOverride?.invoke() ?: container.resolveWorkspaceFor(demo)
+
     fun refreshSkills() {
         viewModelScope.launch {
+            val demo = container.settingsStore.demoModeEnabled.first()
             skills.value = withContext(Dispatchers.IO) {
-                runCatching { WorkspaceSkills().listSkills() }.getOrDefault(emptyList())
+                runCatching { WorkspaceSkills { skillWorkspace(demo) }.listSkills() }.getOrDefault(emptyList())
             }
         }
     }
@@ -390,7 +435,10 @@ class ChatViewModel(
         if (busy.value || coordinator.busy(id)) return
         viewModelScope.launch {
             try {
-                val body = withContext(Dispatchers.IO) { WorkspaceSkills().loadSkillBody(name) }
+                val body = withContext(Dispatchers.IO) {
+                    val demo = container.settingsStore.demoModeEnabled.first()
+                    WorkspaceSkills { skillWorkspace(demo) }.loadSkillBody(name)
+                }
                 draft.value = SlashCommandCatalog.expandSkillUserPrompt(name, body, args)
                 prepare()
             } catch (cancel: CancellationException) {
@@ -401,6 +449,33 @@ class ChatViewModel(
         }
     }
     fun clearError() { localError.value = null; coordinator.clearError(id) }
+
+    suspend fun retryLastErrorSuspend(): Boolean {
+        container.recovered.await()
+        val target: MessageEntity? = withContext(Dispatchers.IO) {
+            val failedRun = container.database.agentRunDao().getLatestFailedForConversation(id)
+            failedRun?.let { run -> container.database.messageDao().get(run.userMessageId)?.takeIf { it.role == MessageRoles.USER } }
+        } ?: path.value.lastOrNull { it.role == MessageRoles.USER }
+        val msg = target ?: return false
+        if (coordinator.busy(id)) return false
+        val plan = withContext(Dispatchers.IO) {
+            val chat = repo.getConversation(id)
+            require(!created || chat != null) { "会话已删除" }
+            val allRows = repo.getAllMessages(id)
+            val files = container.database.attachmentDao().getByConversation(id)
+            val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
+            val mode = permissionMode.value
+            planTurn(id, chat, allRows, files, msg.content, emptyList(), model, thinking.value, mode != AgentPermissionMode.CHAT, null, msg.id, mode, activeProfile.value.id)
+                .copy(expectedDemoMode = container.settingsStore.demoModeEnabled.first())
+        }
+        busy.value = true
+        return try {
+            val runId = withContext(Dispatchers.IO) { coordinator.startWithRunId(plan) } ?: return false
+            coordinator.awaitRun(runId, 25_000L)
+        } finally {
+            busy.value = false
+        }
+    }
     fun stop() = coordinator.stop(id)
     private fun operate(block: suspend () -> Unit) {
         if (busy.value || coordinator.busy(id)) return
@@ -424,7 +499,42 @@ class ChatViewModel(
         staged.update { it - file }
         viewModelScope.launch(Dispatchers.IO) { file.localPath?.let { File(it).delete() } }
     }
-    fun prepare(edit: MessageEntity? = null, edited: String = "", retry: MessageEntity? = null, historyLimit: Int? = null) = operate {
+    val pendingReview = MutableStateFlow<PendingSendReview?>(null)
+
+    private suspend fun computeHighRiskReviewReasons(
+        plan: TurnPlan,
+        isRetry: Boolean,
+        estimatedHighCnyMicros: Long?,
+        recoveredSource: String?,
+    ): List<String> {
+        val prevUserProvider = plan.path.dropLast(1).lastOrNull { it.role == MessageRoles.USER }?.provider
+        val pathIds = plan.path.mapTo(HashSet()) { it.id }
+        val crossRefCount = withContext(Dispatchers.IO) {
+            container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE)
+        }.count { it.targetId !in pathIds }
+        val strictMode = container.settingsStore.budgetConfigSnapshot().limits.strictMode
+        return highRiskReviewReasons(
+            SendReviewInput(
+                attachmentCount = plan.selectedFiles.size,
+                contextCharCount = plan.charCount,
+                providerChanged = prevUserProvider != null && prevUserProvider != plan.providerProfileId,
+                autoEditPermission = plan.permissionMode == AgentPermissionMode.AUTO_EDIT && plan.taskMode,
+                crossBranchReferenceCount = crossRefCount,
+                estimatedHighCostCnyMicros = estimatedHighCnyMicros,
+                strictModeUnboundedEstimate = strictMode && plan.selectedFiles.isNotEmpty(),
+                recoveredSource = recoveredSource ?: if (isRetry) "历史提问重试" else null,
+            ),
+        )
+    }
+
+    fun prepare(
+        edit: MessageEntity? = null,
+        edited: String = "",
+        retry: MessageEntity? = null,
+        historyLimit: Int? = null,
+        reviewConfirmed: Boolean = false,
+        recoveredSource: String? = null,
+    ) = operate {
         require(!compacting.value) { "正在压缩上下文，请稍候" }
         val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
         hasKey.value = container.apiKeyStore.hasKey(activeProfile.value.id) || demo
@@ -437,7 +547,7 @@ class ChatViewModel(
             require(!created || chat != null) { "会话已删除" }
             val allRows = repo.getAllMessages(id)
             val files = container.database.attachmentDao().getByConversation(id)
-            val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: activeProfile.value.defaultModel
+            val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
             planTurn(id, chat, allRows, files, content,
                 drafts, model,
                 thinking.value, permissionMode.value != AgentPermissionMode.CHAT,
@@ -445,17 +555,59 @@ class ChatViewModel(
                 providerProfileId = activeProfile.value.id)
         }
         val scopeLimit = historyLimit ?: (if (edit == null && retry == null) previewScopeLimit.value else null)
-        val finalPlan = if (scopeLimit != null) plan.copy(historyLimit = scopeLimit) else plan
+        val finalPlan = (if (scopeLimit != null) plan.copy(historyLimit = scopeLimit) else plan)
+            .copy(budgetPoolKey = "task:user:${plan.user.id}")
         val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(finalPlan) }
         if (finalPlan.tooLarge) {
             withContext(Dispatchers.IO) { snapshotManager.markPaused(snap.id, "内容超出单次请求预算") }
             localError.value = "内容超出本机单次请求预算，请缩短历史范围或取消附件。"
             return@operate
         }
+        if (!reviewConfirmed) {
+            val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(snap.id) }
+            val reasons = computeHighRiskReviewReasons(finalPlan, retry != null, snapRow?.estimatedCostMicros, recoveredSource)
+            if (reasons.isNotEmpty()) {
+                val profile = container.profileForIdOrNull(finalPlan.providerProfileId)
+                pendingReview.value = PendingSendReview(
+                    snapshotId = snap.id,
+                    plan = finalPlan,
+                    reasons = reasons,
+                    providerLabel = snapRow?.providerLabel ?: profile?.label ?: finalPlan.providerProfileId,
+                    endpointHost = snapRow?.endpointHost ?: "",
+                    budgetLimitCnyMicros = snapRow?.budgetLimitMicros,
+                    estimatedHighCnyMicros = snapRow?.estimatedCostMicros,
+                    demoMode = snapRow?.demoMode ?: demo,
+                    clearDraftAfterSend = edit == null && retry == null,
+                    draftTextSnapshot = draft.value,
+                    stagedSnapshot = staged.value,
+                )
+                return@operate
+            }
+        }
         val started = admitAndStart(snap.id, finalPlan.copy(sendSnapshotId = snap.id), fromQueue = false)
         if (started && edit == null && retry == null) {
             if (draft.value == content) draft.value = ""
             if (staged.value == drafts) staged.value = emptyList()
+        }
+    }
+
+    fun confirmPendingReview() {
+        val review = pendingReview.value ?: return
+        pendingReview.value = null
+        operate {
+            val started = admitAndStart(review.snapshotId, review.plan.copy(sendSnapshotId = review.snapshotId), fromQueue = false)
+            if (started && review.clearDraftAfterSend) {
+                if (draft.value == review.draftTextSnapshot) draft.value = ""
+                if (staged.value == review.stagedSnapshot) staged.value = emptyList()
+            }
+        }
+    }
+
+    fun cancelPendingReview() {
+        val review = pendingReview.value ?: return
+        pendingReview.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.database.sendSnapshotDao().delete(review.snapshotId) }
         }
     }
 
@@ -554,12 +706,18 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun taskSharedSummaryPoolKey(): String {
+        val latestUser = withContext(Dispatchers.IO) {
+            runCatching { container.database.agentRunDao().getLatestForConversation(id)?.userMessageId }.getOrNull()
+        }
+        return if (latestUser != null) "task:user:$latestUser" else "task:leaf:${path.value.lastOrNull()?.id ?: "root"}"
+    }
+
     fun stopAndKeepBudgetResults() {
         val blocked = budgetBlock.value ?: return
         budgetBlock.value = null
-        if (blocked.poolKey.startsWith("run:")) {
-            coordinator.stopIfCurrent(id, blocked.poolKey.removePrefix("run:"))
-        }
+        val currentRunId = coordinator.tasks.value[id]?.runId
+        if (currentRunId != null) coordinator.stopIfCurrent(id, currentRunId) else coordinator.stop(id)
     }
 
     fun shrinkScopeForBudget() {
@@ -619,17 +777,41 @@ class ChatViewModel(
         val files = staged.value
         if (text.isBlank() && files.isEmpty()) return
         val dirId = UUID.randomUUID().toString()
-        val model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: activeProfile.value.defaultModel
+        val capturedProfile = activeProfile.value
+        val capturedProfileId = capturedProfile.id
+        val capturedBaseUrl = capturedProfile.baseUrl
+        val model = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value.takeIf { it.isNotBlank() } ?: capturedProfile.defaultModel
         val th = thinking.value
         val mode = permissionMode.value
         draft.value = ""
         staged.value = emptyList()
         viewModelScope.launch {
+            data class CapturedEnv(val cred: String, val demo: Boolean, val rev: Long, val prevRun: String?, val leaf: String?)
             try {
+                val before = withContext(Dispatchers.IO) {
+                    container.recovered.await()
+                    val cred = container.apiKeyStore.credentialVersion(capturedProfileId)
+                    val demo = container.settingsStore.demoModeEnabled.first()
+                    val rev = container.settingsStore.policySnapshot().revision
+                    val prevRun = container.database.agentRunDao().getLatestForConversation(id)?.id
+                    val leaf = repo.getConversation(id)?.currentLeafId
+                    CapturedEnv(cred, demo, rev, prevRun, leaf)
+                }
                 val copied = withContext(Dispatchers.IO) { copyForQueue(dirId, files) }
                 withContext(Dispatchers.IO) {
-                    val prevRunId = container.database.agentRunDao().getLatestForConversation(id)?.id
-                    val leaf = repo.getConversation(id)?.currentLeafId
+                    val credAfter = container.apiKeyStore.credentialVersion(capturedProfileId)
+                    val demoAfter = container.settingsStore.demoModeEnabled.first()
+                    val revAfter = container.settingsStore.policySnapshot().revision
+                    val profileAfter = activeProfile.value
+                    val leafAfter = repo.getConversation(id)?.currentLeafId
+                    fun normBase(u: String): String = runCatching { com.example.dalyoko.data.ProviderBaseUrlValidator.normalize(u) }.getOrElse { u }
+                    val diffs = mutableListOf<String>()
+                    if (profileAfter.id != capturedProfileId || normBase(profileAfter.baseUrl) != normBase(capturedBaseUrl)) diffs += "服务商已切换"
+                    if (demoAfter != before.demo) diffs += "离线演示模式已切换"
+                    if (revAfter != before.rev) diffs += "权限或工具授权已变化"
+                    if (credAfter != before.cred) diffs += "凭据已变化"
+                    if (leafAfter != before.leaf) diffs += "分支位置已变化"
+                    val changed = diffs.isNotEmpty()
                     snapshotManager.createQueuedSnapshot(
                         conversationId = id,
                         draftText = text,
@@ -637,12 +819,18 @@ class ChatViewModel(
                         model = model,
                         thinking = th,
                         permissionMode = mode,
-                        profileId = activeProfile.value.id,
-                        previousRunId = prevRunId,
-                        expectedLeaf = leaf,
+                        profileId = capturedProfileId,
+                        previousRunId = before.prevRun,
+                        expectedLeaf = before.leaf,
+                        baseUrlOverride = normBase(capturedBaseUrl),
+                        credentialVersionOverride = before.cred,
+                        demoModeOverride = before.demo,
+                        policyRevisionOverride = before.rev,
+                        initialStatus = if (changed) SendSnapshotStatuses.PAUSED else SendSnapshotStatuses.QUEUED,
+                        pauseReasonOverride = if (changed) "入队复制附件期间发送环境变化（${diffs.joinToString("、")}），已按入队时环境冻结并暂停，请确认后手动发送" else null,
                     )
+                    if (!changed && !coordinator.busy(id)) triggerDrain()
                 }
-                if (!coordinator.busy(id)) triggerDrain()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
@@ -747,14 +935,14 @@ class ChatViewModel(
                         require(!created || chat != null) { "会话已删除" }
                         val allRows = repo.getAllMessages(id)
                         val allFiles = container.database.attachmentDao().getByConversation(id)
-                        val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: activeProfile.value.defaultModel
+                        val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
                         planTurn(id, chat, allRows, allFiles, text, files, model, thinking.value,
                             permissionMode.value != AgentPermissionMode.CHAT,
                             permissionMode = permissionMode.value, providerProfileId = activeProfile.value.id)
                     }
                     if (plan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
                     val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan) }
-                    if (!admitAndStart(snap.id, plan.copy(sendSnapshotId = snap.id), fromQueue = false)) {
+                    if (!admitAndStart(snap.id, plan.copy(sendSnapshotId = snap.id, budgetPoolKey = "task:user:${plan.user.id}"), fromQueue = false)) {
                         if (draft.value.isBlank()) draft.value = text
                         if (staged.value.isEmpty()) staged.value = files
                     }
@@ -789,14 +977,14 @@ class ChatViewModel(
                     userPrompt = ContextCompactor.buildUserPrompt(demoChunks.first(), focus),
                     model = model, thinking = "off", providerProfileId = profileId,
                     budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true,
+                    budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = true,
                 )
             }
             // Demo multi-chunk also covers all slices; completeOnce(expectedDemoMode=true) stays local with 0 model calls.
             return ContextCompactor.summarizeLayers(
                 chunks = demoChunks, focus = focus,
-                summarizePart = { chunk, _, _, f -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(chunk, f), model, providerProfileId = profileId, budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true) },
-                mergeSummaries = { combined, f, _ -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(combined, f), model, providerProfileId = profileId, budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = true) },
+                summarizePart = { chunk, _, _, f -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(chunk, f), model, providerProfileId = profileId, budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = true) },
+                mergeSummaries = { combined, f, _ -> coordinator.completeOnce(ContextCompactor.SYSTEM_PROMPT, ContextCompactor.buildUserPrompt(combined, f), model, providerProfileId = profileId, budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = true) },
             )
         }
         val chunks = ContextCompactor.buildFullCoverageChunks(path, ContextCompactor.MAX_TRANSCRIPT_CHARS)
@@ -806,7 +994,7 @@ class ChatViewModel(
                 userPrompt = ContextCompactor.buildUserPrompt(chunks.first(), focus),
                 model = model, thinking = "off", providerProfileId = profileId,
                 budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+                budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = false,
             )
         }
         return ContextCompactor.summarizeLayers(
@@ -817,7 +1005,7 @@ class ChatViewModel(
                     userPrompt = "【第 ${partIndex + 1}/$totalParts 连续片段】\n" + chunk + (if (f.isNotBlank()) "\n\n【用户关注点】\n$f" else ""),
                     model = model, thinking = "off", providerProfileId = profileId,
                     budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+                    budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = false,
                 )
             },
             mergeSummaries = { combined, f, isFinalMerge ->
@@ -829,7 +1017,7 @@ class ChatViewModel(
                     ),
                     model = model, thinking = "off", providerProfileId = profileId,
                     budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                    budgetPoolKey = "conv:$id", budgetConversationId = id, expectedDemoMode = false,
+                    budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id, expectedDemoMode = false,
                 )
             },
         )
@@ -1269,7 +1457,7 @@ class ChatViewModel(
                                     userPrompt = seg.transcript,
                                     model = model, thinking = "off", providerProfileId = profileId,
                                     budgetKind = com.example.dalyoko.data.budget.AttemptKinds.SUMMARY,
-                                    budgetPoolKey = "conv:$id", budgetConversationId = id,
+                                    budgetPoolKey = taskSharedSummaryPoolKey(), budgetConversationId = id,
                                     expectedDemoMode = demo,
                                 )
                             }
@@ -1369,6 +1557,7 @@ class ChatViewModel(
                     val batchDir = File(root, batchId).canonicalFile
                     require(batchDir.parentFile == root) { "持久任务附件目录无效" }
                     if (files.isNotEmpty()) batchDir.mkdirs()
+                    val durableAtts = ArrayList<AttachmentEntity>()
                     val refsJson = kotlinx.serialization.json.buildJsonArray {
                         for (a in files) {
                             val src = a.localPath?.let { File(it) }
@@ -1376,6 +1565,7 @@ class ChatViewModel(
                             val dest = File(batchDir, a.id)
                             src.copyTo(dest, overwrite = false)
                             require(dest.isFile && dest.length() == src.length()) { "附件持久复制不完整：${a.fileName}" }
+                            durableAtts += a.copy(localPath = dest.absolutePath, sizeBytes = dest.length())
                             add(
                                 kotlinx.serialization.json.buildJsonObject {
                                     put("kind", kotlinx.serialization.json.JsonPrimitive("durable"))
@@ -1389,7 +1579,17 @@ class ChatViewModel(
                             )
                         }
                     }.toString()
-                    container.persistentTaskScheduler.enqueue(
+                    val modeEnum = permissionMode.value
+                    val baseTurnPlan = planTurn(
+                        id = id, conversation = chat,
+                        all = repo.getAllMessages(id),
+                        attachments = container.database.attachmentDao().getByConversation(id),
+                        text = text, drafts = durableAtts, model = modelForTask,
+                        thinking = thinking.value, taskMode = modeEnum != AgentPermissionMode.CHAT,
+                        permissionMode = modeEnum, providerProfileId = profileId,
+                    )
+                    val snap = snapshotManager.createFromPlan(baseTurnPlan)
+                    val entity = container.persistentTaskScheduler.enqueue(
                         conversationId = id, draftText = text,
                         title = text.take(24).ifBlank { "附件任务" },
                         attachmentRefsJson = refsJson,
@@ -1397,7 +1597,18 @@ class ChatViewModel(
                         providerProfileId = profileId,
                         model = modelForTask,
                         permissionMode = modeStorageKey,
+                        snapshotId = snap.id,
                         initialState = ScheduleStates.PENDING_CONFIRM,
+                    )
+                    val cfg = container.settingsStore.budgetConfigSnapshot()
+                    val nowMs = System.currentTimeMillis()
+                    container.database.budgetDao().insertPoolIgnore(
+                        com.example.dalyoko.data.local.BudgetPoolEntity(
+                            poolKey = "task:scheduled:${entity.id}",
+                            limitMicros = snap.budgetLimitMicros ?: cfg.limits.taskLimitMicros,
+                            maxRequests = cfg.limits.taskMaxRequests,
+                            createdAt = nowMs, updatedAt = nowMs,
+                        ),
                     )
                 }
                 if (draft.value == text) draft.value = ""
@@ -1427,6 +1638,7 @@ class ChatViewModel(
     }
 
     fun confirmScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.persistentTaskScheduler.confirmAndRun(taskId) } }
+    fun rebindScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.rebindScheduledTaskSnapshot(taskId) } }
     fun stopScheduledTask(taskId: String) { viewModelScope.launch(Dispatchers.IO) { container.persistentTaskScheduler.stopTask(taskId) } }
     fun deleteScheduledTask(taskId: String) {
         viewModelScope.launch(Dispatchers.IO) {

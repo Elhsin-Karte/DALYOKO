@@ -7,6 +7,8 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
+const val DALYOKO_DATABASE_VERSION = 11
+
 @Database(
     entities = [
         ConversationEntity::class,
@@ -41,7 +43,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RunAcceptanceSpecEntity::class,
         RunExpectedArtifactEntity::class,
     ],
-    version = 11,
+    version = DALYOKO_DATABASE_VERSION,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {

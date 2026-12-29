@@ -161,7 +161,7 @@ fun UsageLedgerSection(container: AppContainer) {
                 Column(Modifier.weight(1f)) {
                     Text("${r.providerMatch} · ${r.modelPattern}（${r.currency}）", style = MaterialTheme.typography.bodySmall)
                     Text(
-                        "命中 ¥${PriceCalculator.formatYuan(r.cacheHitMicrosPerMillion, 4)} / 未命中 ${PriceCalculator.formatYuan(r.cacheMissMicrosPerMillion, 4)} / 写 ${PriceCalculator.formatYuan(r.cacheWriteMicrosPerMillion, 4)} / 出 ${PriceCalculator.formatYuan(r.outputMicrosPerMillion, 4)}（每百万 Token）· 生效 ${r.effectiveFrom}",
+                        formatCustomRulePriceLine(r),
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }

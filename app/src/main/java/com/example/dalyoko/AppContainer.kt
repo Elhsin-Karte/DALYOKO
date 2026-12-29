@@ -109,6 +109,8 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 else com.example.dalyoko.harness.WorkspaceFiles.appWorkspace()
             },
             runMissingExecutor = { plan -> executeMissingItemsRun(plan) },
+            currentPermissionModeProvider = { settingsStore.policySnapshot().mode },
+            demoModeActiveProvider = { isDemoModeActive() },
         )
     }
 
@@ -132,11 +134,12 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         // Start accepted but commit failed before run row persisted -> model never called, do not count failure.
         if (run == null) {
             val stateErr = taskCoordinator.tasks.value[cid]?.error
-            return com.example.dalyoko.harness.MissingRunExecOutcome("START_REJECTED", runId, stateErr ?: "补缺提交前校验未通过，未发起模型调用")
+            val st = if (com.example.dalyoko.data.budget.isBudgetRelatedErrorText(stateErr)) "BUDGET_BLOCKED" else "START_REJECTED"
+            return com.example.dalyoko.harness.MissingRunExecOutcome(st, runId, stateErr ?: "补缺提交前校验未通过，未发起模型调用")
         }
         val mappedStatus = when {
             run.status == com.example.dalyoko.data.local.RunStatuses.FAILED &&
-                (run.error?.contains("预算") == true || run.error?.contains("budget", true) == true) -> "BUDGET_BLOCKED"
+                com.example.dalyoko.data.budget.isBudgetRelatedErrorText(run.error) -> "BUDGET_BLOCKED"
             run.status == com.example.dalyoko.data.local.RunStatuses.CANCELLED ||
                 run.status == com.example.dalyoko.data.local.RunStatuses.INTERRUPTED -> "CANCELLED"
             else -> run.status
@@ -156,6 +159,8 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             modelProvider = { activeProfile.value.defaultModel },
             demoWorkspaceProvider = { com.example.dalyoko.harness.WorkspaceFiles.demoWorkspace() },
             demoModeProvider = { isDemoModeActive() },
+            baseUrlProvider = { pid -> profileForIdOrNull(pid)?.baseUrl.orEmpty() },
+            credentialVersionProvider = { pid -> apiKeyStore.credentialVersion(pid) },
         )
     }
 
@@ -198,7 +203,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 com.example.dalyoko.harness.trial.BranchExecResult(
                     com.example.dalyoko.data.local.TrialStatuses.STOPPED, runId, lastMsg?.content.orEmpty(), run?.error,
                 )
-            run?.status == com.example.dalyoko.data.local.RunStatuses.FAILED && (run.error?.contains("预算") == true || run.error?.contains("budget", true) == true) ->
+            run?.status == com.example.dalyoko.data.local.RunStatuses.FAILED && com.example.dalyoko.data.budget.isBudgetRelatedErrorText(run.error) ->
                 com.example.dalyoko.harness.trial.BranchExecResult(
                     com.example.dalyoko.data.local.TrialStatuses.BUDGET_STOPPED, runId, lastMsg?.content.orEmpty(), run.error,
                 )
@@ -284,14 +289,32 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 reason = "任务绑定的分支节点已不存在，未切换分支执行",
             )
         }
+        val snapForExec = task.snapshotId?.let { sid -> database.sendSnapshotDao().get(sid) }
+        if (task.snapshotId != null) {
+            if (snapForExec == null || snapForExec.providerProfileId != task.providerProfileId || snapForExec.model != task.model) {
+                return com.example.dalyoko.harness.TaskRunOutcome(
+                    com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
+                    reason = "持久任务绑定的发送快照缺失或模型/服务商记录不一致，未启动模型请求，请核对任务环境",
+                )
+            }
+            val admitRes = sendSnapshotManager.admit(snapForExec.id)
+            if (!admitRes.ok) {
+                return com.example.dalyoko.harness.TaskRunOutcome(
+                    com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
+                    reason = "持久任务发送环境变化，未执行（未发起模型请求）：${admitRes.reason ?: "环境核对未通过"}",
+                )
+            }
+        }
         val convForPlan = initialConv.copy(currentLeafId = targetBranchLeaf)
         val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
+        val execModel = snapForExec?.model?.takeIf { it.isNotBlank() } ?: task.model.ifBlank { activeProfile.value.defaultModel }
+        val execThinking = snapForExec?.thinking ?: "auto"
         val basePlan = try {
             com.example.dalyoko.harness.planTurn(
                 id = cid, conversation = convForPlan, all = allRows, attachments = allFiles,
                 text = task.draftText, drafts = chosenDrafts,
-                model = task.model.ifBlank { activeProfile.value.defaultModel },
-                thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
+                model = execModel,
+                thinking = execThinking, taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
                 permissionMode = mode, providerProfileId = task.providerProfileId,
             )
         } catch (e: Exception) {
@@ -299,7 +322,12 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = e.message ?: "任务上下文校验未通过",
             )
         }
-        val plan = basePlan.copy(toolWhitelist = whitelist, preserveBrowserLeaf = true)
+        val plan = basePlan.copy(
+            toolWhitelist = whitelist, preserveBrowserLeaf = true,
+            sendSnapshotId = snapForExec?.id,
+            expectedDemoMode = snapForExec?.demoMode,
+            budgetPoolKey = if (snapForExec != null) "task:scheduled:${task.id}" else basePlan.budgetPoolKey,
+        )
         val runId = taskCoordinator.startWithRunId(plan)
             ?: return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "当前会话正有任务运行或分支已变化，未重复启动",
@@ -337,7 +365,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             }
             status == com.example.dalyoko.data.local.RunStatuses.CANCELLED || status == com.example.dalyoko.data.local.RunStatuses.INTERRUPTED ->
                 com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.INTERRUPTED, runId, reason = "任务运行被取消或中断")
-            status == com.example.dalyoko.data.local.RunStatuses.FAILED && finalRun.error?.contains("预算") == true ->
+            status == com.example.dalyoko.data.local.RunStatuses.FAILED && com.example.dalyoko.data.budget.isBudgetRelatedErrorText(finalRun.error) ->
                 com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.BUDGET_EXCEEDED, runId, reason = finalRun.error)
             else -> com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, runId, reason = finalRun.error ?: "运行结果待核对，不自动重跑扣费",
@@ -347,6 +375,29 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     fun profileForIdOrNull(id: String): ProviderProfile? =
         profilesById[id] ?: if (id == DEEPSEEK_PROFILE_ID) BUILT_IN_DEEPSEEK_PROFILE else null
+
+    /** A05: explicit user-triggered rebind of a scheduled task's send snapshot to the CURRENT environment. */
+    suspend fun rebindScheduledTaskSnapshot(taskId: String): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val task = database.scheduledTaskDao().get(taskId) ?: return@withContext false
+        val snapId = task.snapshotId ?: return@withContext false
+        val snap = database.sendSnapshotDao().get(snapId) ?: return@withContext false
+        val plan = sendSnapshotManager.buildPlanForSnapshot(snap)
+        val refreshed = sendSnapshotManager.updateFromPlan(snap.id, plan, clearPreviousRun = false)
+        val nowMs = System.currentTimeMillis()
+        database.scheduledTaskDao().upsert(
+            task.copy(
+                state = com.example.dalyoko.data.local.ScheduleStates.PENDING_CONFIRM,
+                reason = "已按当前环境重新绑定发送快照（端点/凭据版本/演示状态/权限版本/预算已刷新），请核对差异后确认执行",
+                updatedAt = nowMs,
+            ),
+        )
+        refreshed.budgetLimitMicros?.let { lim ->
+            database.budgetDao().insertPoolIgnore(
+                com.example.dalyoko.data.local.BudgetPoolEntity("task:scheduled:${task.id}", lim, settingsStore.budgetConfigSnapshot().limits.taskMaxRequests, nowMs, nowMs),
+            )
+        }
+        true
+    }
 
     fun isDemoModeActive(): Boolean = demoModeActive
 
@@ -421,5 +472,21 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             loadKeyForProfile = { pid -> apiKeyStore.load(pid) },
             profileProvider = { pid -> profileForIdOrNull(pid) },
         )
+    }
+
+    fun resolveWorkspaceFor(demo: Boolean, customWorkspaceRoot: String? = null): com.example.dalyoko.harness.WorkspaceFiles {
+        if (!customWorkspaceRoot.isNullOrBlank()) {
+            val dir = java.io.File(customWorkspaceRoot).canonicalFile
+            require(dir.isDirectory && !java.nio.file.Files.isSymbolicLink(java.io.File(customWorkspaceRoot).toPath())) { "自定义工作区不可用：$customWorkspaceRoot" }
+            return com.example.dalyoko.harness.WorkspaceFiles(dir)
+        }
+        return if (demo) com.example.dalyoko.harness.WorkspaceFiles.demoWorkspace() else com.example.dalyoko.harness.WorkspaceFiles.appWorkspace()
+    }
+
+    suspend fun enableOfflineDemoAndSeedArchive(): List<String> {
+        settingsStore.setDemoMode(true)
+        kotlinx.coroutines.withTimeout(5_000) { while (!isDemoModeActive()) kotlinx.coroutines.delay(20) }
+        val ids = demoArchiveSeeder.seed()
+        return ids.map { id -> id to (database.conversationDao().get(id)?.createdAt ?: Long.MAX_VALUE) }.sortedBy { it.second }.map { it.first }
     }
 }

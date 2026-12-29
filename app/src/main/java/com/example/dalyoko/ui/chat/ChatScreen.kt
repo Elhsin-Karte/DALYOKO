@@ -58,7 +58,7 @@ fun ChatScreen(
     val localError by vm.localError.collectAsStateWithLifecycle()
     val thinking by vm.thinking.collectAsStateWithLifecycle()
     val defaultModel by vm.defaultModel.collectAsStateWithLifecycle()
-    val model = chat?.modelId ?: defaultModel
+    val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel
     val models by vm.models.collectAsStateWithLifecycle()
     val staged by vm.staged.collectAsStateWithLifecycle()
     val demoMode by vm.demoMode.collectAsStateWithLifecycle()
@@ -237,35 +237,43 @@ fun ChatScreen(
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (messages.isEmpty() && !running) {
-                    Column(Modifier.align(Alignment.Center).padding(horizontal = 30.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Surface(shape = RoundedCornerShape(23.dp), color = MaterialTheme.colorScheme.primary) {
-                            Icon(if (taskMode) Icons.Outlined.Build else Icons.Outlined.AutoAwesome, null, Modifier.padding(18.dp).size(32.dp))
-                        }
-                        Text(if (taskMode) "今天想完成什么？" else "从这里开始", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                    var showWelcomeBackup by remember { mutableStateOf(false) }
+                    Column(
+                        Modifier.align(Alignment.Center).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(if (taskMode) "今天想完成什么？" else "从这里开始", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                         Text(
-                            when {
-                                demoMode -> "离线演示模式已开启：直接发消息即可体验流式公式、表格、代码高亮和工具扫描，不消耗 token。"
-                                !key -> "还没有 API 密钥？可以先开启离线演示模式，或一键生成本地多分支档案体验完整功能。"
-                                taskMode -> "工具将在手机上运行，写入前会请你确认。"
-                                else -> "输入问题，或从过去的一段对话继续。"
-                            },
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            if (demoMode) "离线演示模式已开启：可直接进入示例档案体验，或选择其他入口。"
+                            else "选择一种方式开始使用；示例档案会自动开启离线演示，无需密钥。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (!demoMode || !key) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (!demoMode) Button(onClick = { scope.launch { container.settingsStore.setDemoMode(true) } }) {
-                                Text("开启离线演示模式")
-                            }
-                            OutlinedButton(onClick = {
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
                                 scope.launch {
-                                    val ids = container.demoArchiveSeeder.seed()
+                                    val ids = container.enableOfflineDemoAndSeedArchive()
                                     ids.firstOrNull()?.let { onNavigate("chat/${Uri.encode(it)}") }
                                 }
-                            }) { Text("生成演示档案") }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            TextButton({ onNavigate("import") }) { Text("导入对话") }
-                            TextButton({ onNavigate(if (taskMode) "files" else "history") }) { Text(if (taskMode) "工作区文件" else "查看历史") }
+                            },
+                        ) { Text("立即体验（离线演示示例）") }
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    val ids = container.enableOfflineDemoAndSeedArchive()
+                                    ids.firstOrNull()?.let { onNavigate("chat/${Uri.encode(it)}") }
+                                }
+                            },
+                        ) { Text("生成演示档案") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { onNavigate("settings") }) { Text("连接 AI 服务") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { onNavigate("import") }) { Text("导入历史对话") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showWelcomeBackup = true }) { Text("恢复已有数据") }
+                        TextButton(onClick = { onNavigate(if (taskMode) "files" else "history") }) { Text(if (taskMode) "工作区文件" else "查看历史") }
+                        val vLines = remember { com.example.dalyoko.versionDisplayLines(com.example.dalyoko.AppBuildInfo.fromContext(context)) }
+                        Text(vLines.joinToString("\n"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (showWelcomeBackup) {
+                            com.example.dalyoko.ui.settings.BackupRestoreDialog(container = container, onClose = { showWelcomeBackup = false })
                         }
                     }
                 } else Timeline(messages, all, attachments, approvals, running, task?.streamingContent.orEmpty(),
@@ -279,7 +287,7 @@ fun ChatScreen(
                     maxLines = 3, overflow = TextOverflow.Ellipsis, color = if (issue != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!key) TextButton({ onNavigate("settings") }) { Text("设置密钥") }
                 else {
-                    if (messages.isNotEmpty() && task?.error != null) TextButton({ vm.prepare(retry = messages.last()) }, enabled = idle) { Text("重试") }
+                    if (messages.isNotEmpty() && task?.error != null) TextButton({ scope.launch { vm.retryLastErrorSuspend() } }, enabled = idle) { Text("重试") }
                     TextButton(vm::clearError) { Text("关闭") }
                 }
             }
@@ -402,6 +410,7 @@ fun ChatScreen(
                         onConfirm = { vm.confirmScheduledTask(it) },
                         onStop = { vm.stopScheduledTask(it) },
                         onDelete = { vm.deleteScheduledTask(it) },
+                        onRebind = { vm.rebindScheduledTask(it) },
                     )
                 }
             }
@@ -644,6 +653,10 @@ fun ChatScreen(
     if (sheet == "contextEditor") ContextEditorSheet(vm, onClose = { sheet = "" })
     if (sheet == "runAcceptance") {
         RunAcceptanceSheet(container, conversationId, task?.runId, onClose = { sheet = "" })
+    }
+    val pendingReviewState by vm.pendingReview.collectAsStateWithLifecycle()
+    pendingReviewState?.let { review ->
+        SendReviewDialog(review = review, onConfirm = { vm.confirmPendingReview() }, onDismiss = { vm.cancelPendingReview() })
     }
     budgetBlock?.let { block ->
         BudgetChoiceDialog(

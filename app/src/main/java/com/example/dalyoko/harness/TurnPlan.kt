@@ -39,6 +39,7 @@ data class TurnPlan(
     val writePathAllowlist: Set<String>? = null,
     val expectedDemoMode: Boolean? = null,
     val preserveBrowserLeaf: Boolean = false,
+    val permissionCeiling: AgentPermissionMode? = null,
 ) {
     val user get() = path.last()
     val selected: List<MessageEntity> = historyLimit?.let { limit ->
@@ -214,6 +215,7 @@ internal suspend fun TurnPlan.toRequestMessages(
                 MessageRoles.USER -> AgentRole.USER
                 MessageRoles.ASSISTANT -> AgentRole.ASSISTANT
                 MessageRoles.TOOL -> AgentRole.TOOL
+                MessageRoles.SYSTEM -> AgentRole.SYSTEM
                 else -> error("Unsupported stored message role: ${entity.role}")
             },
             content = entity.content,

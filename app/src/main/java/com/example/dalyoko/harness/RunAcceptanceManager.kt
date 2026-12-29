@@ -28,7 +28,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 @Serializable
@@ -112,6 +115,8 @@ class RunAcceptanceManager(
     private val db: AppDatabase,
     private val workspaceProvider: (preferDemo: Boolean) -> WorkspaceFiles,
     private val runMissingExecutor: suspend (TurnPlan) -> MissingRunExecOutcome,
+    private val currentPermissionModeProvider: (suspend () -> AgentPermissionMode)? = null,
+    private val demoModeActiveProvider: (suspend () -> Boolean)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val retryMutex = Mutex()
@@ -172,6 +177,15 @@ class RunAcceptanceManager(
             val resolvedModel = model ?: existingSpec?.model ?: run?.modelId ?: "deepseek-flash"
             val resolvedInputSeed = inputSeed ?: existingSpec?.inputSeed
                 ?: run?.let { r -> db.messageDao().get(r.userMessageId)?.content } ?: ""
+            val runEnvObj = run?.let { r ->
+                db.agentRunDao().getSteps(r.id).lastOrNull { it.kind == "RUN_ENV" }?.detail
+            }?.let { raw -> runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() }
+            val runEnvPerm = runEnvObj?.get("permissionMode")?.jsonPrimitive?.content
+                ?.let { raw -> runCatching { AgentPermissionMode.fromStorage(raw) }.getOrNull() }?.storageKey
+            val runEnvDemo = runEnvObj?.get("demoMode")?.jsonPrimitive?.content?.toBooleanStrictOrNull()
+            val runEnvWorkspace = runEnvObj?.get("workspaceRoot")?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+            val resolvedWorkspace = resolvedWorkspaceRoot ?: runEnvWorkspace
             val specEntity = RunAcceptanceSpecEntity(
                 runId = runId,
                 conversationId = cid,
@@ -181,12 +195,12 @@ class RunAcceptanceManager(
                 deliveredCount = 0,
                 providerProfileId = resolvedProviderId,
                 model = resolvedModel,
-                permissionMode = permissionMode ?: existingSpec?.permissionMode ?: AgentPermissionMode.AUTO_EDIT.storageKey,
+                permissionMode = permissionMode ?: runEnvPerm ?: existingSpec?.permissionMode ?: AgentPermissionMode.ASK.storageKey,
                 budgetPoolKey = budgetPoolKey ?: existingSpec?.budgetPoolKey
                     ?: db.budgetDao().getByRun(runId).firstOrNull()?.poolKey ?: "run:$runId",
                 inputSeed = resolvedInputSeed,
-                preferDemo = if (workspaceRootPath != null || existingSpec?.workspaceRootPath != null) false else preferDemo || (existingSpec?.preferDemo == true),
-                workspaceRootPath = resolvedWorkspaceRoot,
+                preferDemo = runEnvDemo ?: (if (resolvedWorkspace != null) false else preferDemo || (existingSpec?.preferDemo == true)),
+                workspaceRootPath = resolvedWorkspace,
                 createdAt = existingSpec?.createdAt ?: now,
                 updatedAt = now,
             )
@@ -682,7 +696,24 @@ class RunAcceptanceManager(
             append("写完后用一句话简述补齐结果。")
         }
 
-        val modeEnum = AgentPermissionMode.fromStorage(spec.permissionMode)
+        val activeDemoNow = demoModeActiveProvider?.invoke()
+        if (activeDemoNow != null && activeDemoNow != spec.preferDemo) {
+            return MissingRetryOutcome(
+                executed = false, stopped = false,
+                reason = "当前运行环境与原任务环境不一致（原任务为${if (spec.preferDemo) "离线演示" else "真实接口"}环境），已暂停补缺且未发起模型请求（连续失败计数不变）；请恢复原环境或重新确认后再补缺",
+                summary = before,
+            )
+        }
+        val originalMode = AgentPermissionMode.fromStorage(spec.permissionMode)
+        val globalMode = currentPermissionModeProvider?.invoke()
+        val modeEnum = if (globalMode != null) ExecutionPolicy.minMode(originalMode, globalMode) else originalMode
+        if (modeEnum == AgentPermissionMode.CHAT || modeEnum == AgentPermissionMode.PLAN) {
+            return MissingRetryOutcome(
+                executed = false, stopped = false,
+                reason = "补缺需要文件写入工具权限，原授权与当前授权的交集为「${modeEnum.label}」，未发起模型请求（连续失败计数不变）；请将权限切至逐次审批或自动编辑后重试",
+                summary = before,
+            )
+        }
         val conv = db.conversationDao().get(spec.conversationId)
             ?: return MissingRetryOutcome(false, true, "原会话已不存在，未启动补缺", before)
 
@@ -729,8 +760,9 @@ class RunAcceptanceManager(
             customWorkspaceRoot = spec.workspaceRootPath,
             toolWhitelist = RETRY_TOOL_WHITELIST,
             writePathAllowlist = allowPaths,
-            expectedDemoMode = if (spec.workspaceRootPath.isNullOrBlank()) spec.preferDemo else null,
+            expectedDemoMode = spec.preferDemo,
             preserveBrowserLeaf = true,
+            permissionCeiling = originalMode,
         )
         if (plan.tooLarge) {
             return MissingRetryOutcome(false, true, "补缺上下文超出单次请求预算上限，未启动模型调用", before)

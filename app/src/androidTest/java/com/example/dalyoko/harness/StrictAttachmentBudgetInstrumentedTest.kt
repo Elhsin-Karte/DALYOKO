@@ -328,7 +328,7 @@ class StrictAttachmentBudgetInstrumentedTest {
             val draftText = "请总结这份大型 PDF 报告的核心结论"
             vm.draft.value = draftText
             vm.staged.value = listOf(att)
-            vm.prepare()
+            vm.prepare(reviewConfirmed = true)
 
             withTimeout(15_000) {
                 while (
@@ -526,7 +526,7 @@ class StrictAttachmentBudgetInstrumentedTest {
             val draftText = "预算耗尽时也不能丢失的草稿文字"
             vm.draft.value = draftText
             vm.staged.value = listOf(att)
-            vm.prepare()
+            vm.prepare(reviewConfirmed = true)
 
             withTimeout(15_000) {
                 while (

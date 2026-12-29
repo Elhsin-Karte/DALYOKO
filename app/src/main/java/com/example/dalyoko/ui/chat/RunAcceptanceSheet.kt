@@ -142,12 +142,11 @@ fun RunAcceptanceSheet(
                             scope.launch {
                                 try {
                                     actionError = null
-                                    val modeKey = withContext(Dispatchers.IO) { container.settingsStore.permissionMode.first().storageKey }
-                                    manager.declareExpectations(
-                                        runId = r, specs = specs, userConfirmed = true,
-                                        permissionMode = modeKey,
-                                        preferDemo = container.isDemoModeActive(),
-                                    )
+                                    withContext(Dispatchers.IO) {
+                                        manager.declareExpectations(
+                                            runId = r, specs = specs, userConfirmed = true,
+                                        )
+                                    }
                                     actionMsg = "已确认预期成果并完成本地核验"
                                 } catch (e: Exception) {
                                     actionError = e.message ?: "保存预期成果失败"
