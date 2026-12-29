@@ -26,7 +26,7 @@
 ### 长跑模拟器稳定性与运行器加固（8.6.1 长跑实测教训）
 
 - 在 x86_64 主机上连续跑数十个含 Compose 界面的测试类并多次 `pm clear` 强杀进程后，模拟器默认（宿主 GPU 加速）渲染栈可能出现图形合成卡死（表现为 `bootanimation`/`composer3-service` 高占用、`load average` 超过 90、PackageManager 报 `Can't find service: package`），测试进程收到 `INSTRUMENTATION_ABORTED: System has crashed` 后模拟器重启。只读检查原始日志并单独复跑被中断的测试类，确认是环境/图形驱动状态问题而非业务断言失败。
-- 长跑全量测试建议用软件渲染冷启动模拟器（如 `emulator -avd ... -gpu swiftshader_indirect -noaudio -no-snapshot-save -no-snapshot-load`），并保证宿主机有足够空闲物理内存。
+- 长跑全量测试建议用软件渲染、足够 vCPU 核数并关闭动画冷启动模拟器（如 `emulator -avd ... -cores 4 -memory 2048 -gpu swiftshader_indirect -noaudio -no-snapshot-save -no-snapshot-load`），并保证宿主机有足够空闲物理内存。实测若只给模拟器 2 核，冷启动后 `system_server`/`gms` 后台活动造成 CPU PSI 压力 >90%，会把测试进程饿在 `Application.onCreate` 类校验阶段甚至拖出 SystemUI ANR 弹窗（弹窗抢焦点会导致 Android 10+ 剪贴板读取被拒 `ClipboardService: Denying clipboard access ... not in focus`）。开跑前应关闭动画（`window/transition/animator_duration_scale=0`）与后台自动同步，并等待 `/proc/loadavg` 1 分钟负载降到较低水平再逐类执行。
 - 全量运行器实现要点：
   - 使用 `Popen` 把 `am instrument` 标准输出直接重定向到日志文件句柄（不用管道 `subprocess.run`——子进程被杀后若有句柄残留会导致管道 EOF 永久等待），超时时用 `taskkill /F /T /PID` 杀整棵进程树（单类默认 900 s，1 GiB 负载类 1800 s）。
   - 识别 `INSTRUMENTATION_ABORTED`、`System has crashed`、`Process crashed` 与 `timedOut` 为失败（不可判成通过）。

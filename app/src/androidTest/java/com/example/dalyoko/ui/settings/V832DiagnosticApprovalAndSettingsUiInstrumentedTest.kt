@@ -92,27 +92,45 @@ class V832DiagnosticApprovalAndSettingsUiInstrumentedTest {
                 assertFalse("诊断报告绝不能包含敏感哨兵 $secret：\n$report", report.contains(secret))
             }
 
+            val visible = androidx.compose.runtime.mutableStateOf(true)
             composeRule.setContent {
-                DalyokoTheme(darkTheme = false) {
-                    DiagnosticReportDialog(container = container, onClose = {})
+                if (visible.value) {
+                    DalyokoTheme(darkTheme = false) {
+                        DiagnosticReportDialog(container = container, onClose = {})
+                    }
                 }
             }
-            composeRule.waitUntil(8_000) {
-                composeRule.onAllNodesWithText("数据库版本", substring = true).fetchSemanticsNodes().isNotEmpty()
-            }
-            composeRule.onNodeWithTag("diagnostic-report-preview").assertExists()
-            composeRule.onNodeWithText("复制到剪贴板").performClick()
-            composeRule.waitForIdle()
+            try {
+                composeRule.waitUntil(8_000) {
+                    composeRule.onAllNodesWithText("数据库版本", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("diagnostic-report-preview").assertExists()
+                composeRule.onNodeWithText("复制到剪贴板").performClick()
+                // Button writes clipboard inside scope.launch before setting copied=true UI label.
+                composeRule.waitUntil(6_000) {
+                    composeRule.onAllNodesWithText("已复制到系统剪贴板。").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
 
-            val cm = context.getSystemService(ClipboardManager::class.java)
-            val clip = cm?.primaryClip
-            assertNotNull("用户点击复制后剪贴板应有内容", clip)
-            val clipText = clip!!.getItemAt(0).coerceToText(context).toString()
-            assertTrue("复制到剪贴板的应是预览的脱敏报告全文（实际长度=${clipText.length}）", clipText.contains("数据库版本") && clipText.length > 200)
-            assertFalse("剪贴板内容同样不得含聊天哨兵", clipText.contains("ENC_CHAT_CANARY_9911") || clipText.contains("sk-canary-diag"))
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                var clip = cm?.primaryClip
+                kotlinx.coroutines.withTimeout(6_000) {
+                    while (clip == null || clip!!.itemCount == 0) {
+                        kotlinx.coroutines.delay(80)
+                        composeRule.waitForIdle()
+                        clip = cm?.primaryClip
+                    }
+                }
+                assertNotNull("用户点击复制后剪贴板应有内容", clip)
+                val clipText = clip!!.getItemAt(0).coerceToText(context).toString()
+                assertTrue("复制到剪贴板的应是预览的脱敏报告全文（实际长度=${clipText.length}）", clipText.contains("数据库版本") && clipText.length > 200)
+                assertFalse("剪贴板内容同样不得含聊天哨兵", clipText.contains("ENC_CHAT_CANARY_9911") || clipText.contains("sk-canary-diag"))
+            } finally {
+                runCatching { visible.value = false }
+                runCatching { composeRule.waitForIdle() }
+                runCatching { kotlinx.coroutines.delay(150) }
+            }
         } finally {
-            runCatching { composeRule.setContent {} }
-            runCatching { composeRule.waitForIdle() }
             runCatching { context.getSystemService(ClipboardManager::class.java)?.clearPrimaryClip() }
             container.appScope.coroutineContext[Job]?.let { it.cancelAndJoin() }
             runCatching { db.close() }
