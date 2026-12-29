@@ -27,16 +27,20 @@ suspend fun exportChatBackupToStreams(
     openInput: () -> InputStream?,
     encryptPassword: CharArray? = null,
     healthStore: BackupHealthStore = BackupHealthStore(context),
+    conversationIds: Set<String>? = null,
 ): ChatBackupExportSummary {
     if (encryptPassword != null && encryptPassword.size < DalyokoBackupCrypto.MIN_PASSWORD_LENGTH) {
         return ChatBackupExportSummary(false, "密码长度至少 ${DalyokoBackupCrypto.MIN_PASSWORD_LENGTH} 位，未开始导出", true, false, 0, 0, 0, false)
+    }
+    if (conversationIds != null && conversationIds.isEmpty()) {
+        return ChatBackupExportSummary(false, "未选择任何会话，未开始导出", encryptPassword != null, false, 0, 0, 0, false)
     }
     workTmpDir.mkdirs()
     val plainTmp = File(workTmpDir, "export-plain-${UUID.randomUUID()}.dalyoko")
     var encTmp: File? = null
     try {
         val engine = DalyokoBackupEngine(db, context)
-        val exp = engine.exportBackup(plainTmp)
+        val exp = engine.exportBackup(plainTmp, conversationIds = conversationIds)
         val partial = exp.status == BackupStatus.PARTIAL || !exp.coverage.isComplete
         val missing = exp.missingAttachments
         if (!exp.ok) {

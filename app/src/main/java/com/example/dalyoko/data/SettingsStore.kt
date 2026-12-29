@@ -51,6 +51,68 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[proUiModeKey] = enabled }
     }
 
+    private val privacySecureScreenKey = booleanPreferencesKey("privacy_secure_screen_enabled")
+    val privacySecureScreenEnabled: Flow<Boolean> = context.dataStore.data.map { it[privacySecureScreenKey] ?: false }
+    suspend fun setPrivacySecureScreenEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[privacySecureScreenKey] = enabled }
+    }
+
+    private val disabledContextPinsKey = stringSetPreferencesKey("disabled_context_pin_ids")
+    val disabledContextPinIds: Flow<Set<String>> = context.dataStore.data.map { it[disabledContextPinsKey] ?: emptySet() }
+    suspend fun setContextPinDisabled(pinId: String, disabled: Boolean) {
+        if (pinId.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val cur = prefs[disabledContextPinsKey].orEmpty()
+            prefs[disabledContextPinsKey] = if (disabled) cur + pinId else cur - pinId
+        }
+    }
+
+    suspend fun exportWhitelistedPreferences(): Map<String, String> {
+        val p = context.dataStore.data.first()
+        val out = LinkedHashMap<String, String>()
+        p[defaultModelKey]?.let { out["default_model"] = "str:$it" }
+        p[permissionModeKey]?.let { out["permission_mode"] = "str:$it" }
+        p[contextWindowTokensKey]?.let { out["context_window_tokens"] = "int:$it" }
+        p[prewarmSummaryKey]?.let { out["prewarm_summary_enabled"] = "bool:$it" }
+        p[subagentEnabledKey]?.let { out["subagent_enabled"] = "bool:$it" }
+        p[dailyBudgetMicrosKey]?.let { out["daily_budget_micros"] = "long:$it" }
+        p[taskBudgetMicrosKey]?.let { out["task_budget_micros"] = "long:$it" }
+        p[taskMaxRequestsKey]?.let { out["task_max_requests"] = "int:$it" }
+        p[strictBudgetModeKey]?.let { out["strict_budget_mode"] = "bool:$it" }
+        p[maxOutputTokensBudgetKey]?.let { out["max_output_tokens_budget"] = "int:$it" }
+        p[usdToCnyRateKey]?.let { out["usd_to_cny_rate"] = "str:$it" }
+        p[proUiModeKey]?.let { out["pro_ui_mode_enabled"] = "bool:$it" }
+        p[privacySecureScreenKey]?.let { out["privacy_secure_screen_enabled"] = "bool:$it" }
+        return out
+    }
+
+    suspend fun restoreWhitelistedPreferences(values: Map<String, String>) {
+        context.dataStore.edit { prefs ->
+            for ((k, raw) in values) {
+                val sep = raw.indexOf(':')
+                if (sep <= 0) continue
+                val type = raw.substring(0, sep)
+                val body = raw.substring(sep + 1)
+                when (k to type) {
+                    "default_model" to "str" -> prefs[defaultModelKey] = body
+                    "permission_mode" to "str" -> prefs[permissionModeKey] = body
+                    "usd_to_cny_rate" to "str" -> prefs[usdToCnyRateKey] = body
+                    "context_window_tokens" to "int" -> body.toIntOrNull()?.let { prefs[contextWindowTokensKey] = it }
+                    "task_max_requests" to "int" -> body.toIntOrNull()?.let { prefs[taskMaxRequestsKey] = it }
+                    "max_output_tokens_budget" to "int" -> body.toIntOrNull()?.let { prefs[maxOutputTokensBudgetKey] = it }
+                    "daily_budget_micros" to "long" -> body.toLongOrNull()?.let { prefs[dailyBudgetMicrosKey] = it }
+                    "task_budget_micros" to "long" -> body.toLongOrNull()?.let { prefs[taskBudgetMicrosKey] = it }
+                    "prewarm_summary_enabled" to "bool" -> prefs[prewarmSummaryKey] = (body == "true")
+                    "subagent_enabled" to "bool" -> prefs[subagentEnabledKey] = (body == "true")
+                    "strict_budget_mode" to "bool" -> prefs[strictBudgetModeKey] = (body == "true")
+                    "pro_ui_mode_enabled" to "bool" -> prefs[proUiModeKey] = (body == "true")
+                    "privacy_secure_screen_enabled" to "bool" -> prefs[privacySecureScreenKey] = (body == "true")
+                    else -> {}
+                }
+            }
+        }
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
 
     val defaultModel: Flow<String> = context.dataStore.data.map {

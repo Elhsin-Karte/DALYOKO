@@ -967,7 +967,7 @@ class V84SendSafetyAndBudgetInstrumentedTest {
             )
             assertTrue(poolKeysB.isNotEmpty())
             assertEquals("手动重试须沿用原逻辑任务预算池而非新 run 池", "task:user:${firstUser.id}", poolKeysB.first())
-            assertTrue(poolKeys.all { it == "task:user:${firstUser.id}" })
+            assertTrue("B03 所有模型尝试均应沿用同一逻辑任务预算池：$poolKeysB", poolKeysB.all { it == "task:user:${firstUser.id}" })
         } finally {
             runCatching { vm1?.viewModelScope?.cancel() }
             runCatching { vm2?.viewModelScope?.cancel() }

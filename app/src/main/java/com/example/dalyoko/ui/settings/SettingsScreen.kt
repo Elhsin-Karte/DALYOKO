@@ -88,6 +88,15 @@ fun SettingsScreen(
                 Switch(checked = proUiMode, onCheckedChange = { scope.launch { container.settingsStore.setProUiModeEnabled(it) } })
             }
 
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    val privacySecure by container.settingsStore.privacySecureScreenEnabled.collectAsStateWithLifecycle(initialValue = false)
+                    Text("隐私模式（禁止截屏与最近任务预览）", style = MaterialTheme.typography.bodyLarge)
+                    Text("开启后系统会对本应用窗口设置 FLAG_SECURE：系统最近任务卡片不显示聊天内容，也无法截屏/录屏本应用。默认关闭，由你主动选择开启。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Switch(checked = privacySecure, onCheckedChange = { scope.launch { container.settingsStore.setPrivacySecureScreenEnabled(it) } })
+                }
+            }
+
             HorizontalDivider()
             ApiSettingsSection(container = container, model = defaultModel, onModelChange = viewModel::setDefaultModel)
 

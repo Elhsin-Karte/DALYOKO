@@ -22,6 +22,8 @@ private fun classifyErrorCategory(error: String?): String {
         "MISSING_ATTACHMENTS" -> "MISSING_ATTACHMENTS"
         "EXTERNAL_FILE_CONFLICT" -> "EXTERNAL_FILE_CONFLICT"
         "IMAGE_MODEL_UNSUPPORTED" -> "IMAGE_MODEL_UNSUPPORTED"
+        "MODEL_UNAVAILABLE" -> "MODEL_UNAVAILABLE"
+        "BALANCE_INSUFFICIENT" -> "BALANCE_INSUFFICIENT"
         else -> when {
             error.isNullOrBlank() -> "NONE"
             error.contains("NO_UPPER_BOUND_STRICT") -> "NO_UPPER_BOUND_STRICT"

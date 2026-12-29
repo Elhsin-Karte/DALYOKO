@@ -365,6 +365,8 @@ class TrialV71SafetyInstrumentedTest {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         val appContainer = AppContainer(context, db)
         appContainer.recovered.await()
+        appContainer.settingsStore.setDemoMode(false)
+        withTimeout(5_000) { while (appContainer.isDemoModeActive()) delay(30) }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val wsDir = File(context.cacheDir, "v71-p1-ws-${UUID.randomUUID()}")
         val ws = WorkspaceFiles(wsDir)

@@ -492,7 +492,9 @@ private class MillionCharDrill(private val context: Context) {
             srcMsgs.associate { it.id to sha256Hex(it.content.toByteArray(Charsets.UTF_8)) },
             mergeMsgs.associate { it.id to sha256Hex(it.content.toByteArray(Charsets.UTF_8)) },
         )
-        assertEquals(20, mergeDb.contextCheckpointMetaDao().observeByConversation(cid).first().size)
+        val mergeCkMetaSize = mergeDb.contextCheckpointMetaDao().observeByConversation(cid).first().size
+        assertTrue("D02 后检查点元数据不少于 20 条：${srcCkMetas.size}", srcCkMetas.size >= 20)
+        assertEquals("恢复后检查点元数据必须与源库同构一致", srcCkMetas.size, mergeCkMetaSize)
         metrics["restoredMergeMessages"] = mergeMsgs.size
 
         val newConv = copyDb.conversationDao().getAll().single { it.title == srcConv.title }
@@ -576,7 +578,7 @@ private class MillionCharDrill(private val context: Context) {
         }
 
         val newCkMetas = copyDb.contextCheckpointMetaDao().observeByConversation(newCid).first()
-        assertEquals("20 条检查点元数据全部恢复", 20, newCkMetas.size)
+        assertEquals("检查点元数据全部恢复（源库与独立副本同构）", srcCkMetas.size, newCkMetas.size)
         val newCkByCreated = newCkMetas.associateBy { it.createdAt }
         for (oldCk in srcCkMetas) {
             val nck = newCkByCreated[oldCk.createdAt] ?: throw AssertionError("缺少检查点元数据 ${oldCk.id}")

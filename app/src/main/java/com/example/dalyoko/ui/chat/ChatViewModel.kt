@@ -126,7 +126,9 @@ class ChatViewModel(
     val localError = MutableStateFlow<String?>(null)
     val draft = MutableStateFlow("")
     val staged = MutableStateFlow<List<AttachmentEntity>>(emptyList())
-    val hasKey = MutableStateFlow(container.apiKeyStore.hasKey() || demoMode.value)
+    val hasKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id) || demoMode.value)
+    val hasRealApiKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id))
+    val canSend: StateFlow<Boolean> get() = hasKey
     val taskMode = MutableStateFlow(coordinator.tasks.value[id]?.taskMode ?: false)
     val thinking = MutableStateFlow("auto")
     private val _queued = MutableStateFlow<List<QueuedMessage>>(emptyList())
@@ -222,7 +224,7 @@ class ChatViewModel(
             }
         }
         viewModelScope.launch {
-            demoMode.collect { hasKey.value = container.apiKeyStore.hasKey(activeProfile.value.id) || it }
+            demoMode.collect { refreshKey() }
         }
         viewModelScope.launch {
             var previousProfileId: String? = null
@@ -388,7 +390,30 @@ class ChatViewModel(
         }
     }
 
-    fun refreshKey() { hasKey.value = container.apiKeyStore.hasKey(activeProfile.value.id) || demoMode.value }
+    fun refreshKey() {
+        val real = container.apiKeyStore.hasKey(activeProfile.value.id)
+        hasRealApiKey.value = real
+        hasKey.value = real || demoMode.value
+    }
+
+    suspend fun isLastErrorRetryCostUncertain(): Boolean = withContext(Dispatchers.IO) {
+        val run = container.database.agentRunDao().getLatestFailedForConversation(id) ?: return@withContext false
+        val entries = container.database.budgetDao().getByRun(run.id)
+        entries.any { it.settlementState == "RESERVED" || it.settlementState == "PENDING_REVIEW" }
+    }
+
+    internal suspend fun buildCurrentRequestProjectionForMemory(): List<AgentMessage> = withContext(Dispatchers.IO) {
+        val allRows = repo.getAllMessages(id)
+        val chat = repo.getConversation(id)
+        val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
+        val text = draft.value.ifBlank { "（本次预览提问占位）" }
+        val plan = planTurn(
+            id, chat, allRows, container.database.attachmentDao().getByConversation(id),
+            text, emptyList(), model, thinking.value, false,
+            providerProfileId = activeProfile.value.id,
+        ).withCheckpointAttachmentSelection(container.database)
+        buildReadOnlyRequestProjection(container, plan).first
+    }
     fun dismissContextBanner() { _dismissedBannerLeaf.value = path.value.lastOrNull()?.id }
 
     private fun maybeStartPrewarm(signal: PrewarmSignal, branchPath: List<MessageEntity>) {
@@ -1167,7 +1192,10 @@ class ChatViewModel(
                 val nowMs = System.currentTimeMillis()
                 val recentUsers = ContextCompactor.selectRecentUserContents(branchPath)
                 val recentTurnEntries = selectSegmentsForSummary(branchPath, emptyList(), keepRecentTurns = 3).recentTurnEntries
-                val pinsSnapshot = withContext(Dispatchers.IO) { container.database.contextPinDao().getByConversation(id) }
+                val pinsSnapshot = withContext(Dispatchers.IO) {
+                    val disabled = container.settingsStore.disabledContextPinIds.first()
+                    container.database.contextPinDao().getByConversation(id).filter { it.id !in disabled }
+                }
                 val pinnedBlock = if (pinsSnapshot.isEmpty()) "" else buildString {
                     append("\n\n<固定约束（跨压缩保留）>\n")
                     pinsSnapshot.forEach { append("- ").append(it.text).append('\n') }
@@ -1343,6 +1371,26 @@ class ChatViewModel(
         }
     }
 
+    val disabledPinIds: StateFlow<Set<String>> = container.settingsStore.disabledContextPinIds
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    fun updatePinText(pinId: String, newText: String) {
+        if (newText.isBlank()) { localError.value = "固定事实内容不能为空"; return }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val existing = container.database.contextPinDao().getByConversation(id).firstOrNull { it.id == pinId } ?: return@runCatching
+                container.database.contextPinDao().upsert(existing.copy(text = newText.trim().take(500)))
+                contextPreviewTick.value += 1
+            }
+        }
+    }
+
+    fun setPinDisabled(pinId: String, disabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.settingsStore.setContextPinDisabled(pinId, disabled) }
+        }
+    }
+
     fun deletePin(pinId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { container.database.contextPinDao().deleteById(pinId); contextPreviewTick.value += 1 }
@@ -1413,7 +1461,8 @@ class ChatViewModel(
     )
 
     private suspend fun loadEditorPinsAndRefs(expectedLeaf: String?): Pair<List<ContextPinEntity>, List<Pair<MessageEntity, String>>> {
-        val pins = container.database.contextPinDao().getByConversation(id)
+        val disabled = container.settingsStore.disabledContextPinIds.first()
+        val pins = container.database.contextPinDao().getByConversation(id).filter { it.id !in disabled }
         val explicitRefs = withContext(Dispatchers.IO) {
             container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE).mapNotNull { ref ->
                 container.database.messageDao().get(ref.targetId)?.let { m -> m to (ref.branchLeafId ?: expectedLeaf ?: "") }

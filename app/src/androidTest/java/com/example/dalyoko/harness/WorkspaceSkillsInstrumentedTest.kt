@@ -45,6 +45,8 @@ class WorkspaceSkillsInstrumentedTest {
             try {
                 val container = AppContainer(context, db)
                 container.recovered.await()
+                container.settingsStore.setDemoMode(false)
+                withTimeout(5_000) { while (container.isDemoModeActive()) kotlinx.coroutines.delay(30) }
 
                 var chatSystem: String? = "unset"
                 var chatTools: Set<String> = setOf("sentinel")

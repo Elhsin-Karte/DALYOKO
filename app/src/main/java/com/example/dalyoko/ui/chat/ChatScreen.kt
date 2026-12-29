@@ -175,6 +175,7 @@ fun ChatScreen(
                         DropdownMenuItem({ Text("分支对比") }, { sheet = "branchCompare" })
                         DropdownMenuItem({ Text("压缩上下文（快捷 /compact）") }, { sheet = ""; vm.compactContext() }, enabled = idle && !compacting)
                         DropdownMenuItem({ Text("可编辑上下文（选段/约束/附件）") }, { sheet = "contextEditor" }, enabled = idle && !compacting)
+                        DropdownMenuItem({ Text("当前对话记忆") }, { sheet = "memoryCenter" }, enabled = idle)
                         DropdownMenuItem({ Text("导出当前分支 Markdown") }, { sheet = ""; startExport(false) })
                         DropdownMenuItem({ Text("导出全部分支 Markdown") }, { sheet = ""; startExport(true) })
                     }
@@ -300,14 +301,57 @@ fun ChatScreen(
                 }
             }
             val issue = localError ?: task?.error
-            if (issue != null || !key) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(issue ?: "添加 DeepSeek API 密钥后即可发送。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                    maxLines = 3, overflow = TextOverflow.Ellipsis, color = if (issue != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                if (!key) TextButton({ onNavigate("settings") }) { Text("设置密钥") }
-                else {
-                    if (messages.isNotEmpty() && task?.error != null) TextButton({ scope.launch { vm.retryLastErrorSuspend() } }, enabled = idle) { Text("重试") }
-                    TextButton(vm::clearError) { Text("关闭") }
+            var showRetryCostConfirm by remember { mutableStateOf(false) }
+            if (issue != null || !key) {
+                val guide = remember(issue) { com.example.dalyoko.harness.guideForError(issue) }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                issue ?: "尚未为 ${activeProfile.label} 配置 API 密钥。配置密钥或开启离线演示后即可发送。",
+                                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                color = if (issue != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (issue != null) {
+                                Text("${guide.title}｜${guide.detail}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        TextButton(vm::clearError) { Text("关闭") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!key) {
+                            TextButton({ onNavigate("settings") }) { Text("设置密钥") }
+                        } else {
+                            if (guide.kind in setOf("OPEN_API_SETTINGS", "BALANCE_INSUFFICIENT", "STORAGE_FULL")) {
+                                TextButton({ onNavigate("settings") }) { Text(if (guide.kind == "BALANCE_INSUFFICIENT") "设置" else guide.actionLabel.take(8)) }
+                            }
+                            if (guide.kind in setOf("MODEL_UNAVAILABLE", "IMAGE_MODEL_UNSUPPORTED")) {
+                                TextButton({ sheet = "model"; vm.loadModels() }) { Text("切换模型") }
+                            }
+                            if (guide.kind == "COMPACT_CONTEXT") {
+                                TextButton({ sheet = "contextEditor" }, enabled = idle) { Text("去压缩上下文") }
+                            }
+                            if (messages.isNotEmpty() && task?.error != null) {
+                                TextButton({
+                                    scope.launch {
+                                        if (vm.isLastErrorRetryCostUncertain()) showRetryCostConfirm = true else vm.retryLastErrorSuspend()
+                                    }
+                                }, enabled = idle) { Text("重试") }
+                            }
+                        }
+                    }
                 }
+            }
+            if (showRetryCostConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showRetryCostConfirm = false },
+                    title = { Text("重试前确认可能重复计费") },
+                    text = { Text("上次请求的模型调用已发出或存在未结算预留，服务端最终用量尚未完全确认。直接重试可能再次产生模型费用（详情见费用账本「待核对/已预留」项）。是否继续？") },
+                    confirmButton = {
+                        TextButton(onClick = { showRetryCostConfirm = false; scope.launch { vm.retryLastErrorSuspend() } }) { Text("确认承担风险重试") }
+                    },
+                    dismissButton = { TextButton(onClick = { showRetryCostConfirm = false }) { Text("先看账本/取消") } },
+                )
             }
             if (queued.isNotEmpty()) {
                 Surface(
@@ -680,6 +724,7 @@ fun ChatScreen(
             dismissButton = { TextButton({ sheet = "" }) { Text("取消") } })
     }
     if (sheet == "contextEditor") ContextEditorSheet(vm, onClose = { sheet = "" })
+    if (sheet == "memoryCenter") MemoryCenterDialog(vm, onClose = { sheet = "" })
     if (sheet == "runAcceptance") {
         RunAcceptanceSheet(container, conversationId, task?.runId, onClose = { sheet = "" })
     }

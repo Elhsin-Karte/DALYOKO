@@ -120,6 +120,10 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
 
+                var showMemoryCenter by remember { mutableStateOf(false) }
+                OutlinedButton(onClick = { showMemoryCenter = true }, modifier = Modifier.fillMaxWidth()) { Text("当前对话记忆") }
+                if (showMemoryCenter) MemoryCenterDialog(vm = vm, onClose = { showMemoryCenter = false })
+
                 Text("固定事实 / 硬约束（逐条关联原文，可点击溯源）", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(pinInput, { pinInput = it }, placeholder = { Text("添加固定约束，如：预算不超 ¥50") }, singleLine = true, modifier = Modifier.weight(1f))

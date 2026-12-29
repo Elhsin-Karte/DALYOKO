@@ -42,6 +42,7 @@ fun LedgerSummaryPanel(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("费用汇总（仅聚合账本，不含会话正文；删除对话不会重置）", style = MaterialTheme.typography.labelMedium)
+        Text("术语对照：已预留≈预估冻结额度；已结算=已确认费用；待核对=已发出但结果未知的待确认费用。重试待核对/未确认请求前会提示可能重复计费。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(LedgerGroupBy.DAY to "按日期", LedgerGroupBy.PROVIDER to "按服务商", LedgerGroupBy.MODEL to "按模型", LedgerGroupBy.WORKSPACE to "按工作区").forEach { (g, label) ->
                 FilterChip(groupBy == g, { onGroupByChange(g) }, { Text(label, style = MaterialTheme.typography.labelSmall) })

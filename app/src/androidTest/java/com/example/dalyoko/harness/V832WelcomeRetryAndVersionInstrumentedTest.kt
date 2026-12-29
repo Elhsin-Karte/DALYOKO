@@ -237,18 +237,18 @@ class V832WelcomeRetryAndVersionInstrumentedTest {
     @Test
     fun runtimeVersionAndDatabaseVersionMatchExpectedRelease() = runBlocking {
         val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-        assertEquals("8.6.0", BuildConfig.VERSION_NAME)
-        assertEquals("8.6.0", pi.versionName)
-        assertTrue("versionCode 应递增到 80600 及以上：${BuildConfig.VERSION_CODE}", BuildConfig.VERSION_CODE >= 80_600)
+        assertEquals("8.6.1", BuildConfig.VERSION_NAME)
+        assertEquals("8.6.1", pi.versionName)
+        assertTrue("versionCode 应递增到 80610 及以上：${BuildConfig.VERSION_CODE}", BuildConfig.VERSION_CODE >= 80_610)
         val longVc = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
-        assertTrue(longVc >= 80_600L)
+        assertTrue(longVc >= 80_610L)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), longVc)
 
         val info = AppBuildInfo.fromContext(context)
         assertEquals(11, info.roomDbVersion)
         val lines = com.example.dalyoko.versionDisplayLines(info)
         assertEquals(4, lines.size)
-        assertTrue(lines[0].contains("DALЁKO 8.6.0"))
+        assertTrue(lines[0].contains("DALЁKO 8.6.1"))
         assertEquals("Build ${BuildConfig.VERSION_CODE} · ${BuildConfig.GIT_SHA}", lines[1])
         assertEquals("Database 11", lines[2])
         assertTrue(lines[3].startsWith("更新日期 ") && lines[3].length > 6)
