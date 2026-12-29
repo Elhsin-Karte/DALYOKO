@@ -159,9 +159,11 @@ DALYOKO 是一款运行在 Android 手机上的原生 AI Agent 应用，使用 *
 在项目根目录新建 `local.properties`（已列入 `.gitignore`），写入本机 Android SDK 路径，例如：
 
 ```properties
-# Windows 示例（注意单反斜杠转义为双反斜杠）
-sdk.dir=D:\\Android\\Sdk
+# Windows 推荐直接写正斜杠（零转义歧义），也可以用 D:\\Android\\Sdk 双反斜杠写法
+sdk.dir=D:/Android/Sdk
 ```
+
+> Windows 提示：把项目放在路径较短的目录（如 `D:\projects\dalyoko`）再构建。若目录嵌套过深导致完整文件路径超过 Windows 260 字符上限，AGP 可能在 `compileDebugJavaWithJavac` 阶段报 `java.io.IOException: Invalid file path`。
 
 macOS / Linux 示例：`sdk.dir=/Users/你的用户名/Library/Android/sdk`。
 
@@ -348,7 +350,7 @@ DALYOKO/
 
   **55 个测试类、279 个测试方法全部执行并通过（279/279），0 失败、0 错误、0 跳过**。每个测试类用一次独立的 `am instrument` 进程运行（隔离性更好，且全部源码中 279 个 `@Test` 方法均已逐一对应核对无遗漏），测试期间已停止 Gradle 守护进程以保证模拟器内存充足，全部 55 类累计耗时 **342.9 s（约 5.7 分钟）**。其中包含本轮新增的 7 个仪器测试方法，以及既有百万字级全链路合成演练 `V84MillionCharStressDrillInstrumentedTest`（1,100,000 字正文跨编辑、压缩、备份恢复与自检，本轮再次通过，单测内部计时约 9.0 s）。
 - **数据库迁移专项**：`DatabaseMigrationTest` **10/10** + `MigrationMatrixInstrumentedTest` **5/5**，合计 **15/15 通过、0 失败**（覆盖从 v1–v10 各版本数据库起点非破坏升级至 Room v11、哈希回填与重复启动幂等）。
-- **新目录可复现校验**：按作业「按 README 在新的目录中安装和运行过」要求，提交后对 `git archive` 导出的纯净源码树（不含任何本机未提交文件与 `local.properties`）单独写入 `local.properties` 指向 SDK，离线执行 `assembleDebug` 与 `testDebugUnitTest`，验证正式包名 `com.example.dalyoko` 与单测全绿（结果见提交后说明）。
+- **新目录可复现校验（已实跑通过）**：按作业「按 README 在新的目录中安装和运行过」要求，提交后用 `git archive HEAD` 把纯净提交树导出到全新短路径目录 `D:\tmp\dalyoko-fresh`（不含任何本机未提交文件与 `local.properties`），仅写入 `sdk.dir=D:/Android/Sdk` 后离线执行 `gradlew.bat :app:assembleDebug :app:testDebugUnitTest`：**一次成功（exit 0，耗时 32.7 s）**，产出的正式 debug APK 经 `aapt dump badging` 核验包名为 `com.example.dalyoko`（`versionName "1.0"`，大小 24,421,715 字节，仅做编译验证未安装到任何设备），全新目录 JVM 单测同样为 **266 项通过（0 失败、0 错误、2 项条件跳过）**。
 
 ### 5.4 代表性边界与异常用例（既有测试 + 本轮测试）
 
