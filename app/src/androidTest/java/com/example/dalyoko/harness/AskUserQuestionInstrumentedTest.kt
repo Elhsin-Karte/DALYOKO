@@ -231,7 +231,7 @@ class AskUserQuestionInstrumentedTest {
             val coordinator = TaskCoordinator(container, scope, { _, _ -> provider }, { "fake" }, { ToolCatalog.tools })
             val id = newId()
             val seenPromptIds = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val collector = scope.launch {
+            val collector = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 coordinator.pendingApprovals.collect { list ->
                     list.forEach { p -> if (p.id !in seenPromptIds) seenPromptIds += p.id }
                 }

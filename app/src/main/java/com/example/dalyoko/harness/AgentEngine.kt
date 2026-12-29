@@ -79,6 +79,7 @@ class AgentEngine(
             }
             val kindForCall = nextKindOverride
             nextKindOverride = null
+            var steerConsumedBySelection = false
             return coroutineScope {
                 val modelDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                     callModel(ModelRequest(messages.toList(), toolSpecs()), kindForCall)
@@ -91,6 +92,7 @@ class AgentEngine(
                     }) {
                         is ModelResponse -> chosen
                         is List<*> -> {
+                            steerConsumedBySelection = true
                             modelDeferred.cancelAndJoin()
                             @Suppress("UNCHECKED_CAST")
                             emitSteer(chosen as List<String>)
@@ -102,6 +104,10 @@ class AgentEngine(
                 } finally {
                     modelDeferred.cancel()
                     steerDeferred.cancel()
+                    if (!steerConsumedBySelection && steerDeferred.isCompleted && !steerDeferred.isCancelled) {
+                        val recovered = runCatching { steerDeferred.getCompleted() }.getOrNull()
+                        if (recovered != null) inbox.offerFront(recovered)
+                    }
                 }
             }
         }
@@ -129,6 +135,35 @@ class AgentEngine(
                     response.content.ifBlank { response.toolCalls.joinToString { it.name } },
                 )
 
+                if (response.finishReason == "length" || response.finishReason == "max_tokens") {
+                    steps += AgentStep(AgentStepKind.MODEL, "回答达到输出上限已截断", response.finishReason.orEmpty())
+                    if (response.toolCalls.isEmpty()) {
+                        emit(
+                            AgentMessage(
+                                role = AgentRole.ASSISTANT,
+                                content = response.content,
+                                reasoningContent = response.reasoningContent,
+                                usageJson = response.usageJson,
+                            ),
+                        )
+                    } else {
+                        emit(
+                            AgentMessage(
+                                role = AgentRole.ASSISTANT,
+                                content = response.content,
+                                toolCalls = response.toolCalls,
+                                reasoningContent = response.reasoningContent,
+                                usageJson = response.usageJson,
+                            ),
+                        )
+                        for (call in response.toolCalls) {
+                            emit(AgentMessage(AgentRole.TOOL, CANCELLED_TOOL_RESULT, toolCallId = call.id))
+                        }
+                    }
+                    val leftoverAtTrunc = steerInbox?.drain().orEmpty()
+                    return AgentResult(response.content, steps, AgentStopReason.TRUNCATED, leftoverSteers = leftoverAtTrunc)
+                }
+
                 if (response.toolCalls.isEmpty()) {
                     val assistant = AgentMessage(
                         role = AgentRole.ASSISTANT,
@@ -144,7 +179,7 @@ class AgentEngine(
                         continue
                     }
                     steps += AgentStep(AgentStepKind.FINAL, "最终回答", response.content)
-                    return AgentResult(response.content, steps, AgentStopReason.COMPLETED)
+                    return AgentResult(response.content, steps, AgentStopReason.COMPLETED, leftoverSteers = lateSteer)
                 }
 
                 val assistant = AgentMessage(
@@ -195,7 +230,8 @@ class AgentEngine(
             }
 
             steps += AgentStep(AgentStepKind.ERROR, "达到最大模型调用次数", maxSteps.toString())
-            return AgentResult(null, steps, AgentStopReason.MAX_STEPS)
+            val leftoverAtMax = steerInbox?.drain().orEmpty()
+            return AgentResult(null, steps, AgentStopReason.MAX_STEPS, leftoverSteers = leftoverAtMax)
         } catch (cancel: CancellationException) {
             // Keep tool_calls and role=tool strictly paired even when the turn is aborted mid-batch.
             withContext(NonCancellable) {

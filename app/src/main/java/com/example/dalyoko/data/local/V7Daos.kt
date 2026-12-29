@@ -29,6 +29,9 @@ interface TrialBranchDao {
     @Query("SELECT * FROM trial_branches WHERE id = :id LIMIT 1")
     suspend fun get(id: String): TrialBranchEntity?
 
+    @Query("SELECT * FROM trial_branches WHERE trialConversationId = :conversationId LIMIT 1")
+    suspend fun getByTrialConversationId(conversationId: String): TrialBranchEntity?
+
     @Query("SELECT * FROM trial_branches WHERE groupId = :groupId ORDER BY side ASC")
     suspend fun getByGroup(groupId: String): List<TrialBranchEntity>
 

@@ -123,6 +123,7 @@ class DeepSeekApi(
             },
             reasoningContent = message?.reasoningContent.orEmpty(),
             usageJson = response.usage?.toString(),
+            finishReason = choice?.finishReason,
         )
     }
 
@@ -263,6 +264,7 @@ class DeepSeekApi(
                                 },
                                 reasoningContent = reasoning.toString(),
                                 usageJson = usage?.toString(),
+                                finishReason = sawFinishReason,
                             ) to false
                         }
                     } finally {

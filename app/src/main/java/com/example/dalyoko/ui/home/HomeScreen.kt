@@ -48,6 +48,7 @@ fun WorkDrawer(container: AppContainer, newChat: () -> Unit, openChat: (String) 
         )
         link("历史与搜索", Icons.Outlined.Search) { open("history") }
         link(if (requests.isEmpty()) "任务记录" else "任务记录 · ${requests.size} 条待确认", Icons.Outlined.Checklist) { open("tasks") }
+        link("持久任务中心", Icons.Outlined.Checklist) { open("persistent-tasks") }
         link("工作区文件", Icons.Outlined.Folder) { open("files") }
         link("文档工坊（Word / PDF / MD）", Icons.Outlined.Description) { open("studio") }
         link("分支试做（A/B 对比）", Icons.Outlined.CallSplit) { open("trials") }

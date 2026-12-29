@@ -63,6 +63,7 @@ data class ModelResponse(
     val toolCalls: List<ToolCall> = emptyList(),
     val reasoningContent: String = "",
     val usageJson: String? = null,
+    val finishReason: String? = null,
 )
 
 data class ToolResult(
@@ -90,6 +91,7 @@ data class AgentStep(
 enum class AgentStopReason {
     COMPLETED,
     MAX_STEPS,
+    TRUNCATED,
     TOOL_NOT_FOUND,
     APPROVAL_DENIED,
     TOOL_ERROR,
@@ -100,4 +102,5 @@ data class AgentResult(
     val finalAnswer: String?,
     val steps: List<AgentStep>,
     val stopReason: AgentStopReason,
+    val leftoverSteers: List<String> = emptyList(),
 )

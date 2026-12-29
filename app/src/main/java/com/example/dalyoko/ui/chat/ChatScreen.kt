@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -115,6 +116,7 @@ fun ChatScreen(
         exporter.launch("dalyoko-$safeTitle$suffix.md")
     }
     var sheet by remember { mutableStateOf("") }
+    var showContinueConfirm by remember { mutableStateOf(false) }
     var edit by remember { mutableStateOf<MessageEntity?>(null) }
     var value by remember { mutableStateOf("") }
     val branches = remember(all) { val parents = all.mapNotNull { it.parentId }.toSet(); all.count { it.id !in parents && it.status != "STREAMING" } }
@@ -281,6 +283,22 @@ fun ChatScreen(
                     onEdit = { edit = it; value = it.content; sheet = "edit" }, onRetry = { vm.prepare(retry = it) },
                     onContinue = { vm.select(it.id); focus.requestFocus() })
             }
+            val latestRun by vm.latestRun.collectAsStateWithLifecycle()
+            if (latestRun?.status == com.example.dalyoko.data.local.RunStatuses.TRUNCATED && !running) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("truncated-banner"),
+                ) {
+                    Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "回答已截断：达到单次输出上限，已输出内容已保留，不会自动追加扣费调用。",
+                            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = { showContinueConfirm = true }) { Text("继续生成") }
+                    }
+                }
+            }
             val issue = localError ?: task?.error
             if (issue != null || !key) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(issue ?: "添加 DeepSeek API 密钥后即可发送。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
@@ -321,8 +339,18 @@ fun ChatScreen(
                                     )
                                     TextButton(
                                         onClick = { vm.sendQueuedNow(item.id) },
+                                        enabled = item.status != "ADMITTED",
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    ) { Text(if (item.status == "QUEUED") "立即发送" else "复核发送", style = MaterialTheme.typography.labelMedium) }
+                                    ) {
+                                        Text(
+                                            when (item.status) {
+                                                "QUEUED" -> "立即发送"
+                                                "ADMITTED" -> "发送中…"
+                                                else -> "复核发送"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
                                     IconButton(onClick = { vm.removeQueued(item.id) }, modifier = Modifier.size(30.dp)) {
                                         Icon(Icons.Outlined.Close, "移除该排队消息", Modifier.size(16.dp))
                                     }
@@ -411,6 +439,7 @@ fun ChatScreen(
                         onStop = { vm.stopScheduledTask(it) },
                         onDelete = { vm.deleteScheduledTask(it) },
                         onRebind = { vm.rebindScheduledTask(it) },
+                        onOpenAll = { onNavigate("persistent-tasks") },
                     )
                 }
             }
@@ -657,6 +686,24 @@ fun ChatScreen(
     val pendingReviewState by vm.pendingReview.collectAsStateWithLifecycle()
     pendingReviewState?.let { review ->
         SendReviewDialog(review = review, onConfirm = { vm.confirmPendingReview() }, onDismiss = { vm.cancelPendingReview() })
+    }
+    if (showContinueConfirm) {
+        var estimateText by remember { mutableStateOf("正在计算新增预计费用…") }
+        LaunchedEffect(Unit) { estimateText = vm.previewContinueTruncatedEstimate() }
+        AlertDialog(
+            onDismissRequest = { showContinueConfirm = false },
+            title = { Text("继续生成被截断的回答？") },
+            text = { Text("$estimateText\n\n仅在确认后手动发起一次新的模型请求，不会自动追加调用。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showContinueConfirm = false
+                    vm.continueTruncatedConfirmed()
+                }) { Text("确认继续生成") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showContinueConfirm = false }) { Text("暂不继续") }
+            },
+        )
     }
     budgetBlock?.let { block ->
         BudgetChoiceDialog(

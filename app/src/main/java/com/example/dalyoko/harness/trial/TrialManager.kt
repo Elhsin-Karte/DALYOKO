@@ -486,7 +486,7 @@ class TrialManager(
             val existingConv = db.conversationDao().get(branch.trialConversationId)
             val isNewConv = existingConv == null
             val expectedLeaf = existingConv?.currentLeafId
-            val parentForUser = if (isNewConv) group.baseNodeId.ifBlank { null } else expectedLeaf
+            val parentForUser = expectedLeaf
             val userMsg = MessageEntity(
                 id = UUID.randomUUID().toString(), conversationId = branch.trialConversationId,
                 parentId = parentForUser, role = MessageRoles.USER, content = branch.instruction,
@@ -1219,14 +1219,24 @@ class TrialManager(
                         if (checkBytes == null || sha256Hex(checkBytes) != postHash) {
                             throw IllegalStateException("分支采用后内容与预期哈希不一致")
                         }
+                        adoptAfterWriteBeforeCommitHook?.invoke(adoptionId)
                     } else {
-                        baseWs.restoreBytes(relativePath, afterBytes)
-                        val written = baseWs.readBytesIfExists(relativePath)
-                        if (written == null || sha256Hex(written) != postHash) {
-                            throw IllegalStateException("采用写入后哈希校验不一致")
+                        val canonical = baseWs.canonicalRelativePath(relativePath)
+                        val pathLock = com.example.dalyoko.harness.WorkspacePathLocks.mutexFor(baseWs.root.canonicalPath, canonical)
+                        pathLock.withLock {
+                            val curNow = baseWs.readBytesIfExists(relativePath)
+                            val curHashNow = curNow?.let { sha256Hex(it) }
+                            if (curHashNow != preHash) {
+                                throw IllegalStateException("采用前目标文件已发生变化（哈希不一致），已拒绝覆盖第三方新版本")
+                            }
+                            baseWs.restoreBytes(relativePath, afterBytes)
+                            val written = baseWs.readBytesIfExists(relativePath)
+                            if (written == null || sha256Hex(written) != postHash) {
+                                throw IllegalStateException("采用写入后哈希校验不一致")
+                            }
+                            adoptAfterWriteBeforeCommitHook?.invoke(adoptionId)
                         }
                     }
-                    adoptAfterWriteBeforeCommitHook?.invoke(adoptionId)
                     db.trialAdoptionDao().upsert(entityPrepared.copy(status = TrialAdoptionStatuses.ACTIVE))
                     // Small pre-images are already stored in DB preBytes; keep disk backup only when DB preBytes omitted (large files).
                     if (preBytesForUndo != null) deleteAdoptionPreImageBackup(adoptionId)
@@ -1327,15 +1337,25 @@ class TrialManager(
     }
 
     private suspend fun restoreWorkspaceToPre(entity: TrialAdoptionEntity, ws: WorkspaceFiles): Boolean = runCatching {
-        if (entity.preHash == null) {
-            ws.deleteFile(entity.relativePath)
-            val checkAbsent = ws.readBytesIfExists(entity.relativePath)
-            return@runCatching checkAbsent == null
+        val canonical = ws.canonicalRelativePath(entity.relativePath)
+        val lock = com.example.dalyoko.harness.WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical)
+        lock.withLock {
+            val curBytes = ws.readBytesIfExists(entity.relativePath)
+            val curHash = curBytes?.let { sha256Hex(it) }
+            // Already at pre-image (e.g. crash before write): idempotent success, never touch disk.
+            if (curHash == entity.preHash) return@withLock true
+            // Only restore/delete when current file is provably THIS adoption's written version.
+            if (curHash != entity.postHash) return@withLock false
+            if (entity.preHash == null) {
+                ws.deleteFile(entity.relativePath)
+                val checkAbsent = ws.readBytesIfExists(entity.relativePath)
+                return@withLock checkAbsent == null
+            }
+            val pre = resolvePreImageBytesForUndo(entity) ?: return@withLock false
+            ws.restoreBytes(entity.relativePath, pre)
+            val check = ws.readBytesIfExists(entity.relativePath)
+            check != null && sha256Hex(check) == entity.preHash
         }
-        val pre = resolvePreImageBytesForUndo(entity) ?: return@runCatching false
-        ws.restoreBytes(entity.relativePath, pre)
-        val check = ws.readBytesIfExists(entity.relativePath)
-        check != null && sha256Hex(check) == entity.preHash
     }.getOrDefault(false)
 
     private suspend fun restoreBranchToPre(entity: TrialAdoptionEntity): Boolean = runCatching {

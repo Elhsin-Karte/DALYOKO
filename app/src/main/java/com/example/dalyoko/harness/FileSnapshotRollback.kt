@@ -44,7 +44,7 @@ fun rollbackCopyCandidate(relativePath: String, attempt: Int = 1): String {
     return if (dot > 0) "$dir${name.substring(0, dot)}$suffix.${name.substring(dot + 1)}" else "$dir$name$suffix"
 }
 
-private object WorkspacePathLocks {
+internal object WorkspacePathLocks {
     private val locks = ConcurrentHashMap<String, Mutex>()
 
     fun mutexFor(rootCanonicalPath: String, canonicalRelativePath: String): Mutex =

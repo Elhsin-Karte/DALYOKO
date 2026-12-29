@@ -32,13 +32,20 @@ private fun label(status: String) = when (status) {
     RunStatuses.COMPLETED -> "已完成"
     RunStatuses.CANCELLED -> "已停止"
     RunStatuses.MAX_STEPS -> "达到步骤上限"
+    RunStatuses.TRUNCATED -> "已截断"
     RunStatuses.INTERRUPTED -> "已中断"
     else -> "失败"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: (String) -> Unit, files: () -> Unit) {
+fun TaskScreen(
+    container: AppContainer,
+    onBack: () -> Unit,
+    onOpenConversation: (String) -> Unit,
+    files: () -> Unit,
+    onOpenPersistentTasks: () -> Unit = {},
+) {
     val runs by remember { container.database.agentRunDao().observeAll() }.collectAsStateWithLifecycle(emptyList())
     val sessions by remember { container.repository.observeConversationSummaries() }.collectAsStateWithLifecycle(emptyList())
     val titles = remember(sessions) { sessions.associate { it.id to it.title } }
@@ -58,7 +65,10 @@ fun TaskScreen(container: AppContainer, onBack: () -> Unit, onOpenConversation: 
     } }.sortedByDescending { it.status in active }
     Scaffold(topBar = { TopAppBar(title = { Text("任务记录") }, navigationIcon = {
         IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-    }, actions = { IconButton(files) { Icon(Icons.Outlined.Folder, "工作区文件") } }) }) { padding ->
+    }, actions = {
+        TextButton(onClick = onOpenPersistentTasks) { Text("持久任务中心") }
+        IconButton(files) { Icon(Icons.Outlined.Folder, "工作区文件") }
+    }) }) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("全部", "待确认", "执行任务", "已中断").forEach { name -> FilterChip(filter == name, { filter = name }, { Text(name) }) }

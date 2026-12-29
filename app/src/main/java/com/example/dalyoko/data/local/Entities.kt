@@ -21,6 +21,7 @@ object RunStatuses {
     const val CANCELLED = "CANCELLED"
     const val INTERRUPTED = "INTERRUPTED"
     const val MAX_STEPS = "MAX_STEPS"
+    const val TRUNCATED = "TRUNCATED"
 }
 
 enum class ApprovalDecision {

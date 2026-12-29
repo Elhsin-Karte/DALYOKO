@@ -59,7 +59,17 @@ fun DalyokoApp(container: AppContainer) {
                 composable("history") { HomeScreen(container, { nav.popBackStack() }, openChat) }
                 composable("import") { ImportScreen(container, { nav.popBackStack() }, openChat) }
                 composable("files") { FilesScreen(container, { nav.popBackStack() }) }
-                composable("tasks") { TaskScreen(container, { nav.popBackStack() }, openChat, { open("files") }) }
+                composable("tasks") {
+                    TaskScreen(
+                        container, { nav.popBackStack() }, openChat, { open("files") },
+                        onOpenPersistentTasks = { open("persistent-tasks") },
+                    )
+                }
+                composable("persistent-tasks") {
+                    com.example.dalyoko.ui.tasks.PersistentTasksCenterScreen(
+                        container = container, onBack = { nav.popBackStack() }, onOpenConversation = openChat,
+                    )
+                }
                 composable("settings") { SettingsScreen(container) { nav.popBackStack() } }
                 composable("trials") {
                     TrialStudioScreen(container, null, null, { nav.popBackStack() }, openChat)

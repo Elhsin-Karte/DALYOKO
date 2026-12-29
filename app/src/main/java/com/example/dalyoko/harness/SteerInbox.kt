@@ -5,7 +5,8 @@ import kotlinx.coroutines.channels.Channel
 /** Mid-turn user input mailbox (Codex pending_input equivalent). Delivered before the next model call. */
 class SteerInbox {
     private val lock = Any()
-    private val channel = Channel<String>(Channel.UNLIMITED)
+    private val items = ArrayDeque<String>()
+    private val signal = Channel<Unit>(Channel.CONFLATED)
     private var closed = false
 
     fun offer(text: String): Boolean {
@@ -13,22 +14,49 @@ class SteerInbox {
         if (clean.isEmpty()) return false
         synchronized(lock) {
             if (closed) return false
-            return channel.trySend(clean).isSuccess
+            items.addLast(clean)
+            signal.trySend(Unit)
+            return true
         }
     }
 
-    suspend fun receive(): String = channel.receive()
+    fun offerFront(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            if (closed) return
+            items.addFirst(clean)
+            signal.trySend(Unit)
+        }
+    }
+
+    suspend fun receive(): String {
+        while (true) {
+            synchronized(lock) {
+                if (items.isNotEmpty()) {
+                    val v = items.removeFirst()
+                    if (items.isEmpty()) signal.tryReceive().getOrNull()
+                    return v
+                }
+            }
+            signal.receive()
+        }
+    }
 
     fun drain(): List<String> {
-        val out = ArrayList<String>()
-        while (true) {
-            val next = channel.tryReceive().getOrNull() ?: break
-            if (next.isNotBlank()) out += next
+        synchronized(lock) {
+            if (items.isEmpty()) return emptyList()
+            val out = items.toList()
+            items.clear()
+            signal.tryReceive().getOrNull()
+            return out
         }
-        return out
     }
 
     fun close() {
-        synchronized(lock) { closed = true }
+        synchronized(lock) {
+            closed = true
+            signal.close()
+        }
     }
 }

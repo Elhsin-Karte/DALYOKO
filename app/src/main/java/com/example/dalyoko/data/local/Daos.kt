@@ -141,6 +141,9 @@ interface AgentRunDao {
     @Query("SELECT * FROM agent_runs WHERE conversationId = :conversationId ORDER BY startedAt DESC, id DESC LIMIT 1")
     suspend fun getLatestForConversation(conversationId: String): AgentRunEntity?
 
+    @Query("SELECT * FROM agent_runs WHERE conversationId = :conversationId ORDER BY startedAt DESC, id DESC LIMIT 1")
+    fun observeLatestForConversation(conversationId: String): Flow<AgentRunEntity?>
+
     @Query("SELECT * FROM agent_runs WHERE conversationId = :conversationId AND status = 'FAILED' ORDER BY startedAt DESC, id DESC LIMIT 1")
     suspend fun getLatestFailedForConversation(conversationId: String): AgentRunEntity?
 
@@ -339,6 +342,9 @@ interface QueuedSendDao {
 
     @Query("SELECT * FROM queued_sends WHERE conversationId = :conversationId ORDER BY position ASC, createdAt ASC, id ASC")
     suspend fun getByConversation(conversationId: String): List<QueuedSendEntity>
+
+    @Query("SELECT * FROM queued_sends ORDER BY position ASC, createdAt ASC, id ASC")
+    fun observeAllQueueRows(): Flow<List<QueuedSendEntity>>
 
     @Query("SELECT MAX(position) FROM queued_sends WHERE conversationId = :conversationId")
     suspend fun maxPosition(conversationId: String): Long?

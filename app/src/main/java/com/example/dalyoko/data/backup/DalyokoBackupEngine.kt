@@ -97,6 +97,11 @@ data class RestoreResult(
     val importedMessages: Int = 0,
     val restoredAttachments: Int = 0,
     val mode: RestoreMode = RestoreMode.MERGE_ORIGINAL_IDS,
+    val skippedIdenticalCount: Int = 0,
+    val conflictCount: Int = 0,
+    val repairedAttachments: Int = 0,
+    val manualReviewCount: Int = 0,
+    val conflictDetails: List<String> = emptyList(),
 )
 
 data class ExportResult(
@@ -130,6 +135,8 @@ class DalyokoBackupEngine(
         private const val TABLE_PINS = "context_pins"
         private const val TABLE_REFS = "context_references"
         private const val TABLE_CK_META = "context_checkpoints"
+        private const val TABLE_TRIAL_GROUPS = "trial_groups"
+        private const val TABLE_TRIAL_BRANCHES = "trial_branches"
         private val TABLE_FILES = linkedMapOf(
             TABLE_CONV to "tables/conversations.json",
             TABLE_MSG to "tables/messages.json",
@@ -140,6 +147,8 @@ class DalyokoBackupEngine(
         // Optional on verify so older V8.3 backups without checkpoint meta remain restorable.
         private val OPTIONAL_TABLE_FILES = linkedMapOf(
             TABLE_CK_META to "tables/context_checkpoints.json",
+            TABLE_TRIAL_GROUPS to "tables/trial_groups.json",
+            TABLE_TRIAL_BRANCHES to "tables/trial_branches.json",
         )
         private val ALL_EXPORT_TABLES = linkedMapOf<String, String>().apply {
             putAll(TABLE_FILES)
@@ -220,6 +229,33 @@ class DalyokoBackupEngine(
     private fun queryTableRowsJsonLocked(table: String, convIds: List<String>): List<JSONObject> {
         val combined = ArrayList<JSONObject>()
         val sdb = db.openHelper.writableDatabase
+        if (table == TABLE_TRIAL_GROUPS || table == TABLE_TRIAL_BRANCHES) {
+            val chosenSet = convIds.toHashSet()
+            val candidateGroups = LinkedHashMap<String, JSONObject>()
+            for (cid in convIds) {
+                sdb.query("SELECT * FROM trial_groups WHERE sourceConversationId = ? ORDER BY createdAt ASC, rowid ASC", arrayOf(cid)).use { c ->
+                    while (c.moveToNext()) {
+                        val row = cursorRowToJsonObject(c)
+                        candidateGroups[row.getString("id")] = row
+                    }
+                }
+            }
+            val candidateBranches = ArrayList<JSONObject>()
+            for (cid in convIds) {
+                sdb.query("SELECT * FROM trial_branches WHERE trialConversationId = ? ORDER BY side ASC, rowid ASC", arrayOf(cid)).use { c ->
+                    while (c.moveToNext()) {
+                        val row = cursorRowToJsonObject(c)
+                        if (row.getString("groupId") in candidateGroups) candidateBranches += row
+                    }
+                }
+            }
+            val groupIdsWithBranch = candidateBranches.mapTo(HashSet()) { it.getString("groupId") }
+            return if (table == TABLE_TRIAL_GROUPS) {
+                candidateGroups.values.filter { it.getString("id") in groupIdsWithBranch }
+            } else {
+                candidateBranches.filter { it.getString("groupId") in groupIdsWithBranch }
+            }
+        }
         if (table == TABLE_CONV) {
             for (cid in convIds) {
                 sdb.query("SELECT * FROM $table WHERE id = ? ORDER BY createdAt ASC, rowid ASC", arrayOf(cid)).use { c ->
@@ -412,7 +448,9 @@ class DalyokoBackupEngine(
                     .put("attachments", attRows.size)
                     .put("contextPins", snapshot.tableRows[TABLE_PINS]?.size ?: 0)
                     .put("contextRefs", snapshot.tableRows[TABLE_REFS]?.size ?: 0)
-                    .put("contextCheckpoints", snapshot.tableRows[TABLE_CK_META]?.size ?: 0))
+                    .put("contextCheckpoints", snapshot.tableRows[TABLE_CK_META]?.size ?: 0)
+                    .put("trialGroups", snapshot.tableRows[TABLE_TRIAL_GROUPS]?.size ?: 0)
+                    .put("trialBranches", snapshot.tableRows[TABLE_TRIAL_BRANCHES]?.size ?: 0))
                 .put("attachmentBlobs", attBlobMap)
             val manifestBytes = manifest.toString().toByteArray(Charsets.UTF_8)
 
@@ -565,7 +603,13 @@ class DalyokoBackupEngine(
 
             val attBlobs = manifest.optJSONObject("attachmentBlobs")
             val attIdsInTable = HashSet<String>()
-            for (i in 0 until attArr.length()) attIdsInTable.add(attArr.getJSONObject(i).getString("id"))
+            val attConvMap = HashMap<String, String>(attArr.length() * 2)
+            for (i in 0 until attArr.length()) {
+                val attObj = attArr.getJSONObject(i)
+                val aid = attObj.getString("id")
+                if (!attIdsInTable.add(aid)) return invalid("附件 ID 重复，拒绝恢复：$aid")
+                attConvMap[aid] = attObj.optString("conversationId", "")
+            }
             val blobNameByAttId = HashMap<String, String?>(attArr.length() * 2)
             for (i in 0 until attArr.length()) {
                 val attId = attArr.getJSONObject(i).getString("id")
@@ -592,13 +636,17 @@ class DalyokoBackupEngine(
 
             // Conversation IDs, message parent same-conversation integrity and acyclic graph.
             val convIds = HashSet<String>()
-            for (i in 0 until convArr.length()) convIds.add(convArr.getJSONObject(i).getString("id"))
+            for (i in 0 until convArr.length()) {
+                val cid = convArr.getJSONObject(i).getString("id")
+                if (!convIds.add(cid)) return invalid("会话 ID 重复，拒绝恢复：$cid")
+            }
             val msgConv = HashMap<String, String>(msgArr.length() * 2)
             val parentOf = HashMap<String, String?>(msgArr.length() * 2)
             for (i in 0 until msgArr.length()) {
                 val o = msgArr.getJSONObject(i)
                 val id = o.getString("id")
                 val cid = o.getString("conversationId")
+                if (msgConv.containsKey(id)) return invalid("消息 ID 重复，拒绝恢复：$id")
                 if (cid !in convIds) return invalid("消息 $id 的所属会话 $cid 不在备份会话表内")
                 msgConv[id] = cid
                 parentOf[id] = if (o.isNull("parentId")) null else o.getString("parentId")
@@ -675,15 +723,126 @@ class DalyokoBackupEngine(
                     }
                 }
             }
+            val pinIds = HashSet<String>()
+            for (i in 0 until pinsArr.length()) {
+                val pid = pinsArr.getJSONObject(i).optString("id", "")
+                if (pid.isNotBlank() && !pinIds.add(pid)) return invalid("固定事实 ID 重复：$pid")
+            }
+            val refIds = HashSet<String>()
+            for (i in 0 until refsArr.length()) {
+                val rid = refsArr.getJSONObject(i).optString("id", "")
+                if (rid.isNotBlank() && !refIds.add(rid)) return invalid("上下文引用 ID 重复：$rid")
+            }
+
             val ckEntry = OPTIONAL_TABLE_FILES[TABLE_CK_META]!!
+            var ckCountActual = 0
             if (smallEntries.containsKey(ckEntry)) {
                 val ckArr = JSONArray(String(smallEntries[ckEntry]!!, Charsets.UTF_8))
+                ckCountActual = ckArr.length()
+                val ckIds = HashSet<String>()
                 for (i in 0 until ckArr.length()) {
                     val k = ckArr.getJSONObject(i)
+                    val ckid = k.optString("id", "")
+                    if (ckid.isNotBlank() && !ckIds.add(ckid)) return invalid("检查点元数据 ID 重复：$ckid")
                     val kcid = k.optString("conversationId", "")
                     if (kcid !in convIds) return invalid("检查点元数据所属会话不存在：$kcid")
                     val rootId = k.optString("rootMessageId", "")
-                    if (msgConv[rootId] == null) return invalid("检查点元数据的 rootMessageId 不在备份消息内：$rootId")
+                    if (msgConv[rootId] != kcid) return invalid("检查点元数据的 rootMessageId 不在备份同会话消息内或跨会话：$rootId")
+                    if (!k.isNull("sourceLeafId")) {
+                        val leaf = k.optString("sourceLeafId", "")
+                        if (leaf.isNotBlank() && msgConv[leaf] != kcid) return invalid("检查点 sourceLeafId 缺失或跨会话：$leaf")
+                    }
+                    if (!k.isNull("selectedAttachmentIdsJson")) {
+                        val rawSel = k.optString("selectedAttachmentIdsJson", "")
+                        if (rawSel.isNotBlank() && rawSel != "null") {
+                            val selArr = JSONArray(rawSel)
+                            for (j in 0 until selArr.length()) {
+                                val aid = selArr.getString(j)
+                                if (aid !in attIdsInTable) return invalid("检查点 selectedAttachmentIds 引用的附件不在备份内：$aid")
+                                if (attConvMap[aid] != kcid) return invalid("检查点 selectedAttachmentIds 引用的附件跨会话：$aid")
+                            }
+                        }
+                    }
+                    if (!k.isNull("summaryItemsJson")) {
+                        val rawSum = k.optString("summaryItemsJson", "")
+                        if (rawSum.isNotBlank() && rawSum != "null") {
+                            val sumArr = JSONArray(rawSum)
+                            for (j in 0 until sumArr.length()) {
+                                val item = sumArr.optJSONObject(j) ?: return invalid("检查点 summaryItemsJson 第 $j 项不是 JSON 对象")
+                                if (item.has("sourceMessageIds") && !item.isNull("sourceMessageIds")) {
+                                    val idsArr = item.optJSONArray("sourceMessageIds") ?: return invalid("检查点 summaryItemsJson.sourceMessageIds 不是数组")
+                                    for (m in 0 until idsArr.length()) {
+                                        val mid = idsArr.getString(m)
+                                        if (msgConv[mid] != kcid) return invalid("检查点摘要来源 sourceMessageIds 缺失或跨会话：$mid")
+                                    }
+                                }
+                                if (item.has("sourceBranchLeafId") && !item.isNull("sourceBranchLeafId")) {
+                                    val sLeaf = item.optString("sourceBranchLeafId", "")
+                                    if (sLeaf.isNotBlank() && msgConv[sLeaf] != kcid) return invalid("检查点摘要 sourceBranchLeafId 缺失或跨会话：$sLeaf")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional trial lineage tables (A02): unique IDs and internal consistency.
+            val tgEntry = OPTIONAL_TABLE_FILES[TABLE_TRIAL_GROUPS]!!
+            val tbEntry = OPTIONAL_TABLE_FILES[TABLE_TRIAL_BRANCHES]!!
+            var tgCountActual = 0
+            var tbCountActual = 0
+            if (smallEntries.containsKey(tgEntry) || smallEntries.containsKey(tbEntry)) {
+                val tgIds = HashSet<String>()
+                val tgArr = smallEntries[tgEntry]?.let { JSONArray(String(it, Charsets.UTF_8)) } ?: JSONArray()
+                tgCountActual = tgArr.length()
+                for (i in 0 until tgArr.length()) {
+                    val g = tgArr.getJSONObject(i)
+                    val gid = g.getString("id")
+                    if (!tgIds.add(gid)) return invalid("试做组 ID 重复：$gid")
+                    val srcCid = g.optString("sourceConversationId", "")
+                    if (srcCid !in convIds) return invalid("试做组来源会话不在备份会话表内：$srcCid")
+                    val bNode = g.optString("baseNodeId", "")
+                    if (bNode.isNotBlank() && msgConv[bNode] == null) return invalid("试做组基准消息不在备份消息内：$bNode")
+                }
+                val tbArr = smallEntries[tbEntry]?.let { JSONArray(String(it, Charsets.UTF_8)) } ?: JSONArray()
+                tbCountActual = tbArr.length()
+                val tbIds = HashSet<String>()
+                for (i in 0 until tbArr.length()) {
+                    val b = tbArr.getJSONObject(i)
+                    val bid = b.getString("id")
+                    if (!tbIds.add(bid)) return invalid("试做分支 ID 重复：$bid")
+                    if (b.optString("groupId", "") !in tgIds) return invalid("试做分支所属试做组不在备份内：${b.optString("groupId", "")}")
+                    val tCid = b.optString("trialConversationId", "")
+                    if (tCid !in convIds) return invalid("试做分支会话不在备份会话表内：$tCid")
+                }
+            }
+
+            // G03 manifest table row counts must match actual table row counts.
+            val countsObj = manifest.optJSONObject("counts")
+            if (countsObj != null) {
+                if (countsObj.has("conversations") && countsObj.optInt("conversations", Int.MIN_VALUE) != convArr.length()) {
+                    return invalid("manifest 清单会话数量与实际表行数不一致")
+                }
+                if (countsObj.has("messages") && countsObj.optInt("messages", Int.MIN_VALUE) != msgArr.length()) {
+                    return invalid("manifest 清单消息数量与实际表行数不一致")
+                }
+                if (countsObj.has("attachments") && countsObj.optInt("attachments", Int.MIN_VALUE) != attArr.length()) {
+                    return invalid("manifest 清单附件数量与实际表行数不一致")
+                }
+                if (countsObj.has("contextPins") && countsObj.optInt("contextPins", Int.MIN_VALUE) != pinsArr.length()) {
+                    return invalid("manifest 清单固定事实数量与实际表行数不一致")
+                }
+                if (countsObj.has("contextRefs") && countsObj.optInt("contextRefs", Int.MIN_VALUE) != refsArr.length()) {
+                    return invalid("manifest 清单上下文引用数量与实际表行数不一致")
+                }
+                if (smallEntries.containsKey(ckEntry) && countsObj.has("contextCheckpoints") && countsObj.optInt("contextCheckpoints", Int.MIN_VALUE) != ckCountActual) {
+                    return invalid("manifest 清单检查点数量与实际表行数不一致")
+                }
+                if (smallEntries.containsKey(tgEntry) && countsObj.has("trialGroups") && countsObj.optInt("trialGroups", Int.MIN_VALUE) != tgCountActual) {
+                    return invalid("manifest 清单试做组数量与实际表行数不一致")
+                }
+                if (smallEntries.containsKey(tbEntry) && countsObj.has("trialBranches") && countsObj.optInt("trialBranches", Int.MIN_VALUE) != tbCountActual) {
+                    return invalid("manifest 清单试做分支数量与实际表行数不一致")
                 }
             }
 
@@ -843,13 +1002,17 @@ class DalyokoBackupEngine(
         val atts = parseTable(TABLE_ATT)
         val pins = parseTable(TABLE_PINS)
         val refs = parseTable(TABLE_REFS)
-        val ckMetas = run {
-            val bytes = bundle.tables[OPTIONAL_TABLE_FILES[TABLE_CK_META]] ?: return@run emptyList()
+        fun parseOptionalTable(table: String): List<JSONObject> {
+            val bytes = bundle.tables[OPTIONAL_TABLE_FILES[table]] ?: return emptyList()
             val arr = JSONArray(String(bytes, Charsets.UTF_8))
             val list = ArrayList<JSONObject>(arr.length())
             for (i in 0 until arr.length()) list += arr.getJSONObject(i)
-            list
+            return list
         }
+
+        val ckMetas = parseOptionalTable(TABLE_CK_META)
+        val trialGroups = parseOptionalTable(TABLE_TRIAL_GROUPS)
+        val trialBranches = parseOptionalTable(TABLE_TRIAL_BRANCHES)
 
         val blobStageDir = File(context.cacheDir, "restore-blobs-${UUID.randomUUID()}").apply { mkdirs() }
         val restoredRoot = File(context.filesDir, "restored-attachments").apply { mkdirs() }
@@ -916,32 +1079,95 @@ class DalyokoBackupEngine(
                 val old = a.getString("id")
                 attIdMap[old] = if (mode == RestoreMode.INDEPENDENT_COPY) "imp-a-${UUID.randomUUID().toString().replace("-", "")}" else old
             }
+            val tgIdMap = HashMap<String, String>()
+            val tbIdMap = HashMap<String, String>()
+            for (g in trialGroups) {
+                val old = g.getString("id")
+                tgIdMap[old] = if (mode == RestoreMode.INDEPENDENT_COPY) "imp-tg-${UUID.randomUUID().toString().replace("-", "")}" else old
+            }
+            for (b in trialBranches) {
+                val old = b.getString("id")
+                tbIdMap[old] = if (mode == RestoreMode.INDEPENDENT_COPY) "imp-tb-${UUID.randomUUID().toString().replace("-", "")}" else old
+            }
 
             fun mapMsgRef(id: String): String = msgIdMap[id] ?: id
 
             var importedConvs = 0
             var importedMsgs = 0
             var restoredAtts = 0
+            var skippedIdenticalCount = 0
+            var conflictCount = 0
+            var repairedAtts = 0
+            var unrestoredAtts = 0
+            var manualReviewCount = 0
+            val conflictDetails = ArrayList<String>()
+            val identicalMsgIds = HashSet<String>()
 
             targetDb.withTransaction {
                 val sdb = targetDb.openHelper.writableDatabase
                 sdb.execSQL("PRAGMA defer_foreign_keys = ON")
+
+                // G01 pre-pass: same ID + identical content skips; same ID + different content gets a fresh branch-node ID so both versions survive.
+                if (mode == RestoreMode.MERGE_ORIGINAL_IDS) {
+                    for (m in msgs) {
+                        val oldMid = m.getString("id")
+                        val oldCid = m.getString("conversationId")
+                        val cidTarget = convIdMap[oldCid] ?: oldCid
+                        val rawPid = if (m.isNull("parentId")) null else m.getString("parentId")
+                        val expectedPid = if (rawPid == null) null else (msgIdMap[rawPid] ?: rawPid)
+                        var existsAny = false
+                        var existsSame = false
+                        sdb.query(
+                            "SELECT conversationId, parentId, role, content, COALESCE(toolCallsJson, ''), COALESCE(toolCallId, '') FROM messages WHERE id = ? LIMIT 1",
+                            arrayOf(oldMid),
+                        ).use { cur ->
+                            if (cur.moveToFirst()) {
+                                existsAny = true
+                                val exCid = cur.getString(0)
+                                val exPid = if (cur.isNull(1)) null else cur.getString(1)
+                                val exRole = cur.getString(2)
+                                val exContent = cur.getString(3)
+                                val exTool = cur.getString(4)
+                                val exToolId = cur.getString(5)
+                                val expTool = if (m.isNull("toolCallsJson")) "" else m.optString("toolCallsJson", "")
+                                val expToolId = if (m.isNull("toolCallId")) "" else m.optString("toolCallId", "")
+                                existsSame = exCid == cidTarget && exPid == expectedPid && exRole == m.optString("role", "") &&
+                                    exContent == m.optString("content", "") && exTool == expTool && exToolId == expToolId
+                            }
+                        }
+                        if (existsAny) {
+                            if (existsSame) {
+                                identicalMsgIds += oldMid
+                            } else {
+                                val freshConflictMid = "imp-conf-m-${UUID.randomUUID().toString().replace("-", "")}"
+                                msgIdMap[oldMid] = freshConflictMid
+                                conflictCount++
+                                if (conflictDetails.size < 50) conflictDetails += "消息 $oldMid 同 ID 内容不同，已另存新分支节点 ${freshConflictMid.take(20)}（双方均保留，可人工选择）"
+                            }
+                        }
+                    }
+                }
+
                 for (c in convs) {
                     val oldCid = c.getString("id")
                     val newCid = convIdMap[oldCid]!!
-                    val leafNew = if (c.isNull("currentLeafId")) null else msgIdMap[c.getString("currentLeafId")]
+                    val leafNew = if (c.isNull("currentLeafId")) null else (msgIdMap[c.getString("currentLeafId")] ?: c.getString("currentLeafId"))
                     val cv = jsonToCv(c, mapOf("id" to newCid, "currentLeafId" to leafNew))
                     val r = sdb.insert(TABLE_CONV, SQLiteDatabase.CONFLICT_IGNORE, cv)
-                    if (r != -1L) importedConvs++
+                    if (r != -1L) importedConvs++ else if (mode == RestoreMode.MERGE_ORIGINAL_IDS) skippedIdenticalCount++
                 }
                 for (m in msgs) {
+                    val midOld = m.getString("id")
+                    if (mode == RestoreMode.MERGE_ORIGINAL_IDS && midOld in identicalMsgIds) {
+                        skippedIdenticalCount++
+                        continue
+                    }
                     val oldCid = m.getString("conversationId")
                     val newCid = convIdMap[oldCid]
                     if (newCid == null && mode == RestoreMode.INDEPENDENT_COPY) continue
                     val cidTarget = newCid ?: oldCid
-                    val midOld = m.getString("id")
                     val midNew = msgIdMap[midOld]!!
-                    val pidNew = if (m.isNull("parentId")) null else msgIdMap[m.getString("parentId")]
+                    val pidNew = if (m.isNull("parentId")) null else (msgIdMap[m.getString("parentId")] ?: m.getString("parentId"))
                     val cv = jsonToCv(
                         m,
                         mapOf(
@@ -952,35 +1178,86 @@ class DalyokoBackupEngine(
                         ),
                     )
                     val r = sdb.insert(TABLE_MSG, SQLiteDatabase.CONFLICT_IGNORE, cv)
-                    if (r != -1L) importedMsgs++
+                    if (r != -1L) importedMsgs++ else if (mode == RestoreMode.MERGE_ORIGINAL_IDS) skippedIdenticalCount++
                 }
                 for (a in atts) {
                     val oldAttId = a.getString("id")
                     val oldCid = a.getString("conversationId")
                     val cidTarget = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[oldCid] ?: continue) else oldCid
                     val attIdNew = attIdMap[oldAttId]!!
-                    if (mode == RestoreMode.MERGE_ORIGINAL_IDS) {
-                        val exists = sdb.query("SELECT 1 FROM attachments WHERE id = ? LIMIT 1", arrayOf(attIdNew)).use { it.moveToFirst() }
-                        if (exists) continue
-                    }
                     val blobEntry = attBlobsObj?.let { if (it.isNull(oldAttId)) null else it.optString(oldAttId, null) }
                     val blobShaHex = blobEntry?.takeIf { BLOB_NAME_REGEX.matches(it) }?.removePrefix("blobs/")?.removeSuffix(".bin")
                     val stagedBlob = blobShaHex?.let { File(blobStageDir, "$it.bin") }?.takeIf { it.isFile }
-                    var destPath: String? = null
-                    if (stagedBlob != null) {
-                        val rawName = if (a.isNull("fileName")) "attachment.bin" else a.getString("fileName")
-                        val safeName = File(rawName).name.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_").take(80).ifBlank { "attachment.bin" }
-                        val dest = File(restoredRoot, "${attIdNew.take(28)}-$safeName")
+                    val rawName = if (a.isNull("fileName")) "attachment.bin" else a.getString("fileName")
+                    val safeName = File(rawName).name.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]"), "_").take(80).ifBlank { "attachment.bin" }
+
+                    fun writeBlobFile(prefixLabel: String): String? {
+                        val staged = stagedBlob ?: return null
+                        val dest = File(restoredRoot, "${prefixLabel.take(28)}-$safeName")
                         var actualDest = dest
                         var n = 1
                         while (actualDest.exists()) {
-                            actualDest = File(restoredRoot, "${attIdNew.take(28)}-${n}-$safeName")
+                            actualDest = File(restoredRoot, "${prefixLabel.take(28)}-${n}-$safeName")
                             n++
                         }
-                        stagedBlob.inputStream().use { input -> actualDest.outputStream().use { output -> input.copyTo(output, CHUNK) } }
+                        staged.inputStream().use { input -> actualDest.outputStream().use { output -> input.copyTo(output, CHUNK) } }
                         check(sha256File(actualDest) == blobShaHex) { "恢复附件写入后 SHA-256 不一致" }
-                        writtenFiles += actualDest
-                        destPath = actualDest.absolutePath
+                        return actualDest.absolutePath
+                    }
+
+                    if (mode == RestoreMode.MERGE_ORIGINAL_IDS) {
+                        var exists = false
+                        var existingLp: String? = null
+                        var sizeExpected = 0L
+                        sdb.query("SELECT localPath, sizeBytes FROM attachments WHERE id = ? LIMIT 1", arrayOf(attIdNew)).use { c ->
+                            exists = c.moveToFirst()
+                            if (exists) {
+                                if (!c.isNull(0)) existingLp = c.getString(0)
+                                if (!c.isNull(1)) sizeExpected = c.getLong(1)
+                            }
+                        }
+                        if (exists) {
+                            val needsRepair = runCatching {
+                                if (existingLp.isNullOrBlank()) {
+                                    true
+                                } else {
+                                    val f = File(existingLp)
+                                    when {
+                                        !f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath()) || !f.canRead() -> true
+                                        blobShaHex != null -> sha256File(f) != blobShaHex
+                                        else -> f.length() != sizeExpected
+                                    }
+                                }
+                            }.getOrDefault(true)
+                            if (!needsRepair) continue
+                            if (stagedBlob != null) {
+                                val repairedPath = writeBlobFile("${attIdNew.take(20)}-repair")
+                                if (repairedPath != null) {
+                                    val fNew = File(repairedPath)
+                                    writtenFiles += fNew
+                                    sdb.execSQL("UPDATE attachments SET localPath = ? WHERE id = ?", arrayOf<Any?>(repairedPath, attIdNew))
+                                    val backLp = sdb.query("SELECT localPath FROM attachments WHERE id = ? LIMIT 1", arrayOf(attIdNew)).use { c ->
+                                        if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+                                    }
+                                    if (backLp == repairedPath && fNew.isFile && sha256File(fNew) == blobShaHex) {
+                                        repairedAtts++
+                                    } else {
+                                        runCatching { fNew.delete() }
+                                        writtenFiles.remove(fNew)
+                                    }
+                                }
+                            } else {
+                                // Row exists and file missing, but backup also lacks bytes: keep row, report for manual handling.
+                                unrestoredAtts++
+                                manualReviewCount++
+                            }
+                            continue
+                        }
+                    }
+                    var destPath: String? = null
+                    if (stagedBlob != null) {
+                        destPath = writeBlobFile(attIdNew)
+                        destPath?.let { writtenFiles += File(it) }
                     }
                     val midNew = msgIdMap[a.getString("messageId")]
                     // Cross-device restore must never reuse old remoteFileId (different provider account / expired remote file).
@@ -997,8 +1274,8 @@ class DalyokoBackupEngine(
                     val r = sdb.insert(TABLE_ATT, SQLiteDatabase.CONFLICT_IGNORE, cv)
                     if (r == -1L) {
                         destPath?.let { dp -> runCatching { File(dp).delete(); writtenFiles.remove(File(dp)) } }
-                    } else if (destPath != null) {
-                        restoredAtts++
+                    } else {
+                        if (destPath != null) restoredAtts++ else unrestoredAtts++
                     }
                 }
                 for (p in pins) {
@@ -1055,13 +1332,19 @@ class DalyokoBackupEngine(
                             val arr = JSONArray(rawItems)
                             for (i in 0 until arr.length()) {
                                 val obj = arr.optJSONObject(i) ?: continue
-                                val idsArr = obj.optJSONArray("sourceMessageIds") ?: continue
-                                val out = JSONArray()
-                                for (j in 0 until idsArr.length()) {
-                                    val oldId = idsArr.getString(j)
-                                    out.put(mapMsgRef(oldId))
+                                val idsArr = obj.optJSONArray("sourceMessageIds")
+                                if (idsArr != null) {
+                                    val out = JSONArray()
+                                    for (j in 0 until idsArr.length()) {
+                                        val oldId = idsArr.getString(j)
+                                        out.put(mapMsgRef(oldId))
+                                    }
+                                    obj.put("sourceMessageIds", out)
                                 }
-                                obj.put("sourceMessageIds", out)
+                                if (obj.has("sourceBranchLeafId") && !obj.isNull("sourceBranchLeafId")) {
+                                    val oldLeaf = obj.optString("sourceBranchLeafId", "")
+                                    if (oldLeaf.isNotBlank()) obj.put("sourceBranchLeafId", msgIdMap[oldLeaf] ?: JSONObject.NULL)
+                                }
                             }
                             arr.toString()
                         }.getOrDefault(rawItems)
@@ -1069,13 +1352,58 @@ class DalyokoBackupEngine(
                     }
                     sdb.insert(TABLE_CK_META, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(ck, overrides))
                 }
+
+                // A02 trial lineage optional tables: remap conversation, group, branch and node IDs.
+                if (trialGroups.isNotEmpty() || trialBranches.isNotEmpty()) {
+                    val restoredGroupIds = HashSet<String>()
+                    for (g in trialGroups) {
+                        val srcNew = convIdMap[g.getString("sourceConversationId")] ?: continue
+                        val srcExists = sdb.query("SELECT 1 FROM conversations WHERE id = ? LIMIT 1", arrayOf(srcNew)).use { it.moveToFirst() }
+                        if (!srcExists) continue
+                        val oldGid = g.getString("id")
+                        val newGid = tgIdMap[oldGid] ?: oldGid
+                        val rawBNode = g.optString("baseNodeId", "")
+                        val newBNode = if (rawBNode.isBlank()) rawBNode else (msgIdMap[rawBNode] ?: rawBNode)
+                        val cv = jsonToCv(
+                            g,
+                            mapOf("id" to newGid, "sourceConversationId" to srcNew, "baseNodeId" to newBNode, "sharedPoolKey" to "trial:$newGid"),
+                        )
+                        val r = sdb.insert(TABLE_TRIAL_GROUPS, SQLiteDatabase.CONFLICT_IGNORE, cv)
+                        val present = r != -1L || sdb.query("SELECT 1 FROM trial_groups WHERE id = ? LIMIT 1", arrayOf(newGid)).use { it.moveToFirst() }
+                        if (present) restoredGroupIds += newGid
+                    }
+                    for (b in trialBranches) {
+                        val newGid = tgIdMap[b.getString("groupId")] ?: continue
+                        if (newGid !in restoredGroupIds) continue
+                        val tCidNew = convIdMap[b.optString("trialConversationId", "")] ?: continue
+                        val tConvExists = sdb.query("SELECT 1 FROM conversations WHERE id = ? LIMIT 1", arrayOf(tCidNew)).use { it.moveToFirst() }
+                        if (!tConvExists) continue
+                        val newBid = tbIdMap[b.getString("id")] ?: b.getString("id")
+                        val cv = jsonToCv(b, mapOf("id" to newBid, "groupId" to newGid, "trialConversationId" to tCidNew))
+                        sdb.insert(TABLE_TRIAL_BRANCHES, SQLiteDatabase.CONFLICT_IGNORE, cv)
+                    }
+                }
             }
 
+            val breakdownNote = if (mode == RestoreMode.MERGE_ORIGINAL_IDS) {
+                buildString {
+                    append("（明细：新增会话 ").append(importedConvs)
+                    append("、新增消息 ").append(importedMsgs)
+                    append("、完全相同，已跳过 ").append(skippedIdenticalCount)
+                    append("、同 ID 内容冲突（已保留双方为新分支节点） ").append(conflictCount)
+                    append("、修复本地缺失或异常附件 ").append(repairedAtts)
+                    append("、未恢复附件 ").append(unrestoredAtts)
+                    append("、需人工选择或处理 ").append(conflictCount + manualReviewCount).append('）')
+                }
+            } else ""
             val missingNote = if (v.status == BackupStatus.PARTIAL) "（注意：备份为部分备份，仅恢复了已包含的附件字节，附件记录 ${v.coverage.totalRecords} 条中打包 ${v.coverage.includedFiles} 条）" else ""
             RestoreResult(
-                ok = true, reason = "恢复完成（已通过完整性校验）$missingNote",
+                ok = true, reason = "恢复完成（已通过完整性校验）$breakdownNote$missingNote",
                 importedConversations = importedConvs, importedMessages = importedMsgs,
                 restoredAttachments = restoredAtts, mode = mode,
+                skippedIdenticalCount = skippedIdenticalCount, conflictCount = conflictCount,
+                repairedAttachments = repairedAtts, manualReviewCount = manualReviewCount,
+                conflictDetails = conflictDetails.toList(),
             )
         } catch (e: Exception) {
             for (f in writtenFiles) runCatching { if (f.exists()) f.delete() }

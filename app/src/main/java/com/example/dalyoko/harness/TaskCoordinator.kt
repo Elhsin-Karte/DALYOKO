@@ -150,16 +150,18 @@ class TaskCoordinator(
         steerInboxes[id] = inbox
         state.update { it + (id to TaskState(id, run, plan.taskMode)) }
         job.invokeOnCompletion {
+            // Remove job handles BEFORE publishing pending/running=false Flow updates so observers of
+            // running=false or empty pendingApprovals never see stale busy(id)=true (happens-before via StateFlow volatile write).
+            synchronized(jobs) {
+                jobs.remove(id, job)
+                jobByRunId.remove(run, job)
+            }
             steerInboxes.remove(id, inbox)
             inbox.close()
             val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
             deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
             update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
-            synchronized(jobs) {
-                jobs.remove(id, job)
-                jobByRunId.remove(run, job)
-            }
         }
         return if (job.start()) run else {
             synchronized(jobs) {
@@ -549,11 +551,37 @@ class TaskCoordinator(
             }
             status = when (result.stopReason) {
                 AgentStopReason.COMPLETED -> RunStatuses.COMPLETED
+                AgentStopReason.TRUNCATED -> RunStatuses.TRUNCATED
                 AgentStopReason.MAX_STEPS -> RunStatuses.MAX_STEPS
                 else -> RunStatuses.FAILED
             }
+            if (status == RunStatuses.TRUNCATED) error = null
             if (status == RunStatuses.MAX_STEPS) error = "已达到本次任务的步骤上限。"
             if (status == RunStatuses.FAILED) error = result.steps.lastOrNull { it.kind == AgentStepKind.ERROR }?.detail ?: "请求未完成"
+            if (saved && result.leftoverSteers.isNotEmpty()) {
+                val steerText = result.leftoverSteers.joinToString("\n\n").trim()
+                if (steerText.isNotEmpty()) {
+                    runCatching {
+                        val curLeaf = db.conversationDao().get(id)?.currentLeafId
+                        val qSnap = container.sendSnapshotManager.createQueuedSnapshot(
+                            conversationId = id,
+                            draftText = steerText,
+                            draftAttachments = emptyList(),
+                            model = plan.actualModel,
+                            thinking = plan.thinking,
+                            permissionMode = plan.permissionMode,
+                            profileId = plan.providerProfileId,
+                            previousRunId = null,
+                            expectedLeaf = curLeaf,
+                        )
+                        container.sendSnapshotManager.markPaused(
+                            qSnap.id,
+                            "回合结束前还有 ${result.leftoverSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
+                        )
+                        step(id, run, "STEER_QUEUED", "未完成的插话已转入待确认队列", "${result.leftoverSteers.size} 条插话已持久化保留，未丢弃")
+                    }
+                }
+            }
         } catch (e: CancellationException) {
             status = RunStatuses.CANCELLED
             throw e
@@ -654,6 +682,7 @@ class TaskCoordinator(
                     .put("model", plan.actualModel)
                     .put("policyRevision", policyRevision)
                     .put("workspaceRoot", plan.customWorkspaceRoot ?: "")
+                    .put("sendSnapshotId", plan.sendSnapshotId ?: "")
                     .toString()
                 db.agentRunDao().addStep(RunStepEntity(newId(), run, "RUN_ENV", "运行环境快照", envJson, now()))
             }

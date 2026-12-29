@@ -62,7 +62,7 @@ class HomeViewModel(private val container: AppContainer) : ViewModel() {
 
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
-            container.repository.deleteConversation(conversationId)
+            container.deleteConversationData(conversationId)
         }
     }
 

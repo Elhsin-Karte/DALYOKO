@@ -61,6 +61,19 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         database.withTransaction {
             database.agentRunDao().interruptActive(System.currentTimeMillis())
             database.messageDao().interruptStreaming()
+            // A02 non-destructive legacy repair: detach cross-conversation parent pointers inside trial branch conversations.
+            // Origin lineage remains in trial_groups/trial_branches; message content and rows are never deleted.
+            database.openHelper.writableDatabase.execSQL(
+                """
+                UPDATE messages SET parentId = NULL
+                WHERE id IN (
+                    SELECT m.id FROM messages m
+                    INNER JOIN trial_branches tb ON m.conversationId = tb.trialConversationId
+                    WHERE m.parentId IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM messages p WHERE p.id = m.parentId AND p.conversationId = m.conversationId)
+                )
+                """.trimIndent(),
+            )
         }
         runCatching { budgetGate.recoverStaleReservations() }
         runCatching {
@@ -87,6 +100,10 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     val persistentDraftStore: com.example.dalyoko.harness.PersistentDraftStore by lazy {
         com.example.dalyoko.harness.PersistentDraftStore(database.persistentDraftDao())
+    }
+
+    val chatQueueDrainer: com.example.dalyoko.harness.ChatQueueDrainer by lazy {
+        com.example.dalyoko.harness.ChatQueueDrainer(container = this, scope = appScope)
     }
 
     val persistentTaskScheduler: com.example.dalyoko.harness.PersistentTaskScheduler by lazy {
@@ -397,6 +414,33 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             )
         }
         true
+    }
+
+    suspend fun deleteScheduledTaskWithFiles(taskId: String) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val task = persistentTaskScheduler.get(taskId)
+        persistentTaskScheduler.deleteTask(taskId)
+        if (task != null) {
+            runCatching {
+                val root = java.io.File(context.filesDir, "scheduled-drafts").canonicalFile
+                val arr = kotlinx.serialization.json.Json.parseToJsonElement(task.attachmentRefsJson) as? kotlinx.serialization.json.JsonArray
+                arr?.forEach { el ->
+                    val obj = el as? kotlinx.serialization.json.JsonObject ?: return@forEach
+                    val lp = (obj["localPath"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return@forEach
+                    val f = runCatching { java.io.File(lp).canonicalFile }.getOrNull() ?: return@forEach
+                    if (f.parentFile?.parentFile == root) runCatching { f.parentFile?.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    suspend fun deleteConversationData(conversationId: String) {
+        runCatching { taskCoordinator.stop(conversationId) }
+        runCatching {
+            persistentTaskScheduler.getAll().filter { it.conversationId == conversationId }.forEach { task ->
+                runCatching { persistentTaskScheduler.stopTask(task.id) }
+            }
+        }
+        repository.deleteConversation(conversationId)
     }
 
     fun isDemoModeActive(): Boolean = demoModeActive

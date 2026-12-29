@@ -120,14 +120,58 @@ class HarnessRepository(private val database: AppDatabase) {
         conversationDao.updateModel(conversationId, modelId, System.currentTimeMillis())
     }
 
+    /**
+     * A09 unified lifecycle deletion for a conversation.
+     * - Removes non-FK rows: queued_sends, send_snapshots, context_pins, context_references, context_checkpoints,
+     *   persistent_drafts, scheduled_tasks, run_acceptance_specs and run_expected_artifacts.
+     * - Preserves cost ledger rows (usage_ledger_entries) with conversationId unlinked to NULL so budget accounting is intact.
+     * - Deletes conversations row for FK cascades; cleans unreferenced app-owned files (chat-files/imports/restored-attachments
+     *   and orphaned staged queue/schedule files), never touching workspace files or files still referenced elsewhere.
+     */
     suspend fun deleteConversation(conversationId: String) {
+        val snapManifestsBefore = runCatching {
+            database.query("SELECT attachmentManifestJson FROM send_snapshots WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
+                buildList { while (cur.moveToNext()) add(cur.getString(0)) }
+            }
+        }.getOrDefault(emptyList())
+        val taskRefsBefore = runCatching {
+            database.query("SELECT attachmentRefsJson FROM scheduled_tasks WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
+                buildList { while (cur.moveToNext()) add(cur.getString(0)) }
+            }
+        }.getOrDefault(emptyList())
+        val extraStagedPaths = mutableSetOf<String>()
+        for (rawJson in snapManifestsBefore + taskRefsBefore) {
+            runCatching {
+                val arr = org.json.JSONArray(rawJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val lp = obj.optString("localPath", "")
+                    if (lp.isNotBlank()) extraStagedPaths += lp
+                }
+            }
+        }
+
         val candidatePaths = database.withTransaction {
-            val paths = attachmentDao.getByConversation(conversationId)
+            val attachmentPaths = attachmentDao.getByConversation(conversationId)
                 .mapNotNull { it.localPath }
                 .filter { it.isNotBlank() }
                 .toSet()
+            val wdb = database.openHelper.writableDatabase
+            wdb.execSQL(
+                "DELETE FROM run_expected_artifacts WHERE runId IN (SELECT runId FROM run_acceptance_specs WHERE conversationId = ?) OR runId IN (SELECT id FROM agent_runs WHERE conversationId = ?)",
+                arrayOf<Any?>(conversationId, conversationId),
+            )
+            wdb.execSQL("DELETE FROM run_acceptance_specs WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM queued_sends WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM send_snapshots WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM context_pins WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM context_references WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM context_checkpoints WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("DELETE FROM persistent_drafts WHERE conversationId IN (?, ?)", arrayOf<Any?>(conversationId, "new:$conversationId"))
+            wdb.execSQL("DELETE FROM scheduled_tasks WHERE conversationId = ?", arrayOf<Any?>(conversationId))
+            wdb.execSQL("UPDATE usage_ledger_entries SET conversationId = NULL WHERE conversationId = ?", arrayOf<Any?>(conversationId))
             conversationDao.delete(conversationId)
-            paths
+            attachmentPaths + extraStagedPaths
         }
         cleanupUnreferencedAttachmentFiles(candidatePaths)
     }
@@ -135,20 +179,25 @@ class HarnessRepository(private val database: AppDatabase) {
     /**
      * Removes orphaned app-owned attachment copies after conversation row delete (FK CASCADE removes DB rows
      * but never touched filesDir/chat-files or filesDir/imports, leaking storage permanently).
-     * Only deletes canonical non-symlink regular files inside filesDir/chat-files or filesDir/imports that no
-     * remaining attachment row in any conversation references. Never touches workspace or shared files.
+     * Only deletes canonical non-symlink regular files inside app-owned attachment/staging roots that no remaining
+     * row, snapshot manifest or task ref references. Never touches workspace or shared files.
      */
     private suspend fun cleanupUnreferencedAttachmentFiles(candidatePaths: Set<String>) {
         if (candidatePaths.isEmpty()) return
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val filesDir = runCatching { com.example.dalyoko.AppContextHolder.require().filesDir.canonicalFile }.getOrNull()
                 ?: return@withContext
-            val roots = listOf("chat-files", "imports").mapNotNull { sub ->
+            val roots = listOf("chat-files", "imports", "restored-attachments", "queued-drafts", "scheduled-drafts").mapNotNull { sub ->
                 runCatching { java.io.File(filesDir, sub).canonicalFile }.getOrNull()
             }
-            val importsRoot = runCatching { java.io.File(filesDir, "imports").canonicalFile }.getOrNull()
             val remainingCanonical = attachmentDao.getAllLocalPaths().mapTo(HashSet()) { raw ->
                 runCatching { java.io.File(raw).canonicalPath }.getOrDefault(raw)
+            }
+            val remainingManifestBlob = buildString {
+                val cur1 = database.query("SELECT attachmentManifestJson FROM send_snapshots", emptyArray<Any?>())
+                cur1.use { c -> while (c.moveToNext()) append(c.getString(0)).append('\n') }
+                val cur2 = database.query("SELECT attachmentRefsJson FROM scheduled_tasks", emptyArray<Any?>())
+                cur2.use { c -> while (c.moveToNext()) append(c.getString(0)).append('\n') }
             }
             for (raw in candidatePaths) {
                 runCatching {
@@ -156,14 +205,13 @@ class HarnessRepository(private val database: AppDatabase) {
                     val ownerRoot = roots.firstOrNull { r -> f.path.startsWith(r.path + java.io.File.separator) }
                         ?: return@runCatching
                     if (f.canonicalPath in remainingCanonical) return@runCatching
+                    if (remainingManifestBlob.contains(f.path)) return@runCatching
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@runCatching
                     f.delete()
-                    // Remove now-empty per-conversation subdirectory under imports (non-recursive delete only removes empty dirs).
-                    if (importsRoot != null && ownerRoot == importsRoot) {
-                        val parent = f.parentFile?.canonicalFile
-                        if (parent != null && parent.path != importsRoot.path && parent.path.startsWith(importsRoot.path + java.io.File.separator)) {
-                            parent.delete()
-                        }
+                    // Non-recursive delete only removes now-empty per-batch/per-conversation subdirectories.
+                    val parent = f.parentFile?.canonicalFile
+                    if (parent != null && parent.path != ownerRoot.path && parent.path.startsWith(ownerRoot.path + java.io.File.separator)) {
+                        parent.delete()
                     }
                 }
             }

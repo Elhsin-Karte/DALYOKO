@@ -231,6 +231,7 @@ class AnthropicApi(
                             toolCalls = toolBuilders.entries.map { (index, acc) -> acc.build(index) },
                             reasoningContent = reasoning.toString(),
                             usageJson = usageJson,
+                            finishReason = stopReason,
                         )
                     }
                 } finally {

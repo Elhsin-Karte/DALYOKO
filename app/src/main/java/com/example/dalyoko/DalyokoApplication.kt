@@ -10,5 +10,6 @@ class DalyokoApplication : Application() {
         super.onCreate()
         AppContextHolder.install(this)
         container = AppContainer(this)
+        container.chatQueueDrainer.start()
     }
 }
