@@ -289,6 +289,7 @@ class DeepSeekApi(
                     logicalRequestId = logicalRequestId,
                     parentAttemptId = parentAttemptId,
                     kindOverride = if (includeStreamOptions) null else com.example.dalyoko.data.budget.AttemptKinds.COMPAT_RETRY,
+                    hasUnboundedInput = com.example.dalyoko.data.budget.InputEstimator.hasUnboundedInput(messages),
                 ) { permit ->
                     permitAttemptId = permit.attemptId
                     val pair = doHttp(permit.maxTokens)
@@ -323,6 +324,11 @@ class DeepSeekApi(
      */
     suspend fun uploadDocument(apiKey: String, file: File, fileName: String): String {
         require(file.isFile) { "文件不存在：$fileName" }
+        budgetGate?.precheckUnboundedAttachments(
+            poolKey = currentCoroutineContext()[com.example.dalyoko.data.budget.AttemptContextElement]?.meta?.poolKey ?: "unscoped",
+            count = 1,
+            label = "文档《$fileName》",
+        )
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("purpose", uploadPurpose(fileName))

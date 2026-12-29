@@ -177,10 +177,8 @@ class AgentEngine(
                     currentCoroutineContext().ensureActive()
                     steps += AgentStep(AgentStepKind.APPROVAL, "审批通过", tool.spec.name)
 
-                    try {
-                        val result = tool.execute(call.argumentsJson)
-                        emit(AgentMessage(AgentRole.TOOL, result, toolCallId = call.id))
-                        steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", result)
+                    val result = try {
+                        tool.execute(call.argumentsJson)
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
@@ -188,7 +186,11 @@ class AgentEngine(
                         steps += AgentStep(AgentStepKind.ERROR, "工具执行失败", detail)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool execution failed: $detail", toolCallId = call.id))
                         steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具错误 ${tool.spec.name}", detail)
+                        continue
                     }
+                    // A persistence error after a successful side effect must abort the turn, not trigger a retry.
+                    emit(AgentMessage(AgentRole.TOOL, result, toolCallId = call.id))
+                    steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", result)
                 }
             }
 

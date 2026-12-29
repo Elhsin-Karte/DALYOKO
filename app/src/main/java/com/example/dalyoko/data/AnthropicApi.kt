@@ -98,10 +98,17 @@ class AnthropicApi(
                         val content = StringBuilder()
                         val reasoning = StringBuilder()
                         val toolBuilders = sortedMapOf<Int, ToolBlockAccumulator>()
-                        var inputTokens = 0L
-                        var outputTokens = 0L
-                        var cacheReadTokens = 0L
-                        var cacheWriteTokens = 0L
+                        // message_start.output_tokens is preliminary. Only a later delta can settle it.
+                        val usageFields = mutableMapOf<String, JsonElement>()
+                        var invalidUsage = false
+                        fun collectUsage(raw: JsonElement?, finalDelta: Boolean) {
+                            if (raw == null || raw is kotlinx.serialization.json.JsonNull) return
+                            if (raw !is JsonObject) { invalidUsage = true; return }
+                            for (key in listOf("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")) {
+                                if (!finalDelta && key == "output_tokens") continue
+                                raw[key]?.let { usageFields[key] = it }
+                            }
+                        }
                         var stopReason: String? = null
                         var completed = false
                         val eventLines = mutableListOf<String>()
@@ -119,11 +126,7 @@ class AnthropicApi(
                             when (type) {
                                 "ping", "content_block_stop" -> Unit
                                 "message_start" -> {
-                                    val usage = obj["message"]?.jsonObject?.get("usage")?.jsonObject
-                                    inputTokens = usage?.get("input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: inputTokens
-                                    outputTokens = usage?.get("output_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: outputTokens
-                                    cacheReadTokens = usage?.get("cache_read_input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: cacheReadTokens
-                                    cacheWriteTokens = usage?.get("cache_creation_input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: cacheWriteTokens
+                                    collectUsage(obj["message"]?.jsonObject?.get("usage"), finalDelta = false)
                                 }
                                 "content_block_start" -> {
                                     val index = obj["index"]?.jsonPrimitive?.intOrNull ?: 0
@@ -176,11 +179,7 @@ class AnthropicApi(
                                 "message_delta" -> {
                                     val delta = obj["delta"]?.jsonObject
                                     delta?.get("stop_reason")?.jsonPrimitive?.contentOrNull?.let { stopReason = it }
-                                    val usage = obj["usage"]?.jsonObject
-                                    usage?.get("output_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { outputTokens = it }
-                                    usage?.get("input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { inputTokens = it }
-                                    usage?.get("cache_read_input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { cacheReadTokens = it }
-                                    usage?.get("cache_creation_input_tokens")?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { cacheWriteTokens = it }
+                                    collectUsage(obj["usage"], finalDelta = true)
                                 }
                                 "message_stop" -> {
                                     completed = true
@@ -214,15 +213,18 @@ class AnthropicApi(
                             throw AnthropicApiException(response.code, "流式连接在完成前关闭")
                         }
 
-                        val usageJson = buildJsonObject {
-                            put("input_tokens", inputTokens)
-                            put("output_tokens", outputTokens)
-                            put("cache_read_input_tokens", cacheReadTokens)
-                            put("cache_creation_input_tokens", cacheWriteTokens)
-                            put("prompt_tokens", inputTokens)
-                            put("completion_tokens", outputTokens)
-                            put("total_tokens", inputTokens + outputTokens)
-                        }.toString()
+                        val usage = if (invalidUsage) null else com.example.dalyoko.data.budget.UsageParser.parseObject(JsonObject(usageFields))
+                        val usageJson = usage?.let { counts ->
+                            buildJsonObject {
+                                put("input_tokens", counts.cacheMissTokens)
+                                put("output_tokens", counts.outputTokens)
+                                put("cache_read_input_tokens", counts.cacheHitTokens)
+                                put("cache_creation_input_tokens", counts.cacheWriteTokens)
+                                put("prompt_tokens", counts.totalInputTokens)
+                                put("completion_tokens", counts.outputTokens)
+                                put("total_tokens", counts.totalInputTokens + counts.outputTokens)
+                            }.toString()
+                        }
 
                         ModelResponse(
                             content = content.toString(),
@@ -252,6 +254,7 @@ class AnthropicApi(
                 defaultMaxTokens = 0,
                 minOutputTokens = (budgetTokens ?: 0) + 256,
                 thinkingBudgetTokens = budgetTokens ?: 0,
+                hasUnboundedInput = com.example.dalyoko.data.budget.InputEstimator.hasUnboundedInput(messages),
             ) { permit ->
                 val resp = executeHttp(permit.maxTokens)
                 com.example.dalyoko.data.budget.AttemptResult(resp, resp.usageJson, false)

@@ -44,6 +44,47 @@ class BudgetGate(
     private val activePermits = HashSet<String>()
     private val _budgetBlocks = MutableSharedFlow<BudgetExceededException>(extraBufferCapacity = 16)
     val budgetBlocks: SharedFlow<BudgetExceededException> = _budgetBlocks.asSharedFlow()
+    private val _attachmentCostWarnings = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val attachmentCostWarnings: SharedFlow<String> = _attachmentCostWarnings.asSharedFlow()
+
+    suspend fun precheckUnboundedAttachments(poolKey: String, count: Int, label: String) {
+        val config = configProvider()
+        val limits = config.limits
+        val day = dayKeyProvider()
+        val failure: BudgetExceededException? = mutex.withLock {
+            val poolRow = store.getPool(poolKey)
+            val poolLimit = poolRow?.limitMicros ?: limits.taskLimitMicros
+            val poolMaxRequests = poolRow?.maxRequests ?: limits.taskMaxRequests
+            val poolUsed = store.sumOccupiedByPool(poolKey)
+            val dayUsed = store.sumOccupiedByDay(day)
+            val poolRemaining = (poolLimit - poolUsed).coerceAtLeast(0L)
+            val dayRemaining = (limits.dailyLimitMicros - dayUsed).coerceAtLeast(0L)
+            when {
+                limits.strictMode -> BudgetExceededException(
+                    "NO_UPPER_BOUND_STRICT",
+                    "严格预算模式下无法可靠估算文档/图片/远程附件的 Token 上界，已在附件上传与模型请求前暂停发送。草稿与附件已保留；请移除附件、改用纯文本，或在设置中关闭严格预算模式后重试。",
+                    poolKey, poolLimit, poolRemaining,
+                )
+                dayRemaining <= 0L -> BudgetExceededException(
+                    "DAILY_LIMIT", "今日预算额度已用完，已在上传附件与发送前暂停（不自动切换服务商）", poolKey, limits.dailyLimitMicros, 0L,
+                )
+                poolRemaining <= 0L -> BudgetExceededException(
+                    "TASK_LIMIT", "本次任务预算已用完，已在上传附件与发送前暂停", poolKey, poolLimit, poolRemaining,
+                )
+                store.countByPool(poolKey) >= poolMaxRequests -> BudgetExceededException(
+                    "MAX_REQUESTS", "本任务模型请求次数已达上限（$poolMaxRequests 次），已在上传附件与发送前暂停", poolKey, poolLimit, poolRemaining,
+                )
+                else -> null
+            }
+        }
+        if (failure != null) {
+            _budgetBlocks.tryEmit(failure)
+            throw failure
+        }
+        _attachmentCostWarnings.tryEmit(
+            "附件费用提示：$label 经服务端解析后的实际 Token 与费用可能超出本地预估；普通预算模式继续发送，请留意任务账本。",
+        )
+    }
 
     private fun targetDefaultMaxTokens(requested: Int, thinkingBudgetTokens: Int, limits: BudgetLimits): Int {
         val cap = if (thinkingBudgetTokens > 0) thinkingBudgetTokens + limits.maxOutputTokens else limits.maxOutputTokens
@@ -112,7 +153,7 @@ class BudgetGate(
             store.transaction {
                 val now = nowMillis()
                 val existing = store.getPool(poolKey)
-                val newLimit = (existing?.limitMicros ?: (defaultLimitMicros ?: config.limits.taskLimitMicros)) + additionalMicros
+                val newLimit = Math.addExact(existing?.limitMicros ?: defaultLimitMicros ?: config.limits.taskLimitMicros, additionalMicros)
                 if (existing == null) {
                     store.insertPoolIgnore(BudgetPoolEntity(poolKey, newLimit, defaultMaxRequests ?: config.limits.taskMaxRequests, now, now))
                 } else {
@@ -150,10 +191,15 @@ class BudgetGate(
                 val rule = PriceCalculator.parseSnapshot(entry.priceSnapshotJson)
                 val now = nowMillis()
                 val updated = if (rule != null) {
+                    val cny = try {
+                        PriceCalculator.cnyMicros(rule, usage)
+                    } catch (_: ArithmeticException) {
+                        return@transaction false
+                    }
                     entry.copy(
                         settlementState = SettlementStates.SETTLED,
                         pricingStatus = PricingStatuses.PRICED,
-                        settledCostMicros = PriceCalculator.cnyMicros(rule, usage),
+                        settledCostMicros = cny,
                         originalAmountMicros = PriceCalculator.originalMicros(rule, usage),
                         promptTokens = usage.totalInputTokens,
                         cacheHitTokens = usage.cacheHitTokens,
@@ -272,7 +318,7 @@ class BudgetGate(
             }
             throw failure
         } finally {
-            mutex.withLock { activePermits.remove(permit.attemptId) }
+            withContext(NonCancellable) { mutex.withLock { activePermits.remove(permit.attemptId) } }
         }
     }
 
@@ -432,8 +478,13 @@ class BudgetGate(
             return
         }
         val rule = permit.rule
-        if (rule != null && usage != null) {
-            val cny = PriceCalculator.cnyMicros(rule, usage)
+        if (rule != null) {
+            val cny = try {
+                PriceCalculator.cnyMicros(rule, usage)
+            } catch (_: ArithmeticException) {
+                markPendingLocked(entry.attemptId)
+                return
+            }
             store.saveEntry(
                 entry.copy(
                     settlementState = SettlementStates.SETTLED,
@@ -450,24 +501,22 @@ class BudgetGate(
                 ),
             )
             store.upsertReservation(BudgetReservationEntity(entry.attemptId, entry.poolKey, cny, ReservationStatuses.CONSUMED, entry.createdAt, now))
-        } else if (rule == null) {
+        } else {
             store.saveEntry(
                 entry.copy(
                     settlementState = SettlementStates.SETTLED,
                     pricingStatus = PricingStatuses.UNPRICED,
                     settledCostMicros = 0L, originalAmountMicros = 0L,
-                    promptTokens = usage?.totalInputTokens,
-                    cacheHitTokens = usage?.cacheHitTokens,
-                    cacheMissTokens = usage?.cacheMissTokens,
-                    cacheWriteTokens = usage?.cacheWriteTokens,
-                    completionTokens = usage?.outputTokens,
-                    reasoningTokens = usage?.reasoningTokens,
+                    promptTokens = usage.totalInputTokens,
+                    cacheHitTokens = usage.cacheHitTokens,
+                    cacheMissTokens = usage.cacheMissTokens,
+                    cacheWriteTokens = usage.cacheWriteTokens,
+                    completionTokens = usage.outputTokens,
+                    reasoningTokens = usage.reasoningTokens,
                     updatedAt = now, settledAt = now,
                 ),
             )
             store.upsertReservation(BudgetReservationEntity(entry.attemptId, entry.poolKey, 0L, ReservationStatuses.CONSUMED, entry.createdAt, now))
-        } else {
-            markPendingLocked(entry.attemptId)
         }
     }
 

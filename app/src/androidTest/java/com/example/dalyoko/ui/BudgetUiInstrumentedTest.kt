@@ -135,6 +135,44 @@ class BudgetUiInstrumentedTest {
     }
 
     @Test
+    fun sharedPoolReflectsOtherBranchButListsOnlyOwnAttempts() = kotlinx.coroutines.runBlocking<Unit> {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.dalyoko.data.local.AppDatabase::class.java).build()
+        val container = com.example.dalyoko.AppContainer(context, db)
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        try {
+            container.recovered.await()
+            db.budgetDao().insertPoolIgnore(com.example.dalyoko.data.local.BudgetPoolEntity("trial:test", 500_000, 40, 1, 1))
+            val a = ledgerEntry("a", SettlementStates.SETTLED, PricingStatuses.PRICED, AttemptKinds.MAIN).copy(poolKey = "trial:test")
+            db.budgetDao().insertEntryIgnore(a)
+            composeRule.setContent { if (visible.value) com.example.dalyoko.ui.tasks.RunLedgerSection(container, "r1") }
+            fun awaitSummary(total: String) {
+                composeRule.waitUntil(5000) {
+                    composeRule.onAllNodes(androidx.compose.ui.test.hasText("已结算 ¥$total · 已预留 ¥0")).fetchSemanticsNodes().isNotEmpty()
+                }
+            }
+            awaitSummary("0.0035")
+            db.budgetDao().insertEntryIgnore(a.copy(attemptId = "b", runId = "r2"))
+            awaitSummary("0.0070")
+            composeRule.onNodeWithText("逐条账本 (1)").assertIsDisplayed()
+            composeRule.onNodeWithText("待核对 ¥0 · 剩余预算 ¥0.4930 / ¥0.5000").assertIsDisplayed()
+        } finally {
+            composeRule.runOnIdle { visible.value = false }
+            composeRule.waitForIdle()
+            db.close()
+        }
+    }
+
+    @Test
+    fun dailyCapDoesNotOfferAnIneffectiveTaskTopUp() {
+        composeRule.setContent {
+            BudgetChoiceDialog(BudgetExceededException("DAILY_LIMIT", "已达日限额", "run:r1", 1_000_000L), {}, {}, {}, {})
+        }
+        composeRule.onNodeWithText("今日上限 ¥1.00 · 剩余 ¥0").assertIsDisplayed()
+        composeRule.onNodeWithText("本次追加预算").assertDoesNotExist()
+    }
+
+    @Test
     fun ledgerSummaryPanelSwitchesDimensionsAndExports() {
         val items = listOf(
             ledgerEntry("x1", SettlementStates.SETTLED, PricingStatuses.PRICED, AttemptKinds.MAIN),

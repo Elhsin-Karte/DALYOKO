@@ -42,6 +42,12 @@ interface BudgetDao {
     @Query("SELECT * FROM usage_ledger_entries WHERE poolKey = :poolKey ORDER BY createdAt ASC, rowid ASC")
     suspend fun getByPool(poolKey: String): List<UsageLedgerEntryEntity>
 
+    @Query("SELECT * FROM usage_ledger_entries WHERE poolKey = :poolKey ORDER BY createdAt ASC, rowid ASC")
+    fun observeByPool(poolKey: String): Flow<List<UsageLedgerEntryEntity>>
+
+    @Query("SELECT * FROM budget_pools WHERE poolKey = :poolKey LIMIT 1")
+    fun observePool(poolKey: String): Flow<BudgetPoolEntity?>
+
     @Query("SELECT * FROM usage_ledger_entries ORDER BY createdAt DESC, rowid DESC")
     suspend fun getAll(): List<UsageLedgerEntryEntity>
 

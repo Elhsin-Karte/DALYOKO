@@ -162,7 +162,15 @@ class ChatViewModel(
         }
         viewModelScope.launch {
             container.budgetGate.budgetBlocks.collect { e ->
-                if (e.poolKey == "conv:$id" || e.poolKey.startsWith("run:")) budgetBlock.value = e
+                val runId = coordinator.tasks.value[id]?.runId
+                if (e.poolKey == "conv:$id" || (runId != null && e.poolKey == "run:$runId")) {
+                    budgetBlock.value = e
+                }
+            }
+        }
+        viewModelScope.launch {
+            container.budgetGate.attachmentCostWarnings.collect { msg ->
+                uiMessage.emit(msg)
             }
         }
         viewModelScope.launch {
@@ -437,20 +445,7 @@ class ChatViewModel(
                 providerProfileId = activeProfile.value.id)
         }
         val scopeLimit = historyLimit ?: (if (edit == null && retry == null) previewScopeLimit.value else null)
-        var finalPlan = if (scopeLimit != null) plan.copy(historyLimit = scopeLimit) else plan
-        if (edit == null && retry == null) {
-            val cpMeta = withContext(Dispatchers.IO) {
-                runCatching { container.database.contextCheckpointMetaDao().getLatestForConversation(id) }.getOrNull()
-            }
-            if (cpMeta != null && plan.path.any { it.id == cpMeta.rootMessageId }) {
-                val keys = runCatching {
-                    kotlinx.serialization.json.Json.parseToJsonElement(cpMeta.selectedToolGroupsJson)
-                        .let { it as? kotlinx.serialization.json.JsonArray }
-                        ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }?.toSet().orEmpty()
-                }.getOrDefault(com.example.dalyoko.harness.ContextToolGroups.DEFAULT_KEYS)
-                finalPlan = finalPlan.copy(toolWhitelist = com.example.dalyoko.harness.ContextToolGroups.namesFor(keys))
-            }
-        }
+        val finalPlan = if (scopeLimit != null) plan.copy(historyLimit = scopeLimit) else plan
         val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(finalPlan) }
         if (finalPlan.tooLarge) {
             withContext(Dispatchers.IO) { snapshotManager.markPaused(snap.id, "内容超出单次请求预算") }
@@ -560,14 +555,17 @@ class ChatViewModel(
     }
 
     fun stopAndKeepBudgetResults() {
+        val blocked = budgetBlock.value ?: return
         budgetBlock.value = null
-        viewModelScope.launch(Dispatchers.IO) { runCatching { coordinator.stop(id) } }
+        if (blocked.poolKey.startsWith("run:")) {
+            coordinator.stopIfCurrent(id, blocked.poolKey.removePrefix("run:"))
+        }
     }
 
     fun shrinkScopeForBudget() {
         budgetBlock.value = null
         previewScopeLimit.value = 20
-        prepare(historyLimit = 20)
+        viewModelScope.launch { uiMessage.emit("已切换为最近 20 条，未发送消息。请检查预估后手动发送。") }
     }
 
     fun dismissBudgetBlock() {
@@ -576,6 +574,7 @@ class ChatViewModel(
 
     fun addBudgetToBlockedPool(yuanText: String) {
         val e = budgetBlock.value ?: return
+        if (e.reasonCode != "TASK_LIMIT") return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val micros = BigDecimal(yuanText.trim()).multiply(BigDecimal(1_000_000L)).setScale(0, RoundingMode.HALF_UP).longValueExact()

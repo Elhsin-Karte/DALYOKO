@@ -190,7 +190,8 @@ object PriceCalculator {
 
     fun inputUpperCnyMicros(rule: PriceRule, upperInputTokens: Long): Long {
         val rate = if (rule.currency.uppercase() == "CNY") BigDecimal.ONE else BigDecimal(rule.fxRateToCny)
-        val cnyMicros = componentMicros(upperInputTokens, rule.cacheMissMicrosPerMillion).multiply(rate)
+        val maxInputRate = maxOf(rule.cacheMissMicrosPerMillion, rule.cacheHitMicrosPerMillion, rule.cacheWriteMicrosPerMillion)
+        val cnyMicros = componentMicros(upperInputTokens, maxInputRate).multiply(rate)
         return cnyMicros.setScale(0, RoundingMode.CEILING).longValueExact()
     }
 
@@ -215,13 +216,13 @@ object UsageParser {
     private val strictTokenKeys = listOf(
         "input_tokens", "prompt_tokens", "output_tokens", "completion_tokens",
         "cache_read_input_tokens", "cache_creation_input_tokens", "prompt_cache_hit_tokens",
-        "prompt_cache_miss_tokens", "prompt_cache_write_tokens",
+        "prompt_cache_miss_tokens", "prompt_cache_write_tokens", "reasoning_tokens", "total_tokens",
     )
 
     fun parseObject(obj: JsonObject): ParsedUsage? {
-        val hasAnyToken = listOf("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens")
-            .any { obj[it] != null && obj[it] !is kotlinx.serialization.json.JsonNull }
-        if (!hasAnyToken) return null
+        // A missing side is unknown, not an explicit zero (which remains valid).
+        if ("input_tokens" !in obj && "prompt_tokens" !in obj) return null
+        if ("output_tokens" !in obj && "completion_tokens" !in obj) return null
         // Bug 33: present token keys (and known nested token keys) must be non-negative numbers — never coerce bad/null to 0.
         for (key in strictTokenKeys) {
             if (obj.containsKey(key)) {
@@ -239,24 +240,30 @@ object UsageParser {
             val prim = ctd["reasoning_tokens"] as? kotlinx.serialization.json.JsonPrimitive ?: return null
             if (prim is kotlinx.serialization.json.JsonNull || prim.longOrNull == null || prim.longOrNull!! < 0L) return null
         }
-        if (obj.containsKey("input_tokens")) {
-            val miss = obj.long("input_tokens") ?: 0L
+        val out = obj.long("completion_tokens") ?: obj.long("output_tokens") ?: return null
+        val reasoning = ctd?.long("reasoning_tokens") ?: obj.long("reasoning_tokens") ?: 0L
+        if (reasoning > out || (obj.long("output_tokens") ?: out) != out) return null
+        val usage = if ("input_tokens" in obj) {
+            // Anthropic reports uncached input separately from cache reads and creation.
+            val miss = obj.long("input_tokens") ?: return null
             val hit = obj.long("cache_read_input_tokens") ?: 0L
             val write = obj.long("cache_creation_input_tokens") ?: 0L
-            val out = obj.long("output_tokens") ?: obj.long("completion_tokens") ?: 0L
-            return ParsedUsage(hit, miss, write, out, 0L)
+            if (hit > Long.MAX_VALUE - miss || write > Long.MAX_VALUE - miss - hit) return null
+            ParsedUsage(hit, miss, write, out, reasoning)
+        } else {
+            val total = obj.long("prompt_tokens") ?: return null
+            val hit = obj.long("prompt_cache_hit_tokens") ?: ptd?.long("cached_tokens") ?: 0L
+            val write = obj.long("prompt_cache_write_tokens") ?: 0L
+            if (hit > total || write > total - hit) return null
+            val miss = total - hit - write
+            if ((obj.long("prompt_cache_miss_tokens") ?: miss) != miss) return null
+            if ((ptd?.long("cached_tokens") ?: hit) != hit) return null
+            ParsedUsage(hit, miss, write, out, reasoning)
         }
-        val promptTotal = obj.long("prompt_tokens")
-        val details = obj["prompt_tokens_details"] as? JsonObject
-        val completionDetails = obj["completion_tokens_details"] as? JsonObject
-        val hit = obj.long("prompt_cache_hit_tokens") ?: details?.long("cached_tokens") ?: 0L
-        val miss = obj.long("prompt_cache_miss_tokens")
-            ?: promptTotal?.minus(hit)?.coerceAtLeast(0L)
-            ?: 0L
-        val write = obj.long("prompt_cache_write_tokens") ?: 0L
-        val out = obj.long("completion_tokens") ?: obj.long("output_tokens") ?: 0L
-        val reasoning = completionDetails?.long("reasoning_tokens") ?: obj.long("reasoning_tokens") ?: 0L
-        return ParsedUsage(hit, miss, write, out, reasoning)
+        if (usage.totalInputTokens > Long.MAX_VALUE - out) return null
+        val total = usage.totalInputTokens + out
+        if ((obj.long("total_tokens") ?: total) != total) return null
+        return usage
     }
 
     private fun JsonObject.long(key: String): Long? =
@@ -361,6 +368,19 @@ object InputEstimator {
 
     private fun kotlinx.serialization.json.JsonPrimitive.contentOrNullSafe(): String? =
         runCatching { content }.getOrNull()
+
+    fun hasUnboundedInput(messages: List<AgentMessage>): Boolean {
+        for (msg in messages) {
+            val blocks = msg.contentBlocks ?: continue
+            for (el in blocks) {
+                val obj = el as? JsonObject ?: continue
+                when (obj["type"]?.jsonPrimitive?.contentOrNullSafe()) {
+                    "file", "image_url", "image", "document" -> return true
+                }
+            }
+        }
+        return false
+    }
 
     fun estimate(messages: List<AgentMessage>, tools: List<ToolSpec>, maxOutputTokens: Int): InputEstimate {
         var body = 0L

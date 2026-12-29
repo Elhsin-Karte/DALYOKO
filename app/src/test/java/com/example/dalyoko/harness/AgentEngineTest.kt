@@ -46,6 +46,25 @@ class AgentEngineTest {
     }
 
     @Test
+    fun failedResultPersistenceDoesNotReportToolFailureAndAskModelToRetry(): Unit = runBlocking {
+        val seen = mutableListOf<AgentMessage>()
+        val error = runCatching {
+            AgentEngine(DemoModelProvider(), ToolRegistry(listOf(DemoTool())), approval = { _, _ -> true }).run(
+                initialMessages = listOf(AgentMessage(AgentRole.USER, "test")),
+                onMessage = { message ->
+                    seen += message
+                    if (message.role == AgentRole.TOOL && !message.content.startsWith("ERROR:")) {
+                        throw IllegalStateException("cannot persist result")
+                    }
+                },
+            )
+        }.exceptionOrNull()
+        assertEquals("cannot persist result", error?.message)
+        assertEquals(1, seen.count { it.role == AgentRole.TOOL })
+        assertEquals(1, seen.count { it.role == AgentRole.ASSISTANT })
+    }
+
+    @Test
     fun disabledToolIsRemovedFromRegistry() {
         val enabled = ToolCatalog.enabledTools(setOf("web_fetch"))
 

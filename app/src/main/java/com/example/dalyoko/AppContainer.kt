@@ -94,7 +94,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             db = database,
             scope = appScope,
             executor = { task -> executeScheduledTask(task) },
-            stopper = { cid -> taskCoordinator.stop(cid) },
+            // Cancelling this task's executor already calls stopIfCurrent(cid, runId).
             onWakeRequested = {
                 com.example.dalyoko.harness.PersistentTaskScheduler.scheduleSystemWakeUp(context)
             },
@@ -329,10 +329,11 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         val status = finalRun.status
         return when {
             status == com.example.dalyoko.data.local.RunStatuses.COMPLETED -> {
-                val nodeId = database.messageDao().getByConversation(cid)
-                    .filter { it.runId == finalRun.id && it.role == com.example.dalyoko.data.local.MessageRoles.ASSISTANT && it.status == "COMPLETED" && com.example.dalyoko.data.local.decodeToolCalls(it.toolCallsJson).isEmpty() }
-                    .lastOrNull()?.id
-                com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.COMPLETED, finalRun.id, nodeId)
+                val nodeId = com.example.dalyoko.harness.finalScheduledAnswer(database, cid, finalRun.id)
+                if (nodeId == null) com.example.dalyoko.harness.TaskRunOutcome(
+                    com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, finalRun.id,
+                    reason = "本次运行没有可确认的最终回答，请先核对已有结果。",
+                ) else com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.COMPLETED, finalRun.id, nodeId)
             }
             status == com.example.dalyoko.data.local.RunStatuses.CANCELLED || status == com.example.dalyoko.data.local.RunStatuses.INTERRUPTED ->
                 com.example.dalyoko.harness.TaskRunOutcome(com.example.dalyoko.harness.TaskRunOutcome.INTERRUPTED, runId, reason = "任务运行被取消或中断")

@@ -39,7 +39,7 @@ fun RunLedgerSummaryContent(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onToggleExpand) { Text(if (expanded) "收起账本" else "逐条账本 (${entries.size})") }
-                if (entries.isEmpty() || summary.remainingMicros < summary.limitMicros / 10) {
+                if (entries.isNotEmpty() && summary.poolKey == "run:${entries.first().runId}" && summary.remainingMicros < summary.limitMicros / 10) {
                     TextButton(onClick = onAddBudget) { Text("追加预算") }
                 }
             }
@@ -79,20 +79,30 @@ fun RunLedgerSummaryContent(
 fun RunLedgerSection(container: AppContainer, runId: String) {
     val scope = rememberCoroutineScope()
     val entries by remember(runId) { container.database.budgetDao().observeByRun(runId) }.collectAsStateWithLifecycle(initialValue = emptyList())
-    var summary by remember(runId) { mutableStateOf<PoolBudgetSummary?>(null) }
+    val poolKey = entries.firstOrNull()?.poolKey
+    var summary by remember(runId, poolKey) { mutableStateOf<PoolBudgetSummary?>(null) }
     var expanded by remember(runId) { mutableStateOf(false) }
     var reconcileEntry by remember(runId) { mutableStateOf<UsageLedgerEntryEntity?>(null) }
-    LaunchedEffect(entries) {
-        summary = withContext(Dispatchers.IO) { container.budgetGate.getPoolSummary("run:$runId") }
+    if (poolKey == null) {
+        Text("本轮尚无模型用量记录。", style = MaterialTheme.typography.labelSmall)
+        return
+    }
+    LaunchedEffect(runId, poolKey) {
+        val dao = container.database.budgetDao()
+        kotlinx.coroutines.flow.combine(dao.observePool(poolKey), dao.observeByPool(poolKey)) { _, _ ->
+            withContext(Dispatchers.IO) { container.budgetGate.getPoolSummary(poolKey) }
+        }.collect { summary = it }
     }
     summary?.let { s ->
+        if (poolKey != "run:$runId") {
+            Text("共享预算 · 金额为整个预算池合计，明细仅列本轮", style = MaterialTheme.typography.labelSmall)
+        }
         RunLedgerSummaryContent(
             summary = s, entries = entries, expanded = expanded,
             onToggleExpand = { expanded = !expanded },
             onAddBudget = {
                 scope.launch(Dispatchers.IO) {
-                    container.budgetGate.addPoolBudget("run:$runId", 1_000_000L, defaultLimitMicros = s.limitMicros, defaultMaxRequests = s.maxRequests)
-                    summary = container.budgetGate.getPoolSummary("run:$runId")
+                    container.budgetGate.addPoolBudget(s.poolKey, 1_000_000L, defaultLimitMicros = s.limitMicros, defaultMaxRequests = s.maxRequests)
                     withContext(Dispatchers.Main) { Toast.makeText(container.context, "已为该任务追加 ¥1.00 预算", Toast.LENGTH_SHORT).show() }
                 }
             },
@@ -100,8 +110,8 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
         )
     }
     reconcileEntry?.let { target ->
-        var inTokens by remember(target.attemptId) { mutableStateOf("1000") }
-        var outTokens by remember(target.attemptId) { mutableStateOf("200") }
+        var inTokens by remember(target.attemptId) { mutableStateOf("") }
+        var outTokens by remember(target.attemptId) { mutableStateOf("") }
         var askZeroConfirm by remember(target.attemptId) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { reconcileEntry = null },
@@ -122,15 +132,14 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
                         reconcileEntry = null
                         scope.launch(Dispatchers.IO) {
                             val ok = container.budgetGate.reconcileAttempt(target.attemptId, """{"prompt_tokens":$i,"completion_tokens":$o}""")
-                            summary = container.budgetGate.getPoolSummary("run:$runId")
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(container.context, if (ok) "已完成核结算" else "该尝试状态已变化，未重复修改", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(container.context, if (ok) "已核对用量" else "用量无效或状态已变化，未修改账本", Toast.LENGTH_SHORT).show()
                             }
                         }
                     } else {
                         Toast.makeText(container.context, "请输入有效的非负整数 Token", Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("确认核对") }
+                }, enabled = inTokens.toLongOrNull() != null && outTokens.toLongOrNull() != null) { Text("确认核对") }
             },
             dismissButton = { TextButton(onClick = { reconcileEntry = null }) { Text("取消") } },
         )
@@ -145,7 +154,6 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
                         reconcileEntry = null
                         scope.launch(Dispatchers.IO) {
                             val ok = container.budgetGate.confirmZeroCostAttempt(target.attemptId)
-                            summary = container.budgetGate.getPoolSummary("run:$runId")
                             withContext(Dispatchers.Main) {
                                 Toast.makeText(container.context, if (ok) "已按零费用释放预留" else "该尝试已处理或非待核对状态，未修改", Toast.LENGTH_SHORT).show()
                             }

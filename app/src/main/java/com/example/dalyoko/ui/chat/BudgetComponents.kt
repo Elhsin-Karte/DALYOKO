@@ -69,29 +69,44 @@ fun BudgetChoiceDialog(
     onAddBudget: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var amount by remember { mutableStateOf("1.00") }
+    var amount by remember(error) { mutableStateOf("1.00") }
+    val canAdd = error.reasonCode == "TASK_LIMIT"
+    val isUnboundedAttachment = error.reasonCode == "NO_UPPER_BOUND_STRICT"
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("预算不足，已暂停本次请求") },
+        title = { Text(if (isUnboundedAttachment) "严格预算保护：已在上传前暂停" else "预算不足，已暂停本次请求") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(error.message ?: "已达到本地预算上限", style = MaterialTheme.typography.bodyMedium)
-                Text("当前池上限 ${LedgerQuery.formatCost(error.limitMicros)} · 剩余 ${LedgerQuery.formatCost(error.remainingMicros)}", style = MaterialTheme.typography.bodySmall)
-                Text("成果、部分草稿与已写文件均保留；不会自动切换服务商续跑。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("本次追加预算（人民币元）：", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("0.50", "1.00", "5.00").forEach { v ->
-                        FilterChip(amount == v, { amount = v }, { Text("¥$v", style = MaterialTheme.typography.labelSmall) })
-                    }
+                if (isUnboundedAttachment) {
+                    Text(
+                        "远程文件 ID 很短，但文档在服务端解析后的 Token 可能高达数十万，本地无法可靠预估上界。你的输入草稿与附件已完整保留；可移除附件、改用纯文本提问，或到「设置 → 费用账本」关闭严格预算模式后再发送。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
-                OutlinedTextField(value = amount, onValueChange = { amount = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (canAdd || error.reasonCode == "DAILY_LIMIT") {
+                    val label = if (canAdd) "任务上限" else "今日上限"
+                    Text("$label ${LedgerQuery.formatCost(error.limitMicros)} · 剩余 ${LedgerQuery.formatCost(error.remainingMicros)}", style = MaterialTheme.typography.bodySmall)
+                }
+                Text("成果、部分草稿与已写文件均保留；不会自动切换服务商续跑。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (canAdd) {
+                    Text("本次追加预算（人民币元）：", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("0.50", "1.00", "5.00").forEach { v ->
+                            FilterChip(amount == v, { amount = v }, { Text("¥$v", style = MaterialTheme.typography.labelSmall) })
+                        }
+                    }
+                    OutlinedTextField(value = amount, onValueChange = { amount = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
             }
         },
         confirmButton = {
-            Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = { onAddBudget(amount) }) { Text("本次追加预算") }
-                TextButton(onClick = onShrinkScope) { Text("缩减范围（最近 20 条并重新预览）") }
-                TextButton(onClick = onStopAndKeep) { Text("停止并保留成果") }
+            if (!isUnboundedAttachment) {
+                Column(horizontalAlignment = Alignment.End) {
+                    if (canAdd) TextButton(onClick = { onAddBudget(amount) }) { Text("本次追加预算") }
+                    TextButton(onClick = onShrinkScope) { Text("缩减范围（最近 20 条并重新预览）") }
+                    TextButton(onClick = onStopAndKeep) { Text("停止并保留成果") }
+                }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },

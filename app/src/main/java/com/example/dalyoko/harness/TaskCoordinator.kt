@@ -155,11 +155,11 @@ class TaskCoordinator(
             val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
             deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
+            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
             synchronized(jobs) {
                 jobs.remove(id, job)
                 jobByRunId.remove(run, job)
             }
-            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
         }
         return if (job.start()) run else {
             synchronized(jobs) {
@@ -200,6 +200,19 @@ class TaskCoordinator(
         update(id) { it.copy(step = title) }
     }
 
+    // Look up the full branch before history trimming. A trial can reference a root
+    // in its source conversation, so use the root's identity, not the active UI tab.
+    private suspend fun checkpointToolNames(plan: TurnPlan): Set<String>? {
+        val root = plan.path.firstOrNull() ?: return null
+        val meta = db.contextCheckpointMetaDao().getByRootMessageId(root.id) ?: return null
+        if (meta.conversationId != root.conversationId) return emptySet()
+        return when (val parsed = ScheduledTaskPayloadCodec.parseToolScope(meta.selectedToolGroupsJson)) {
+            is ToolScope.Restricted -> parsed.names
+            // Unlike scheduled task payloads, an empty checkpoint selection means no tools.
+            ToolScope.Unrestricted, is ToolScope.Invalid -> emptySet()
+        }
+    }
+
     private suspend fun execute(original: TurnPlan, run: String, steerInbox: SteerInbox) {
         val id = original.conversationId
         var status = RunStatuses.FAILED
@@ -230,10 +243,16 @@ class TaskCoordinator(
             val initialSnap = container.settingsStore.policySnapshot()
             val initialDemo = original.expectedDemoMode ?: container.isDemoModeActive()
             val startMode = ExecutionPolicy.resolveEffectiveMode(original.permissionMode, original.taskMode)
+            val checkpointScope = checkpointToolNames(original)
             val normalized = original.copy(
                 taskMode = startMode != AgentPermissionMode.CHAT,
                 permissionMode = startMode,
                 expectedDemoMode = initialDemo,
+                toolWhitelist = when {
+                    checkpointScope == null -> original.toolWhitelist
+                    original.toolWhitelist == null -> checkpointScope
+                    else -> original.toolWhitelist.intersect(checkpointScope)
+                },
             )
             if (normalized.sendSnapshotId != null) {
                 container.sendSnapshotManager.admitForExecution(normalized.sendSnapshotId, normalized)
@@ -245,6 +264,14 @@ class TaskCoordinator(
                 throw IllegalArgumentException("当前服务商仅支持图片附件，请移除文档附件或切换到 DeepSeek")
             }
             val key = resolveKey(profileId, isOneShot = false, allowDemoFallback = initialDemo)
+            val attachmentPoolKey = normalized.budgetPoolKey ?: "run:$run"
+            if (!initialDemo && normalized.selectedFiles.isNotEmpty()) {
+                container.budgetGate.precheckUnboundedAttachments(
+                    poolKey = attachmentPoolKey,
+                    count = normalized.selectedFiles.size,
+                    label = "本次发送的 ${normalized.selectedFiles.size} 个文档/图片附件",
+                )
+            }
             val plan = commit(normalized, run)
             saved = true
             // Fail-closed sandbox binding: when customWorkspaceRoot is specified, never fall back to app/demo workspace.
@@ -254,25 +281,38 @@ class TaskCoordinator(
             }
             update(id) { it.copy(saved = true) }
             step(id, run, "START", if (plan.taskMode) "开始执行任务" else "开始聊天", "${plan.actualModel} · ${plan.selected.size} 条消息")
+            if (!initialDemo && plan.selectedFiles.isNotEmpty()) {
+                step(
+                    id, run, "BUDGET", "附件费用风险提示",
+                    "本次包含 ${plan.selectedFiles.size} 个文档/图片附件；服务端解析后的实际 Token 与费用可能超出本地预估，请留意任务账本。",
+                )
+            }
             val remoteScope = RemoteFileScopeRegistry(container.context)
-            val request = plan.toRequestMessages(
-                canReuseRemoteFileId = { att ->
-                    val r = att.remoteFileId
-                    !initialDemo && r != null && remoteScope.canReuse(r, profileId, key)
-                },
-                upload = { attachment, file ->
-                    if (initialDemo) {
-                        "demo-offline-file-${attachment.id}"
-                    } else {
-                        require(profileId == DEEPSEEK_PROFILE_ID) { "当前服务商不支持文档上传，请切换到 DeepSeek" }
-                        step(id, run, "UPLOAD", "上传文档", attachment.fileName)
-                        container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also { uploadedId ->
-                            db.attachmentDao().update(attachment.copy(remoteFileId = uploadedId))
-                            remoteScope.record(uploadedId, profileId, key)
-                        }
-                    }
-                },
+            val uploadBudgetMeta = com.example.dalyoko.data.budget.AttemptMeta(
+                poolKey = attachmentPoolKey, runId = run, conversationId = id,
+                kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
+                providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
             )
+            val request = withContext(com.example.dalyoko.data.budget.AttemptContextElement(uploadBudgetMeta)) {
+                plan.toRequestMessages(
+                    canReuseRemoteFileId = { att ->
+                        val r = att.remoteFileId
+                        !initialDemo && r != null && remoteScope.canReuse(r, profileId, key)
+                    },
+                    upload = { attachment, file ->
+                        if (initialDemo) {
+                            "demo-offline-file-${attachment.id}"
+                        } else {
+                            require(profileId == DEEPSEEK_PROFILE_ID) { "当前服务商不支持文档上传，请切换到 DeepSeek" }
+                            step(id, run, "UPLOAD", "上传文档", attachment.fileName)
+                            container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also { uploadedId ->
+                                db.attachmentDao().update(attachment.copy(remoteFileId = uploadedId))
+                                remoteScope.record(uploadedId, profileId, key)
+                            }
+                        }
+                    },
+                )
+            }
             val livePolicy = AtomicReference(
                 ExecutionPolicy(
                     requestedMode = plan.permissionMode,
@@ -291,6 +331,9 @@ class TaskCoordinator(
             val toolSource = if (initialDemo && rawTools.none { it.spec.name == DemoShowcaseTool.TOOL_NAME }) {
                 rawTools + DemoShowcaseTool
             } else rawTools
+            val workspaceSkills = WorkspaceSkills {
+                customWs ?: if (initialDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
+            }
             val baseTools = toolSource.filterNot { it.spec.name == "demo_echo" }.map { tool ->
                 if (!initialDemo && customWs == null) tool else when (tool.spec.name) {
                     "files_list" -> FileListTool { customWs ?: WorkspaceFiles.demoWorkspace() }
@@ -300,7 +343,7 @@ class TaskCoordinator(
                     "files_read_range" -> FileReadRangeTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     "files_write" -> FileWriteTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     FileEditTool.TOOL_NAME -> FileEditTool { customWs ?: WorkspaceFiles.demoWorkspace() }
-                    SkillReadTool.TOOL_NAME -> if (customWs != null) tool else SkillReadTool(WorkspaceSkills { WorkspaceFiles.demoWorkspace() })
+                    SkillReadTool.TOOL_NAME -> SkillReadTool(workspaceSkills)
                     else -> tool
                 }
             }
@@ -357,9 +400,9 @@ class TaskCoordinator(
                     else "ERROR: Tool call denied by user."
                 },
             )
-            val skillContextSection = if (startPolicy.systemPromptAllowed()) {
-                val skills = if (initialDemo) WorkspaceSkills { WorkspaceFiles.demoWorkspace() } else WorkspaceSkills()
-                runCatching { skills.buildTaskContextSection() }.getOrDefault("")
+            val workspaceReadable = plan.toolWhitelist == null || allowed.any { it.spec.name in setOf("files_read", "files_read_range", SkillReadTool.TOOL_NAME) }
+            val skillContextSection = if (startPolicy.systemPromptAllowed() && workspaceReadable) {
+                runCatching { workspaceSkills.buildTaskContextSection() }.getOrDefault("")
             } else ""
             val systemPrompt = buildString {
                 if (startPolicy.systemPromptAllowed()) append(AgentSystemPrompts.BASE_TASK)
@@ -495,7 +538,7 @@ class TaskCoordinator(
         } catch (e: com.example.dalyoko.data.budget.BudgetExceededException) {
             status = RunStatuses.FAILED
             error = e.message
-            runCatching { step(id, run, "BUDGET", "预算限制已暂停发送", e.message.orEmpty()) }
+            if (saved) runCatching { step(id, run, "BUDGET", "预算限制已暂停发送", e.message.orEmpty()) }
         } catch (e: Exception) {
             error = e.message ?: "运行失败，请稍后重试。"
         } finally {
