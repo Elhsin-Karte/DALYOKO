@@ -1,0 +1,61 @@
+{
+  "id": "synthetic-study-plan-002",
+  "title": "合成示例：期末复习计划",
+  "current_message_id": 204,
+  "inserted_at": "2026-12-21T08:00:00Z",
+  "updated_at": "2026-12-21T08:06:00Z",
+  "messages": [
+    {
+      "id": 201,
+      "parent_id": null,
+      "role": "USER",
+      "inserted_at": "2026-12-21T08:00:00Z",
+      "content": "帮我列一个三天复习物理化学溶液章节的计划，每天 2 小时。",
+      "fragments": [
+        {
+          "type": "REQUEST",
+          "content": "帮我列一个三天复习物理化学溶液章节的计划，每天 2 小时。"
+        }
+      ]
+    },
+    {
+      "id": 202,
+      "parent_id": 201,
+      "role": "ASSISTANT",
+      "inserted_at": "2026-12-21T08:02:00Z",
+      "content": "第一天：拉乌尔定律与亨利定律及公式推导；第二天：活度、活度系数与渗透压；第三天：相图与综合计算题限时练习。",
+      "fragments": [
+        {
+          "type": "RESPONSE",
+          "content": "第一天：拉乌尔定律与亨利定律及公式推导；第二天：活度、活度系数与渗透压；第三天：相图与综合计算题限时练习。"
+        }
+      ]
+    },
+    {
+      "id": 203,
+      "parent_id": 202,
+      "role": "USER",
+      "inserted_at": "2026-12-21T08:04:00Z",
+      "content": "把第一天的前 30 分钟改成错题回顾。",
+      "fragments": [
+        {
+          "type": "REQUEST",
+          "content": "把第一天的前 30 分钟改成错题回顾。"
+        }
+      ]
+    },
+    {
+      "id": 204,
+      "parent_id": 203,
+      "role": "ASSISTANT",
+      "inserted_at": "2026-12-21T08:06:00Z",
+      "content": "调整后第一天安排：前 30 分钟错题回顾，随后 50 分钟拉乌尔定律与亨利定律公式推导，最后 40 分钟做 2 道典型计算题并核对单位。",
+      "fragments": [
+        {
+          "type": "RESPONSE",
+          "content": "调整后第一天安排：前 30 分钟错题回顾，随后 50 分钟拉乌尔定律与亨利定律公式推导，最后 40 分钟做 2 道典型计算题并核对单位。"
+        }
+      ]
+    }
+  ]
+}

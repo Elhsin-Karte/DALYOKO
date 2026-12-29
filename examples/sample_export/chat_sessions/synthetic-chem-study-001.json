@@ -1,0 +1,87 @@
+{
+  "id": "synthetic-chem-study-001",
+  "title": "合成示例：理想稀溶液与拉乌尔定律",
+  "current_message_id": 104,
+  "inserted_at": "2026-12-20T02:00:00Z",
+  "updated_at": "2026-12-20T02:12:00Z",
+  "messages": [
+    {
+      "id": 101,
+      "parent_id": null,
+      "role": "USER",
+      "inserted_at": "2026-12-20T02:00:00Z",
+      "content": "请用一句话说明拉乌尔定律中溶剂蒸气压与摩尔分数的关系。",
+      "fragments": [
+        {
+          "type": "REQUEST",
+          "content": "请用一句话说明拉乌尔定律中溶剂蒸气压与摩尔分数的关系。"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "parent_id": 101,
+      "role": "ASSISTANT",
+      "inserted_at": "2026-12-20T02:01:00Z",
+      "content": "对理想溶液中的溶剂，拉乌尔定律写作 p_A = p_A* · x_A，其中 p_A* 是纯溶剂蒸气压，x_A 是溶剂摩尔分数。",
+      "fragments": [
+        {
+          "type": "RESPONSE",
+          "content": "对理想溶液中的溶剂，拉乌尔定律写作 p_A = p_A* · x_A，其中 p_A* 是纯溶剂蒸气压，x_A 是溶剂摩尔分数。"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "parent_id": 102,
+      "role": "USER",
+      "inserted_at": "2026-12-20T02:05:00Z",
+      "content": "如果加入的是易挥发溶质，还能直接把溶液总蒸气压当成 p_A 吗？",
+      "fragments": [
+        {
+          "type": "REQUEST",
+          "content": "如果加入的是易挥发溶质，还能直接把溶液总蒸气压当成 p_A 吗？"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "parent_id": 103,
+      "role": "ASSISTANT",
+      "inserted_at": "2026-12-20T02:06:00Z",
+      "content": "不能。溶质也有挥发性时，溶液上方总蒸气压应为各组分平衡蒸气压之和 p_total = p_A + p_B；若溶液非理想，还需活度系数修正。",
+      "fragments": [
+        {
+          "type": "RESPONSE",
+          "content": "不能。溶质也有挥发性时，溶液上方总蒸气压应为各组分平衡蒸气压之和 p_total = p_A + p_B；若溶液非理想，还需活度系数修正。"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "parent_id": 102,
+      "role": "USER",
+      "inserted_at": "2026-12-20T02:10:00Z",
+      "content": "换个问题：把 1 mol 非挥发性非电解质溶于 9 mol 水，求水的摩尔分数。",
+      "fragments": [
+        {
+          "type": "REQUEST",
+          "content": "换个问题：把 1 mol 非挥发性非电解质溶于 9 mol 水，求水的摩尔分数。"
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "parent_id": 105,
+      "role": "ASSISTANT",
+      "inserted_at": "2026-12-20T02:12:00Z",
+      "content": "水的摩尔分数 x_水 = 9 / (9 + 1) = 0.9；若按理想稀溶液近似，p_水 = 0.9 · p_水*，蒸气压相对下降 10%。",
+      "fragments": [
+        {
+          "type": "RESPONSE",
+          "content": "水的摩尔分数 x_水 = 9 / (9 + 1) = 0.9；若按理想稀溶液近似，p_水 = 0.9 · p_水*，蒸气压相对下降 10%。"
+        }
+      ]
+    }
+  ]
+}
