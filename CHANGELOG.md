@@ -1,6 +1,22 @@
 # 更新记录（CHANGELOG）
 
-按 Git 提交记录整理的真实版本变更（`versionName` 自本轮起与源码里程碑对齐，`versionCode` 每次递增）。数据库始终保持 **Room v11 非破坏迁移**（v1–v10 → v11），日常与 V8.4–V8.6.1 加固均**零新增第三方 Gradle 依赖**。
+按 Git 提交记录整理的真实版本变更（`versionName` 自本轮起与源码里程碑对齐，`versionCode` 每次递增）。数据库始终保持 **Room v11 非破坏迁移**（v1–v10 → v11），日常与 V8.4–V8.6.2 加固均**零新增第三方 Gradle 依赖**。
+
+## 8.6.2（versionCode 80620）— 审查复测修复：完整迁移严格校验、部分成功重试与边界算法
+
+针对 2026-12-29 新一轮外部代码审查（N1–N6 及迁移边界/历史待验证项）逐项复现修复（先写失败测试 RED 再修至 GREEN）：
+
+- **N1 完整迁移包表集合与逐表行数严格校验**：`parseAndValidateBundle` 要求清单 `tables` 的键集合与本机当前全部用户表（`userTables`）**完全相等**，缺一表/多一表直接拒绝并列出缺表/多表名；每个表的声明行数必须是非负整数标量且等于该表 `tables/<t>.json` 实际行数（杜绝两表行数一增一减凑总数）；校验 `tables/` 压缩包条目集合与必需表完全一致、行主键列非空且不重复；`workspaceFiles` 数组必填；工作区 `workspace/` 条目集合必须与清单声明完全一致（压缩包多塞未声明文件同样拒绝）。
+- **N2 偏好恢复结果三态区分与「仅重试偏好」**：新增 `FullMigrationStatus { COMPLETE, PARTIAL_PREFERENCES_FAILED, FAILED }`。数据库与工作区已提交但白名单偏好写入抛异常或**回读核对不一致**时返回 `PARTIAL_PREFERENCES_FAILED`（`ok=false`，`databaseAndWorkspaceRestored=true`，明确说明库与文件已导入并列出失败键），绝不冒称完整成功；新增 `retryFullMigrationPreferences(file, targetDb, settingsStore)` 与 UI 按钮「仅重试写入白名单偏好（不改动已导入的库与文件）」，重试前完整校验迁移包、重试后回读核对偏好与源一致且不触碰任何表行数。`CancellationException` 在解析、恢复与重试中一律向上传播，绝不吞掉。白名单偏好值在包校验阶段校验类型前缀与取值格式合法。
+- **N3 工作区 `.partial-` 前缀用户文件不再被跳过**：`collectFiles` 移除按路径组成部分 `.partial-` 前缀过滤的规则（仅排除当前导出的目标文件与自身 `.partial-<uuid>.tmp` 临时文件），名为 `.partial-notes/a.txt`、`.partial-draft` 的用户文件在工作区包与完整迁移包中均可逐字节备份恢复。
+- **N4 旧备份回滚状态准确（不再谎报已恢复）**：`replaceTargetPreservingOld` 检查全部 `rename` 返回值并支持注入 `renameOp` 测试故障，区分返回 `CREATED_NEW` / `REPLACED_OK` 与抛出携带 `ReplaceTargetStatus`（`STAGE_OLD_FAILED` / `REPLACED_ROLLBACK_RESTORED` / `REPLACED_ROLLBACK_FAILED`）的 `BackupReplaceException`。三次改名依次「成功、失败、失败」时保留 `.bak-<uuid>` 旧副本并在错误与外层结果中给出其完整可恢复路径，绝不写「已恢复原备份」；「成功、失败、成功」时恢复原路径字节并报告已恢复；首次暂存失败保持原路径不动并单独标识。
+- **N5 分支摘要单次建索引**：`BranchCompare.kt` 抽取 `buildBranchIndex` 与基于只读 `byId` 的 `reconstructBranchPathIndexed`（每条路径独立 `visited` 防环集合），`listLeafSummaries` 只建一次索引、各叶路径不再重复重建 `HashMap`；`compareBranches` 左右路径也共享同一次索引。5,000 叶星形树输入列表迭代建表次数由约 5,001 次降为 **1 次**（行为计数测试断言 == 1）。
+- **N6 大段纯增删单段直构与单次顺序拼接回放**：`TrialSegmentCodec.computeSegments` 在中间公共段任一侧为空时直接生成单段并**完全不调用 LCS DP**（100,000 行删到空不再分配 100,001 行 DP 数组）；`applyAllSegments` 对 v2 精确行数组段改为按原坐标升序一次顺序拼接（不再在同一位置反复 `removeAt` 搬移后半段）。同机 JVM 实测（不预设倍数）：10 万行全删的 `applyAllSegments` 由约 501.1 ms 降至约 16.2 ms（本机单次样本），输出逐字节一致且 1 万/5 万/10 万行实测数据落盘 JSON。
+- **迁移其他 P1 边界补齐**：
+  - 目标空库判定扩展到**所有用户表**（仅允许 `workspaces` 表中系统预置的默认空工作区行 `id=default, name=默认工作区`；恢复事务内先移除该默认行再插入包内 `workspaces` 行使行数与内容精确一致）。残留历史账本行（`usage_ledger_entries`）等非默认行在写任何文件前即被拒并点名表名；用户自建工作区同样拒绝。
+  - 数据库失败回滚工作区时**只删除本次恢复且 SHA-256 未被外部改动的文件**，只清理空目录，完整保留恢复期间外部新增（如 `unrelated.txt`）或被外部修改的文件，并在结果与提示中列出实际保留文件，绝不整目录清空误删外部并发写入。
+  - 完整导出在数据库事务前记录白名单偏好快照与工作区文件大小/修改时间元数据，写 zip 前后核对文件集合与元数据未变、落盘 `preferences.json` 前核对偏好未变，任一不一致即中止并删除 `.partial`（不动旧目标包）；表数据在短事务内逐行流式写入每表临时 `.json` 暂存文件（堆内只保留单行对象），事务提交后再流式写入 zip，导出结束清理暂存目录。
+- **历史「待验证」项定向实测**：重复行/行边界 6 组（`A\nx\nA\n`、`cat\nconcatenate` 首行、`a\n\nb` 空行、文件头插行等）JVM 逐字节回环与撤销通过；`V81AcceptanceAndSearchIntegrationTest`（bug11/12/13/17/18/19/21/22）、`V82FaultInjectionInstrumentedTest`、`TrialV71SafetyInstrumentedTest` 等 8 个历史类全部回归通过；新增实测：跨 3 个 `BudgetGate` 实例共享同一 Room 库同池 100 micros 并发各预留 80 micros 最多放行 1 次；3 MiB（超 CursorWindow 2 MiB、低于 4 MiB 快照上限）二进制采用后撤销前像走磁盘 `before.bin` 回读 SHA-256 校验逐字节恢复；8 MiB（超 4 MiB 上限）明确拒绝无保护采用且基线 SHA-256 不变；`FF FE 41 00` 非法 UTF-8/NUL 按段合入拒绝、原件字节不变。
 
 ## 8.6.1（versionCode 80610）— 长期数据保护与 Beta 内测体验加固
 

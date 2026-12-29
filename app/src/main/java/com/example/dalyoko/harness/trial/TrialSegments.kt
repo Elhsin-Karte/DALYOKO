@@ -75,6 +75,10 @@ object TrialSegmentCodec {
 
         val midA = a.subList(prefix, a.size - suffix)
         val midB = b.subList(prefix, b.size - suffix)
+        if (midA.isEmpty() && midB.isEmpty()) return emptyList()
+        // Pure insertion or pure deletion never needs an N×M DP table (avoids allocating 100,001 row arrays on 100k -> 0).
+        if (midA.isEmpty()) return listOf(makeSegment(0, prefix, emptyList(), midB.toList(), a))
+        if (midB.isEmpty()) return listOf(makeSegment(0, prefix, midA.toList(), emptyList(), a))
         if (midA.size.toLong() * midB.size.toLong() > 400_000L) {
             return buildFallbackSegments(a, b, prefix, suffix)
         }
@@ -171,6 +175,26 @@ object TrialSegmentCodec {
 
     /** Reconstruct content from base + all segments. v2 segments verify exact base line slices and never coerce blindly. */
     fun applyAllSegments(baseText: String, segments: List<ChangeSegment>): String {
+        if (segments.all { it.oldLines != null }) {
+            // Single-pass ordered concatenation over original coordinates: O(N + output), no repeated removeAt shifting.
+            val baseLines = splitKeep(baseText)
+            val sorted = segments.sortedWith(compareBy<ChangeSegment> { it.baseStartLine }.thenBy { it.index })
+            val out = ArrayList<String>(baseLines.size)
+            var cursor = 0
+            for (seg in sorted) {
+                val oldL = seg.oldLines!!
+                val start = seg.baseStartLine
+                require(start >= cursor && start >= 0 && start + oldL.size <= baseLines.size && baseLines.subList(start, start + oldL.size) == oldL) {
+                    "差异段（index=${seg.index}）与基准行内容不匹配或范围重叠，已拒绝重建"
+                }
+                for (i in cursor until start) out.add(baseLines[i])
+                out.addAll(seg.resolvedNewLines())
+                cursor = start + oldL.size
+            }
+            for (i in cursor until baseLines.size) out.add(baseLines[i])
+            return out.joinToString("\n")
+        }
+        // Legacy pre-V7.2 records (no explicit line arrays): preserve historical positional read-only behavior.
         val lines = splitKeep(baseText).toMutableList()
         val sorted = segments.sortedWith(compareByDescending<ChangeSegment> { it.baseStartLine }.thenByDescending { it.index })
         for (seg in sorted) {
@@ -181,10 +205,9 @@ object TrialSegmentCodec {
                 require(start >= 0 && start + oldL.size <= lines.size && lines.subList(start, start + oldL.size) == oldL) {
                     "差异段（index=${seg.index}）与基准行内容不匹配，已拒绝重建"
                 }
-                repeat(oldL.size) { lines.removeAt(start) }
+                lines.subList(start, start + oldL.size).clear()
                 lines.addAll(start, ins)
             } else {
-                // Legacy pre-V7.2 records (no explicit line arrays): best-effort positional slice for read-only compatibility.
                 val start = seg.baseStartLine.coerceIn(0, lines.size)
                 val end = (start + seg.removedCount).coerceAtMost(lines.size)
                 repeat(end - start) { lines.removeAt(start) }

@@ -1,6 +1,6 @@
 # 测试方法与验收标准
 
-本文说明本仓库自动化测试的分层、隔离包全量执行方法、指标口径以及哪些事项尚未被测试证明。当前版本 8.6.1。
+本文说明本仓库自动化测试的分层、隔离包全量执行方法、指标口径以及哪些事项尚未被测试证明。当前版本 8.6.2。
 
 ## 1. 测试分层
 
@@ -22,6 +22,15 @@
    - `adb shell am instrument -w -r -e class <FQCN> com.example.dalyoko.validation.test/androidx.test.runner.AndroidJUnitRunner`；
    - 原始输出完整保存到日志文件，解析 `OK (N tests)` / `Tests run` / `FAILURES!!!` / `Process crashed`。
 3. 首轮未通过的类在首轮全部结束后，再各做一次 `pm clear` 与独立进程原样复跑；首轮与复跑统计**分别如实记录**在 `summary.json` 中，报告里同时写明首轮通过率与最终按类覆盖率，不把复跑通过伪装成首轮全过。
+
+### 长跑模拟器稳定性与运行器加固（8.6.1 长跑实测教训）
+
+- 在 x86_64 主机上连续跑数十个含 Compose 界面的测试类并多次 `pm clear` 强杀进程后，模拟器默认（宿主 GPU 加速）渲染栈可能出现图形合成卡死（表现为 `bootanimation`/`composer3-service` 高占用、`load average` 超过 90、PackageManager 报 `Can't find service: package`），测试进程收到 `INSTRUMENTATION_ABORTED: System has crashed` 后模拟器重启。只读检查原始日志并单独复跑被中断的测试类，确认是环境/图形驱动状态问题而非业务断言失败。
+- 长跑全量测试建议用软件渲染冷启动模拟器（如 `emulator -avd ... -gpu swiftshader_indirect -noaudio -no-snapshot-save -no-snapshot-load`），并保证宿主机有足够空闲物理内存。
+- 全量运行器实现要点：
+  - 使用 `Popen` 把 `am instrument` 标准输出直接重定向到日志文件句柄（不用管道 `subprocess.run`——子进程被杀后若有句柄残留会导致管道 EOF 永久等待），超时时用 `taskkill /F /T /PID` 杀整棵进程树（单类默认 900 s，1 GiB 负载类 1800 s）。
+  - 识别 `INSTRUMENTATION_ABORTED`、`System has crashed`、`Process crashed` 与 `timedOut` 为失败（不可判成通过）。
+  - 每次 `pm clear` 前检查 `sys.boot_completed == 1` 与 `service check package` 包含 `found`，失败带退避重试；确认 `.validation` 包存在，缺失时才重新安装隔离 APK（绝不触碰正式包 `com.example.dalyoko`）。
 
 ## 3. 测试指标口径（避免误读）
 

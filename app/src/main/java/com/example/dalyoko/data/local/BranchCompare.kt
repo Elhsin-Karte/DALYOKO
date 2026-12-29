@@ -54,11 +54,14 @@ internal fun parseUsageTokens(raw: String?): Pair<Long?, Long?> {
  * Messages with status == "STREAMING" are omitted while still traversing through them.
  * Cycle-safe via a visited set.
  */
-fun reconstructBranchPath(all: List<MessageEntity>, leafId: String?): List<MessageEntity> {
-    if (leafId == null) return emptyList()
-    val byId = HashMap<String, MessageEntity>(all.size)
+internal fun buildBranchIndex(all: List<MessageEntity>): Map<String, MessageEntity> {
+    val byId = LinkedHashMap<String, MessageEntity>(all.size)
     for (m in all) if (!byId.containsKey(m.id)) byId[m.id] = m
+    return byId
+}
 
+private fun reconstructBranchPathIndexed(byId: Map<String, MessageEntity>, leafId: String?): List<MessageEntity> {
+    if (leafId == null) return emptyList()
     val path = ArrayList<MessageEntity>()
     val visited = HashSet<String>()
     var current = byId[leafId]
@@ -68,6 +71,9 @@ fun reconstructBranchPath(all: List<MessageEntity>, leafId: String?): List<Messa
     }
     return path.asReversed()
 }
+
+fun reconstructBranchPath(all: List<MessageEntity>, leafId: String?): List<MessageEntity> =
+    reconstructBranchPathIndexed(buildBranchIndex(all), leafId)
 
 private fun buildSummary(
     leaf: MessageEntity,
@@ -114,8 +120,7 @@ private fun buildSummary(
  */
 fun listLeafSummaries(all: List<MessageEntity>, currentLeafId: String?): List<BranchSummary> {
     if (all.isEmpty()) return emptyList()
-    val byId = LinkedHashMap<String, MessageEntity>(all.size)
-    for (m in all) if (!byId.containsKey(m.id)) byId[m.id] = m
+    val byId = buildBranchIndex(all)
 
     val parentIdsWithActiveChild = HashSet<String>()
     for (m in byId.values) {
@@ -127,7 +132,7 @@ fun listLeafSummaries(all: List<MessageEntity>, currentLeafId: String?): List<Br
     return byId.values
         .filter { it.status != STREAMING_STATUS && it.role != MessageRoles.TOOL && it.id !in parentIdsWithActiveChild }
         .map { leaf ->
-            val path = reconstructBranchPath(all, leaf.id)
+            val path = reconstructBranchPathIndexed(byId, leaf.id)
             buildSummary(leaf, path, currentLeafId)
         }
         .sortedWith(compareByDescending<BranchSummary> { it.lastUpdatedAt }.thenBy { it.leafId })
@@ -168,8 +173,9 @@ private fun formatMessagesForDiff(messages: List<MessageEntity>): String {
  * computing their longest common prefix and a line-level LCS diff of the diverging tails.
  */
 fun compareBranches(all: List<MessageEntity>, leftLeafId: String, rightLeafId: String): BranchComparison {
-    val leftPath = reconstructBranchPath(all, leftLeafId)
-    val rightPath = reconstructBranchPath(all, rightLeafId)
+    val byId = buildBranchIndex(all)
+    val leftPath = reconstructBranchPathIndexed(byId, leftLeafId)
+    val rightPath = reconstructBranchPathIndexed(byId, rightLeafId)
     val limit = minOf(leftPath.size, rightPath.size)
     var common = 0
     while (common < limit && leftPath[common].id == rightPath[common].id) common++

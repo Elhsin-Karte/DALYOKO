@@ -1,6 +1,6 @@
 # 三层备份、恢复与迁移说明
 
-本文档说明 DALYOKO 8.6.1 的三层数据保护格式、恢复安全规则、跨版本边界与密码遗失后果。相关源码位于 `app/src/main/java/com/example/dalyoko/data/backup/`。
+本文档说明 DALYOKO 8.6.2 的三层数据保护格式、恢复安全规则、跨版本边界与密码遗失后果。相关源码位于 `app/src/main/java/com/example/dalyoko/data/backup/`。
 
 ## 1. 三层备份范围对照表
 
@@ -33,21 +33,32 @@
 
 ### 第二层：工作区文件备份（`WorkspaceBackupEngine`）
 
-- **导出**：64 KiB 流式读取文件与计算 SHA-256；先在目标同目录写 `<name>.partial-<uuid>.tmp`，打包完成后用 `verifyWorkspaceBackup` 回读压缩包内每个文件条目核对 SHA-256 与长度；通过后再替换目标文件。
-- **旧备份保护替换**：若目标路径已有旧备份，先把旧备份 rename 为 `.bak-<uuid>` 暂存，再把已验证临时文件 rename 到目标路径；若重命名失败立即把 `.bak` 改回原目标文件。绝不在新文件验证前删除旧文件。配额不足（含 `simulateQuotaBytes` 测试）时删除 `.partial` 临时文件，旧目标 SHA-256 保持不变。
+- **导出**：64 KiB 流式读取文件与计算 SHA-256；先在目标同目录写 `<name>.partial-<uuid>.tmp`，打包完成后用 `verifyWorkspaceBackup` 回读压缩包内每个文件条目核对 SHA-256 与长度，且压缩包 `files/` 下条目集合必须与清单声明完全相等（多塞未声明文件也拒绝）；通过后再替换目标文件。只排除目标文件与本次临时 `.partial` 文件自身，用户自建 `.partial-notes/...`、`.partial-draft` 等合法路径文件全部正常收录，不静默跳过。
+- **旧备份保护替换（N4 三态区分）**：`replaceTargetPreservingOld` 检查每次 `rename` 返回值（可注入 `renameOp` 模拟故障）：
+  - 旧备份改名 `.bak-<uuid>` 失败 → `STAGE_OLD_FAILED`：原路径旧备份不动。
+  - 新文件替换失败但 `.bak` 改回原路径成功 → `REPLACED_ROLLBACK_RESTORED`：原路径已恢复旧字节。
+  - 新文件替换失败且 `.bak` 改回原路径也失败 → `REPLACED_ROLLBACK_FAILED`：绝不谎称已恢复，错误与外层 `reason` 明确给出旧备份 `.bak` 的完整可恢复路径，旧备份字节完整保留且仍通过 `verifyWorkspaceBackup`。
 - **恢复**：只恢复到**不存在或为空的目录**（非空目录直接拒绝，不碰任何已有文件）。先在同级 `<target>.partial-<uuid>` 目录落盘并逐文件核对 SHA-256（且检查 canonical path 必须在暂存目录内，拒绝 `../` 路径穿越与符号链接/盘符/反斜杠/控制字符路径），全部通过后再 rename 为目标目录；任何失败删除暂存目录。
 
 ### 第三层：换机完整迁移（`FullMigrationEngine`）
 
-- **一致性拆分**：数据库表在一个快速 Room 只读事务内导出为 JSON（类型编码：`null` → JSON null、整数/浮点原样、文本原样、BLOB 编码为 `{"__blob":"<base64>"}` 对象避免与文本冲突）；事务提交后再流式写入工作区文件条目（避免为慢 IO 长时间持有数据库事务锁）。文件流式写入时核对前后文件长度未变，若导出期间文件被外部修改导致长度变化则整次导出失败。
-- **完整性校验**（恢复前必做）：
+- **一致性快照与内存有界**：导出开始时先读取白名单偏好快照与工作区文件集合/长度/修改时间元数据；在单个 Room 短事务内逐行读取每张表并流式写入每表独立临时 `.json` 文件（`tables/<t>.json` 暂存于 `.fullmig-tables-<uuid>/`，堆内一次只保留单行对象，不把所有表 JSON 对象与字节数组同时堆在内存）；事务提交后写 zip 前后核对工作区文件集合与元数据未变、写 `preferences.json` 前核对白名单偏好未变，任一并发修改则整次导出中止并清理临时文件、不动旧目标备份。
+- **完整性校验**（导出后回读与恢复/重试偏好前均必做）：
   - `roomDbVersion` 必须等于本机 `DALYOKO_DATABASE_VERSION`（当前 11）；不同版本给出明确提示并建议改用第一层聊天备份；
-  - 表名与列名必须存在于本机 `PRAGMA table_info`，每行字段不得含未知列，主键值组合不得重复，表行数与清单 `tables` 计数一致；
+  - 清单 `tables` 的表集合必须与 `userTables` **完全相等**（缺表或多表直接拒绝并列出集合）；每个表声明行数为非负整数且与该表实际数组长度一致；`tables/` zip 条目集合与必需表完全一致；每行列名存在、主键列非空且组合不重复；
   - `messages` 的 `parentId` 非空时必须存在于同一会话内（跨会话引用、悬空引用、父链环全部拒绝）；
-  - 工作区每个文件条目在 zip 中读取流式计算 SHA-256 并与清单比对；
-  - 偏好键必须在固定白名单集合内（不含 `provider_profiles_json` 与任何 Key）。
-- **恢复到目标的安全前提**：目标数据库的 `conversations/messages/agent_runs/send_snapshots/queued_sends/scheduled_tasks` 全部为空，且目标工作区目录不存在或为空目录。任一不满足立即拒绝，目标保持原样。
-- **执行顺序与回滚**：先把工作区文件安全恢复到空目标目录（内部暂存原子 rename），再在单个 Room 事务内执行表导入（`PRAGMA defer_foreign_keys = ON` 延迟到提交检查外键、`CONFLICT_ABORT` 绝不覆盖冲突行），在事务内完成行数核对与 `PRAGMA foreign_key_check`（若有外键违规抛异常回滚整个事务）。若数据库导入失败，删除刚恢复到空目录的工作区文件恢复原空状态。全部成功后才写入白名单偏好（演练模式可关 `applyPreferences = false`）。
+  - `workspaceFiles` 数组必填，工作区 `workspace/` zip 条目集合与清单完全相等，每个文件流式计算 SHA-256 与长度与清单比对；
+  - 偏好键必须在固定白名单集合内且值类型前缀/格式合法（不含 `provider_profiles_json` 与任何 Key）。
+- **恢复到目标的安全前提**：目标数据库所有用户表均 0 行（唯一例外是 `workspaces` 中系统预置的默认空工作区行 `id=default, name=默认工作区`；任何残留账本行 `usage_ledger_entries`、附件、pin 或用户自建工作区都会在写文件前拒绝并点名非空表），且目标工作区目录不存在或为空目录。
+- **执行顺序与精确回滚**：先恢复工作区文件到空目标目录，再在单个 Room 事务内导入所有表（`workspaces` 先移除系统默认空行再插入包内行；其余表 `CONFLICT_ABORT`），事务内完成逐表行数核对、`PRAGMA foreign_key_check` 与状态安全重置后提交。若数据库失败或取消：
+  - 数据库事务完整回滚（0 行残留）；
+  - 工作区回滚**只删除本次恢复且当前 SHA-256 与刚写入值相等的文件**，只清理空目录——恢复期间外部并发新增的文件（如 `unrelated.txt`）或被外部修改过的文件一律保留，并在 `preservedFilesDuringRollback` 和 `reason` 中如实列出，绝不整目录清空误删外部数据。
+- **偏好写入三态结果（N2）**：
+  - `COMPLETE`（`ok=true`）：库、文件与请求写入的偏好全部成功（写入后已 `exportWhitelistedPreferences` 回读核对与源一致）。
+  - `PARTIAL_PREFERENCES_FAILED`（`ok=false`、`databaseAndWorkspaceRestored=true`）：库与文件已完整导入并保留，但偏好写入抛异常或回读值不一致；界面显示部分成功原因并提供「仅重试写入白名单偏好（不改动已导入的库与文件）」按钮（底层 `retryFullMigrationPreferences` 只重试偏好并回读核对，绝不重复导入数据库或工作区）。
+  - `FAILED`（`ok=false`）：校验拒绝或数据库/工作区已回滚。
+  - `CancellationException` 在任何阶段均向上传播，不被捕获吞掉。
+- **防自动重跑（换机安全关键）**：事务内强制把非终态状态重置为不会自动执行的状态：
 - **防自动重跑（换机安全关键）**：事务内强制把非终态状态重置为不会自动执行的状态：
   - `agent_runs` 的 `RUNNING`/`WAITING` → `INTERRUPTED`；
   - `send_snapshots` 非 `CONSUMED`/`CANCELLED`（含 `QUEUED`/`ADMITTED`/`PREPARED`）→ `PAUSED`（`ChatQueueDrainer` 遇到 `PAUSED` 队首即停止排空）；

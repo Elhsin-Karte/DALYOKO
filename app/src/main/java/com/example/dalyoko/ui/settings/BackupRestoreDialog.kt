@@ -89,6 +89,7 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
     var wsVerifyText by remember { mutableStateOf<String?>(null) }
     var verifiedFullFile by remember { mutableStateOf<File?>(null) }
     var fullVerifyText by remember { mutableStateOf<String?>(null) }
+    var partialPrefRetryFile by remember { mutableStateOf<File?>(null) }
     val formalWorkspaceDir = remember { File(context.filesDir, "workspace") }
 
     LaunchedEffect(healthRefresh) {
@@ -602,11 +603,35 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                                 try {
                                     val destWs = File(context.filesDir, "workspace-full-migrated-${UUID.randomUUID().toString().take(8)}")
                                     val r = FullMigrationEngine.restoreFullMigration(target, container.database, destWs, container.settingsStore)
-                                    statusText = if (r.ok) r.reason else "未执行恢复（当前数据保持不变）：${r.reason}"
+                                    partialPrefRetryFile = if (r.status == com.example.dalyoko.data.backup.FullMigrationStatus.PARTIAL_PREFERENCES_FAILED) target else null
+                                    statusText = if (r.ok) r.reason else r.reason
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: Exception) {
+                                    statusText = "完整迁移恢复异常：${e.message ?: "未知错误"}"
                                 } finally { busy = false }
                             }
                         },
                     ) { Text("恢复到当前库（仅当前库完全为空时允许）") }
+                    partialPrefRetryFile?.let { pf ->
+                        OutlinedButton(
+                            enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    try {
+                                        val rr = FullMigrationEngine.retryFullMigrationPreferences(pf, container.database, container.settingsStore)
+                                        if (rr.ok) partialPrefRetryFile = null
+                                        statusText = rr.reason
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (e: Exception) {
+                                        statusText = "偏好重试异常（未改动库与文件）：${e.message ?: "未知错误"}"
+                                    } finally { busy = false }
+                                }
+                            },
+                        ) { Text("仅重试写入白名单偏好（不改动已导入的库与文件）") }
+                    }
                 }
 
                 Text("备份健康状态", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
