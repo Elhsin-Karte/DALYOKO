@@ -1447,16 +1447,15 @@ class DeepSeekExportImporter(
             val baseConversation = safeName(conversationId)
                 .ifBlank { "conversation" }
                 .let { name -> if (name == "." || name == "..") "conversation" else name }
-            val safeConversation = if (baseConversation == conversationId) baseConversation else baseConversation.take(72) + "-" + shortHashHex(conversationId)
-            val directory = File(importsRoot, safeConversation)
-            val baseFileId = safeName(fileId).ifBlank { "file" }
-            val baseFileName = safeName(fileName).ifBlank { "file" }.take(120)
-            val targetName = if (baseFileId == fileId && baseFileName == fileName && fileName.length <= 120) {
-                "${baseFileId}_$baseFileName"
+            val safeConversation = if (baseConversation == conversationId && baseConversation.toByteArray(Charsets.UTF_8).size <= 180) {
+                baseConversation
             } else {
-                val fileKeyHash = shortHashHex(fileId + Char(0).toString() + (exportPath ?: safePath))
-                "${baseFileId.take(48)}-${fileKeyHash}_${baseFileName.take(80)}"
+                utf8Prefix(baseConversation, 160) + "-" + shortHashHex(conversationId)
             }
+            val directory = File(importsRoot, safeConversation)
+            val entryIdentity = safePath + Char(0).toString() + entry.crc.toString() + Char(0).toString() + entry.size.toString()
+            val ext = fileName.substringAfterLast('.', "").takeIf { it.matches(Regex("^[A-Za-z0-9]{1,10}$")) } ?: ""
+            val targetName = "a" + shortHashHex(entryIdentity, 32) + (if (ext.isBlank()) "" else ".$ext")
             val target = File(directory, targetName)
             val canonicalRoot = importsRoot.canonicalFile
             val canonicalDirectory = directory.canonicalFile
@@ -1470,7 +1469,7 @@ class DeepSeekExportImporter(
             if (cache.containsKey(canonicalTarget.path)) {
                 return cache[canonicalTarget.path]
             }
-            if (reuseExistingFiles && canonicalTarget.isFile) {
+            if (reuseExistingFiles && canonicalTarget.isFile && (entry.size < 0L || canonicalTarget.length() == entry.size)) {
                 cache[canonicalTarget.path] = canonicalTarget
                 return canonicalTarget
             }
@@ -1628,9 +1627,25 @@ class DeepSeekExportImporter(
         }
     }
 
-    private fun shortHashHex(value: String): String =
+    private fun shortHashHex(value: String, length: Int = 12): String =
         java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }.take(12)
+            .joinToString("") { "%02x".format(it) }.take(length)
+
+    private fun utf8Prefix(text: String, maxBytes: Int): String {
+        val sb = StringBuilder()
+        var used = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val s = String(Character.toChars(cp))
+            val b = s.toByteArray(Charsets.UTF_8).size
+            if (used + b > maxBytes) break
+            sb.append(s)
+            used += b
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
 
     private fun safeName(value: String): String =
         value.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(120)

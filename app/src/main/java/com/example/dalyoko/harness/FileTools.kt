@@ -210,7 +210,7 @@ class WorkspaceFiles(rootDirectory: File) {
             sizeBytes = fileSize,
             truncated = truncated,
             binary = binary,
-            text = if (binary) "" else String(bytes, Charsets.UTF_8),
+            text = if (binary) "" else decodeUtf8PreviewSafe(bytes, truncated),
         )
     }
 
@@ -646,6 +646,22 @@ class WorkspaceFiles(rootDirectory: File) {
 }
 
 /** The app's default workspace directory (`filesDir/workspace`). */
+internal fun decodeUtf8PreviewSafe(bytes: ByteArray, truncated: Boolean): String {
+    if (!truncated || bytes.isEmpty()) return String(bytes, Charsets.UTF_8)
+    val minCut = maxOf(0, bytes.size - 3)
+    for (cut in bytes.size downTo minCut) {
+        val slice = bytes.copyOfRange(0, cut)
+        val decoded = runCatching {
+            val dec = java.nio.charset.Charset.forName("UTF-8").newDecoder()
+            dec.onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            dec.onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            dec.decode(java.nio.ByteBuffer.wrap(slice)).toString()
+        }.getOrNull()
+        if (decoded != null) return decoded
+    }
+    return String(bytes, Charsets.UTF_8)
+}
+
 fun workspaceDirectory(): File = WorkspaceFiles.appWorkspace().root
 
 /** Resolve a path inside the app's default workspace. */

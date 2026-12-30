@@ -125,39 +125,16 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
         }
     }
 
-    suspend fun copyUriToCache(uri: Uri, suffix: String): File {
-        val picked = File(context.cacheDir, "picked-mig-${UUID.randomUUID()}$suffix")
-        withContext(Dispatchers.IO) {
-            val input = context.contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
-            input.buffered().use { source ->
-                picked.outputStream().buffered().use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = source.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > 8L * 1024 * 1024 * 1024) throw IOException("文件超过 8 GiB 上限")
-                        output.write(buf, 0, n)
-                    }
-                }
-            }
-        }
-        return picked
-    }
+    suspend fun copyUriToCache(uri: Uri, suffix: String): File =
+        copyUriToCacheSelfCleaning(context, uri, suffix)
 
-    suspend fun writeLocalToUri(file: File, uri: Uri): Boolean = withContext(Dispatchers.IO) {
-        val out = context.contentResolver.openOutputStream(uri, "wt") ?: context.contentResolver.openOutputStream(uri)
-            ?: throw IOException("无法打开保存位置")
-        out.use { output ->
-            file.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
-            output.flush()
-        }
-        val writtenLen = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { s -> var n = 0L; val b = ByteArray(64 * 1024); while (true) { val r = s.read(b); if (r < 0) break; n += r }; n } ?: -1L
-        }.getOrDefault(-2L)
-        writtenLen == file.length()
-    }
+    suspend fun writeLocalToUri(file: File, uri: Uri): LocalWriteVerifyResult =
+        writeFileToUriShaVerified(
+            file,
+            uri,
+            openOutput = { u -> context.contentResolver.openOutputStream(u, "wt") ?: context.contentResolver.openOutputStream(u) },
+            openInput = { u -> context.contentResolver.openInputStream(u) },
+        )
 
     fun clearPickedCache() {
         verifiedFile?.let { runCatching { it.delete() } }
@@ -252,8 +229,8 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                 try {
                     val r = WorkspaceBackupEngine.exportWorkspaceBackup(tmp, formalWorkspaceDir)
                     if (r.ok) {
-                        val okCopy = writeLocalToUri(tmp, uri)
-                        statusText = if (okCopy) "工作区备份已保存到所选位置并通过校验（${r.fileCount} 个文件）。" else "工作区备份写入目标位置后长度不一致，请重试保存"
+                        val okCopy = writeLocalToUri(tmp, uri).ok
+                        statusText = if (okCopy) "工作区备份已保存到所选位置并通过校验（${r.fileCount} 个文件）。" else "工作区备份写入目标位置后回读 SHA-256 校验未通过，请重试保存"
                     } else statusText = r.reason
                     healthRefresh++
                 } catch (ce: CancellationException) {
@@ -276,8 +253,8 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                 try {
                     val r = FullMigrationEngine.exportFullMigration(tmp, container.database, formalWorkspaceDir, container.settingsStore, context)
                     if (r.ok) {
-                        val okCopy = writeLocalToUri(tmp, uri)
-                        statusText = if (okCopy) "完整迁移包已保存并通过校验（${r.tableCount} 张表、${r.rowCount} 行、${r.workspaceFileCount} 个工作区文件；不含 API Key）。" else "完整迁移包写入目标位置后长度不一致，请重试"
+                        val okCopy = writeLocalToUri(tmp, uri).ok
+                        statusText = if (okCopy) "完整迁移包已保存并通过校验（${r.tableCount} 张表、${r.rowCount} 行、${r.workspaceFileCount} 个工作区文件；不含 API Key）。" else "完整迁移包写入目标位置后回读 SHA-256 校验未通过，请重试"
                     } else statusText = r.reason
                 } catch (ce: CancellationException) {
                     throw ce
@@ -294,6 +271,10 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
     val wsImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
+                val (nextWs, oldWsToDelete) = reduceVerifiedSelection(verifiedWsFile, null, null)
+                verifiedWsFile = nextWs
+                oldWsToDelete?.let { old -> withContext(Dispatchers.IO) { runCatching { old.delete() } } }
+                wsVerifyText = null
                 busy = true
                 var picked: File? = null
                 try {
@@ -321,6 +302,10 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
     val fullImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
+                val (nextFull, oldFullToDelete) = reduceVerifiedSelection(verifiedFullFile, null, partialPrefRetryFile)
+                verifiedFullFile = nextFull
+                oldFullToDelete?.let { old -> withContext(Dispatchers.IO) { runCatching { old.delete() } } }
+                fullVerifyText = null
                 busy = true
                 var picked: File? = null
                 try {

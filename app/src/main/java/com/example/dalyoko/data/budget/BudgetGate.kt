@@ -190,7 +190,7 @@ class BudgetGate(
                 // Unparseable/missing usage must remain PENDING_REVIEW with reservation intact, never zero-settled.
                 val usage = UsageParser.parse(usageJson) ?: return@transaction false
                 val rule = PriceCalculator.parseSnapshot(entry.priceSnapshotJson)
-                if (entry.pricingStatus == PricingStatuses.PRICED && !entry.priceSnapshotJson.isNullOrBlank() && rule == null) {
+                if (entry.pricingStatus == PricingStatuses.PRICED && rule == null) {
                     return@transaction false
                 }
                 if (rule != null && rule.currency.uppercase() != "CNY" && runCatching { BigDecimal(rule.fxRateToCny) }.isFailure) {

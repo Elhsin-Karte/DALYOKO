@@ -1,5 +1,15 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 老大第三轮审查 N20–N35 与 R1 修复（Wave A）
+
+- **N20/N34 导入附件存储名碰撞与文件名超字节上限**：磁盘存储名改为基于 zip 条目路径与 CRC/大小的 32 位十六进制哈希纯 ASCII 名称（≤44 字节，彻底杜绝单下划线拼接碰撞与超长中文/Emoji 超 255 字节 ENAMETOOLONG），数据库展示名 `fileName` 原样保留；确定性名称保证同条目多引用共享、REPAIR 幂等不增生文件且 CRC 变化不复用旧内容；复用已有文件前核对长度；导入会话目录名按 UTF-8 字节预算截断不切代理对。TDD 实测旧代码 `a_b`+`c.txt` 与 `a`+`b_c.txt` 同落 `a_b_c.txt` 失败、90 汉字文件名报 `File name too long` 失败 → 修复后全过。
+- **N32**：`PRICED` 账本项价格快照为 null/空串/损坏时一律拒绝结算并保持待核对与预留，不再落入 UNPRICED 0 元结算；显式 `UNPRICED` 原契约保留。
+- **N35**：`FileTools.readText` 预览截断回退到最后完整 UTF-8 码点边界，不再产生末尾 U+FFFD 乱码。
+- **N27**：`createQueuedSnapshot` 快照写入与队列位置分配/队列行写入放入同一 Room `withTransaction`（不加新索引、Room v11 schema 不变），消除崩溃孤儿 `QUEUED` 快照与并发 `maxPosition` 重号。实测旧代码 16 并发仅 2 个不同 position、SQLite 触发器注入失败留 1 孤儿快照 → 修复后全过。
+- **N26**：排队入队失败与协程取消（离开页面）时不再正文/附件分开恢复造成混搭：输入框自提交后未改动则同步整体恢复正文+附件并落盘；用户已输入新内容则完整保留用户新输入，将失败 A 作为独立草稿持久化到 `persistent_drafts` 的独立键并由应用级作用域异步落盘，另提供 `failedDraft` 状态与 `restoreFailedDraftToComposer()` 恢复入口。
+- **N23/N33/N24**：抽出顶层可测辅助 `BackupTransferSupport.kt`——临时缓存复制失败/超限/取消自清理半成品文件；第二层与第三层 SAF 导出由仅比字节长度改为源与回读双 SHA-256 摘要一致校验（不支持回读或回读不一致明确提示未通过）；选择新备份文件时立即清理旧已校验引用并释放旧缓存文件（保护偏好重试仍引用的文件不误删）。
+
+
 ## 8.6.2 阶段 B 深度遍历修复（Wave 1 / Wave 2）
 
 - **后端与数据安全（Wave 1）**：修复预算 maxTokens 溢出、递归列目录单目录 200 项截断、主线程删除会话暂存附件清理被 Room 线程断言吞掉、删除会话后草稿行复活、`b64blob:` 正文被跨表 BLOB 列名碰撞误解码、合并/独立副本恢复 pins/refs/trial resultMessageId/sourceConversationId 重映射遗漏、备份导出与目标写入内层 CancellationException 被吞、回读失败保留副本落盘与文案一致、DeepSeek 导入预算退款/哈希防碰撞/原子写入/片段父节点裁切、`sendSnapshotNow` 误停健康运行、`stopTask` 启动窗口漏取消 Job、旧 run 完成覆盖新 run `running`、`permission_mode` 白名单恢复域值校验与 `policyMigratedKey` 同步。TDD 先 RED（新设备类 10/10 失败 + 并发用例独立断言 RED + JVM 溢出/截断 RED）后 GREEN。

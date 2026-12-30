@@ -1,5 +1,6 @@
 package com.example.dalyoko.harness
 
+import androidx.room.withTransaction
 import com.example.dalyoko.AppContainer
 import com.example.dalyoko.data.ProviderBaseUrlValidator
 import com.example.dalyoko.data.local.MessageRoles
@@ -163,11 +164,13 @@ class SendSnapshotManager(private val container: AppContainer) {
             budgetLimitMicros = cfg.limits.taskLimitMicros,
             estimatedCostMicros = null,
         )
-        db.sendSnapshotDao().upsert(snap)
-        val position = (db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L
-        db.queuedSendDao().insert(
-            QueuedSendEntity(snap.id, snap.id, conversationId, position, nowMs, nowMs),
-        )
+        db.withTransaction {
+            db.sendSnapshotDao().upsert(snap)
+            val position = (db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L
+            db.queuedSendDao().insert(
+                QueuedSendEntity(snap.id, snap.id, conversationId, position, nowMs, nowMs),
+            )
+        }
         snap
     }
 

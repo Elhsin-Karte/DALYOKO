@@ -126,6 +126,8 @@ class ChatViewModel(
     val localError = MutableStateFlow<String?>(null)
     val draft = MutableStateFlow("")
     val staged = MutableStateFlow<List<AttachmentEntity>>(emptyList())
+    data class FailedEnqueueDraft(val text: String, val attachments: List<AttachmentEntity>)
+    val failedDraft = MutableStateFlow<FailedEnqueueDraft?>(null)
     val hasKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id) || demoMode.value)
     val hasRealApiKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id))
     val canSend: StateFlow<Boolean> get() = hasKey
@@ -912,6 +914,41 @@ class ChatViewModel(
 
     private val enqueueMutex = Mutex()
 
+    private fun preserveFailedEnqueueSync(text: String, files: List<AttachmentEntity>, causeMessage: String) {
+        val key = currentDraftKey
+        if (draft.value.isBlank() && staged.value.isEmpty()) {
+            draft.value = text
+            staged.value = files
+            failedDraft.value = null
+            container.appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    draftStore.save(key, text, files, null)
+                    draftStore.clear("$key#failed_enqueue")
+                }
+            }
+        } else {
+            failedDraft.value = FailedEnqueueDraft(text, files)
+            container.appScope.launch(Dispatchers.IO) {
+                runCatching { draftStore.save("$key#failed_enqueue", text, files, null) }
+            }
+        }
+        localError.value = causeMessage.take(240)
+    }
+
+    fun restoreFailedDraftToComposer() {
+        if (draft.value.isNotBlank() || staged.value.isNotEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val key = currentDraftKey
+            val row = runCatching { draftStore.load("$key#failed_enqueue") }.getOrNull() ?: return@launch
+            if (draft.value.isBlank() && staged.value.isEmpty()) {
+                draft.value = row.text
+                staged.value = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson).available
+                failedDraft.value = null
+                runCatching { draftStore.clear("$key#failed_enqueue") }
+            }
+        }
+    }
+
     fun enqueueDraft() {
         val text = draft.value
         val files = staged.value
@@ -975,12 +1012,13 @@ class ChatViewModel(
                         if (!changed && !coordinator.busy(id)) triggerDrain()
                     }
                 } catch (cancel: CancellationException) {
+                    deleteQueueDir(dirId)
+                    preserveFailedEnqueueSync(text, files, "加入队列已取消，原草稿已保留")
                     throw cancel
                 } catch (e: Exception) {
-                    withContext(NonCancellable + Dispatchers.IO) { deleteQueueDir(dirId) }
-                    if (draft.value.isBlank()) draft.value = text
-                    if (staged.value.isEmpty()) staged.value = files
-                    localError.value = e.message?.take(280) ?: "加入队列失败"
+                    deleteQueueDir(dirId)
+                    val msg = e.message?.take(180) ?: "加入队列失败"
+                    preserveFailedEnqueueSync(text, files, msg)
                 }
             }
         }
