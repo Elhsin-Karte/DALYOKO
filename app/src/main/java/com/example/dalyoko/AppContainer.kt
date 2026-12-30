@@ -58,6 +58,11 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         settingsStore.activeProfile.stateIn(appScope, SharingStarted.Eagerly, BUILT_IN_DEEPSEEK_PROFILE)
 
     val recovered = appScope.async {
+        runCatching {
+            com.example.dalyoko.data.backup.FullMigrationEngine.recoverInterruptedDefaultWorkspaceIfNeeded(context.filesDir) {
+                com.example.dalyoko.data.backup.FullMigrationEngine.hasCommittedRowsBeyondDefaultWorkspace(database)
+            }
+        }
         database.withTransaction {
             database.agentRunDao().interruptActive(System.currentTimeMillis())
             database.messageDao().interruptStreaming()

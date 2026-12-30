@@ -41,6 +41,7 @@ class AgentEngine(
             val merged = batch.joinToString("\n\n")
             steps += AgentStep(AgentStepKind.MODEL, "插入用户插话", merged.take(120))
             emit(AgentMessage(AgentRole.USER, merged))
+            steerInbox?.acknowledge(batch)
         }
 
         fun toolSpecs(): List<ToolSpec> {
@@ -106,7 +107,7 @@ class AgentEngine(
                     steerDeferred.cancel()
                     if (!steerConsumedBySelection && steerDeferred.isCompleted && !steerDeferred.isCancelled) {
                         val recovered = runCatching { steerDeferred.getCompleted() }.getOrNull()
-                        if (recovered != null) inbox.offerFront(recovered)
+                        if (recovered != null) inbox.returnUnackedToFront(recovered)
                     }
                 }
             }

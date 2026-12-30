@@ -18,6 +18,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -51,6 +52,7 @@ object FullMigrationEngine {
     private const val TABLES_PREFIX = "tables/"
     private const val WORKSPACE_PREFIX = "workspace/"
     private const val EXTERNAL_PREFIX = "external_files/"
+    private const val PENDING_WS_MARKER = ".dalyoko-full-mig-pending.json"
     private val EXTERNAL_ALLOWED_ROOTS = setOf("chat-files", "imports", "restored-attachments", "queued-drafts", "scheduled-drafts")
     private const val KIND = "dalyoko-full-migration"
     private const val MAX_JSON_ENTRY = 512L * 1024 * 1024
@@ -669,6 +671,7 @@ object FullMigrationEngine {
         settingsStore: SettingsStore,
         applyPreferences: Boolean = true,
         targetExternalFilesDir: File? = null,
+        onDatabaseCommitted: suspend () -> Unit = {},
     ): FullMigrationResult = withContext(Dispatchers.IO) {
         val parsed = try {
             parseAndValidateBundle(file, targetDb)
@@ -906,6 +909,7 @@ object FullMigrationEngine {
                 }
                 beforeDbCommitHookForTest?.invoke()
             }
+            onDatabaseCommitted()
         } catch (ce: CancellationException) {
             extRollback()
             wsRollback()
@@ -967,6 +971,7 @@ object FullMigrationEngine {
     ): FullMigrationResult = withContext(Dispatchers.IO) {
         val canonFilesDir = targetFilesDir.canonicalFile
         val defaultWs = File(canonFilesDir, "workspace")
+        val markerFile = File(canonFilesDir, PENDING_WS_MARKER)
         if (defaultWs.exists() && (!defaultWs.isDirectory || java.nio.file.Files.isSymbolicLink(defaultWs.toPath()))) {
             return@withContext FullMigrationResult(false, "目标默认工作区路径不是普通目录或为符号链接，已拒绝恢复")
         }
@@ -992,34 +997,174 @@ object FullMigrationEngine {
                 backupWs = bk
             }
         }
-        val r = restoreFullMigration(file, targetDb, defaultWs, settingsStore, applyPreferences, targetExternalFilesDir = canonFilesDir)
-        if (!r.databaseAndWorkspaceRestored) {
-            if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
-            val bk = backupWs
-            if (bk != null && bk.isDirectory) {
-                if (!defaultWs.exists() || defaultWs.listFiles().isNullOrEmpty()) {
-                    defaultWs.delete()
-                    bk.renameTo(defaultWs)
+
+        // Snapshot manifest workspace SHAs for safe crash-rollback (only delete files whose SHA still matches bundle)
+        val wsShas = runCatching {
+            ZipFile(file).use { zip ->
+                val root = Json.parseToJsonElement(WorkspaceBackupEngine.readZipEntryString(zip, MANIFEST)).jsonObject
+                val arr = root["workspaceFiles"]?.jsonArray ?: JsonArray(emptyList())
+                val map = LinkedHashMap<String, String>()
+                for (el in arr) {
+                    val o = el as? JsonObject ?: continue
+                    val p = (o["path"] as? JsonPrimitive)?.content
+                    val sh = (o["sha256"] as? JsonPrimitive)?.content
+                    if (p != null && sh != null) map[p] = sh
                 }
-            } else if (hadEmptyWs && !defaultWs.exists()) {
-                defaultWs.mkdirs()
+                map
             }
-            return@withContext r.copy(previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath)
-        }
-        defaultWs.mkdirs()
-        val bkPath = backupWs?.absolutePath
-        val wsToolOk = runCatching {
-            com.example.dalyoko.harness.WorkspaceFiles.openAppWorkspace(canonFilesDir).root == defaultWs.canonicalFile
-        }.getOrDefault(false)
-        if (!wsToolOk) {
-            return@withContext r.copy(
-                reason = r.reason + "（警告：默认工作区路径校验未通过，请检查 filesDir/workspace）",
-                previousWorkspaceBackupPath = bkPath,
+        }.getOrDefault(emptyMap())
+
+        writePendingMarker(markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = false)
+        val dbCommittedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        try {
+            val r = restoreFullMigration(
+                file, targetDb, defaultWs, settingsStore, applyPreferences,
+                targetExternalFilesDir = canonFilesDir,
+                onDatabaseCommitted = {
+                    dbCommittedFlag.set(true)
+                    writePendingMarker(markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = true)
+                },
             )
+            if (!r.databaseAndWorkspaceRestored) {
+                withContext(NonCancellable) {
+                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+                    markerFile.delete()
+                }
+                return@withContext r.copy(previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath)
+            }
+            defaultWs.mkdirs()
+            val bkPath = backupWs?.absolutePath
+            val wsToolOk = runCatching {
+                com.example.dalyoko.harness.WorkspaceFiles.openAppWorkspace(canonFilesDir).root == defaultWs.canonicalFile
+            }.getOrDefault(false)
+            markerFile.delete()
+            if (!wsToolOk) {
+                return@withContext r.copy(
+                    reason = r.reason + "（警告：默认工作区路径校验未通过，请检查 filesDir/workspace）",
+                    previousWorkspaceBackupPath = bkPath,
+                )
+            }
+            val extra = "已激活为默认工作区（filesDir/workspace），Agent 文件工具、文件管理页与后续完整迁移导出均直接使用该目录。" +
+                (if (bkPath != null) "原目标设备非空默认工作区已完整保留在备份目录（未混入新工作区）：$bkPath" else "")
+            return@withContext r.copy(reason = r.reason + extra, previousWorkspaceBackupPath = bkPath)
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                val committed = dbCommittedFlag.get() || runCatching { nonEmptyTablesForMigration(targetDb).isNotEmpty() }.getOrDefault(false)
+                if (!committed) {
+                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+                    markerFile.delete()
+                } else {
+                    // DB already committed: NEVER revert workspace back to old (would cause DB/file mismatch); clear pending marker
+                    defaultWs.mkdirs()
+                    markerFile.delete()
+                }
+            }
+            throw ce
+        } catch (e: Exception) {
+            withContext(NonCancellable) {
+                val committed = dbCommittedFlag.get() || runCatching { nonEmptyTablesForMigration(targetDb).isNotEmpty() }.getOrDefault(false)
+                if (!committed) {
+                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+                    markerFile.delete()
+                } else {
+                    defaultWs.mkdirs()
+                    markerFile.delete()
+                }
+            }
+            throw e
         }
-        val extra = "已激活为默认工作区（filesDir/workspace），Agent 文件工具、文件管理页与后续完整迁移导出均直接使用该目录。" +
-            (if (bkPath != null) "原目标设备非空默认工作区已完整保留在备份目录（未混入新工作区）：$bkPath" else "")
-        r.copy(reason = r.reason + extra, previousWorkspaceBackupPath = bkPath)
+    }
+
+    private fun writePendingMarker(
+        markerFile: File,
+        backupName: String?,
+        hadEmptyWs: Boolean,
+        wsShas: Map<String, String>,
+        dbCommitted: Boolean,
+    ) {
+        val obj = buildJsonObject {
+            put("backupName", backupName?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("hadEmptyWs", JsonPrimitive(hadEmptyWs))
+            put("dbCommitted", JsonPrimitive(dbCommitted))
+            put("wsShas", buildJsonObject { for ((k, v) in wsShas) put(k, JsonPrimitive(v)) })
+        }
+        val tmp = File(markerFile.parentFile, "${markerFile.name}.tmp")
+        tmp.writeText(obj.toString(), Charsets.UTF_8)
+        if (!tmp.renameTo(markerFile)) {
+            markerFile.writeText(obj.toString(), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    /** Non-suspending file-only rollback of default workspace to pre-restore backup. Never deletes external concurrent files blindly when backup exists and DB uncommitted: only removes files unchanged from bundle. */
+    private fun restoreOldDefaultWorkspaceAfterRollback(defaultWs: File, backupWs: File?, hadEmptyWs: Boolean, wsShas: Map<String, String> = emptyMap()) {
+        if (defaultWs.isDirectory) {
+            val rootCanon = runCatching { defaultWs.canonicalFile }.getOrNull()
+            if (rootCanon != null && wsShas.isNotEmpty()) {
+                for ((rel, expectedSha) in wsShas) {
+                    val f = File(defaultWs, rel).canonicalFile
+                    if (f.path.startsWith(rootCanon.path + File.separator) && f.isFile && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                        val sha = runCatching { WorkspaceBackupEngine.sha256File(f) }.getOrNull()
+                        if (sha != null && sha == expectedSha) f.delete()
+                    }
+                }
+                defaultWs.walkBottomUp().filter { it.isDirectory && !it.isSymbolicLinkPath() && it.absolutePath != defaultWs.absolutePath }.forEach { d ->
+                    if (d.listFiles().isNullOrEmpty()) d.delete()
+                }
+            }
+        }
+        val bk = backupWs
+        if (bk != null && bk.isDirectory) {
+            if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
+            if (!defaultWs.exists()) {
+                bk.renameTo(defaultWs)
+            } else {
+                // defaultWs non-empty with externally written files: keep backup dir too and report path rather than overwrite
+                return
+            }
+        } else if (hadEmptyWs && !defaultWs.exists()) {
+            defaultWs.mkdirs()
+        } else if (!hadEmptyWs && !defaultWs.exists()) {
+            // Original target had no default workspace directory: remove leftover empty shell if safe
+            if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
+        }
+    }
+
+    private fun File.isSymbolicLinkPath(): Boolean = java.nio.file.Files.isSymbolicLink(toPath())
+
+    internal fun hasCommittedRowsBeyondDefaultWorkspace(db: AppDatabase): Boolean =
+        runCatching { nonEmptyTablesForMigration(db).isNotEmpty() }.getOrDefault(false)
+
+    internal fun recoverInterruptedDefaultWorkspaceIfNeeded(filesDir: File, isDatabaseCommitted: () -> Boolean): Boolean {
+        val canonFilesDir = filesDir.canonicalFile
+        val markerFile = File(canonFilesDir, PENDING_WS_MARKER)
+        if (!markerFile.isFile) return false
+        val obj = runCatching { Json.parseToJsonElement(markerFile.readText(Charsets.UTF_8)).jsonObject }.getOrNull()
+            ?: run { markerFile.delete(); return false }
+        val markerDbCommitted = (obj["dbCommitted"] as? JsonPrimitive)?.let { runCatching { it.booleanOrNull }.getOrNull() } ?: false
+        val committed = markerDbCommitted || runCatching { isDatabaseCommitted() }.getOrDefault(false)
+        val defaultWs = File(canonFilesDir, "workspace")
+        if (committed) {
+            // DB committed: never switch back to old workspace; keep default workspace and clean pending marker only
+            defaultWs.mkdirs()
+            markerFile.delete()
+            return true
+        }
+        val backupName = (obj["backupName"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+        val hadEmptyWs = (obj["hadEmptyWs"] as? JsonPrimitive)?.let { runCatching { it.booleanOrNull }.getOrDefault(false) } ?: false
+        val backupWs = backupName?.takeIf { it.startsWith("workspace-pre-migration-backup-") && !it.contains('/') && !it.contains('\\') }?.let { File(canonFilesDir, it) }
+        val wsShas = (obj["wsShas"] as? JsonObject)?.let { so ->
+            val m = HashMap<String, String>()
+            for ((k, v) in so) {
+                val p = (v as? JsonPrimitive)?.content
+                if (p != null) m[k] = p
+            }
+            m
+        } ?: emptyMap()
+        restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+        markerFile.delete()
+        return true
     }
 
     private fun sha256Text(s: String): String =

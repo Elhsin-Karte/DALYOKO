@@ -562,7 +562,7 @@ class TaskCoordinator(
             if (saved && result.leftoverSteers.isNotEmpty()) {
                 val steerText = result.leftoverSteers.joinToString("\n\n").trim()
                 if (steerText.isNotEmpty()) {
-                    runCatching {
+                    try {
                         val curLeaf = db.conversationDao().get(id)?.currentLeafId
                         val qSnap = container.sendSnapshotManager.createQueuedSnapshot(
                             conversationId = id,
@@ -574,12 +574,17 @@ class TaskCoordinator(
                             profileId = plan.providerProfileId,
                             previousRunId = null,
                             expectedLeaf = curLeaf,
+                            initialStatus = SendSnapshotStatuses.PAUSED,
+                            pauseReasonOverride = "回合结束前还有 ${result.leftoverSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
                         )
-                        container.sendSnapshotManager.markPaused(
-                            qSnap.id,
-                            "回合结束前还有 ${result.leftoverSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
-                        )
+                        // Single atomic insert already wrote status=PAUSED and queue row; ack inbox unacked tracking
+                        steerInbox.acknowledge(result.leftoverSteers)
                         step(id, run, "STEER_QUEUED", "未完成的插话已转入待确认队列", "${result.leftoverSteers.size} 条插话已持久化保留，未丢弃")
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        runCatching { step(id, run, "STEER_PRESERVE_FAILED", "插话队列持久化失败", "${t.message ?: "未知错误"}；正文片段：${steerText.take(120)}") }
+                        update(id) { st -> st.copy(error = "未送达插话保存到队列失败，请复制备份原文：" + steerText.take(180)) }
                     }
                 }
             }
@@ -605,7 +610,7 @@ class TaskCoordinator(
                         }
                     }
                 }
-                val safeError = error?.let { redactSecrets(it) }?.take(500)
+                var safeError = error?.let { redactSecrets(it) }?.take(500)
                 if (saved) runCatching {
                     db.withTransaction {
                         partial?.let { db.messageDao().update(it.copy(status = status, content = text.toString(), reasoningContent = thinking.toString())) }
@@ -629,7 +634,7 @@ class TaskCoordinator(
                 if (remainingUndeliveredSteers.isNotEmpty()) {
                     val steerText = remainingUndeliveredSteers.joinToString("\n\n").trim()
                     if (steerText.isNotEmpty()) {
-                        runCatching {
+                        try {
                             val curLeaf = db.conversationDao().get(id)?.currentLeafId
                             val qSnap = container.sendSnapshotManager.createQueuedSnapshot(
                                 conversationId = id,
@@ -641,12 +646,13 @@ class TaskCoordinator(
                                 profileId = original.providerProfileId,
                                 previousRunId = null,
                                 expectedLeaf = curLeaf,
-                            )
-                            container.sendSnapshotManager.markPaused(
-                                qSnap.id,
-                                "任务结束或中断后还有 ${remainingUndeliveredSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
+                                initialStatus = SendSnapshotStatuses.PAUSED,
+                                pauseReasonOverride = "任务结束或中断后还有 ${remainingUndeliveredSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
                             )
                             step(id, run, "STEER_QUEUED", "未完成的插话已转入待确认队列", "${remainingUndeliveredSteers.size} 条插话已持久化保留，未丢弃")
+                        } catch (t: Throwable) {
+                            runCatching { step(id, run, "STEER_PRESERVE_FAILED", "未送达插话保存失败（已保留原文片段供核对）", "${t.message ?: "未知错误"}；原文：${steerText.take(300)}") }
+                            safeError = (safeError?.let { it + "；" } ?: "") + "有未送达插话未能自动入队，已在运行步骤与提示中保留原文片段：${steerText.take(120)}"
                         }
                     }
                 }
