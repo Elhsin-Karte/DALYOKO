@@ -22,6 +22,7 @@
 
 - **N20/N34 导入附件存储名碰撞与文件名超字节上限**：磁盘存储名改为基于 zip 条目路径与 CRC/大小的 32 位十六进制哈希纯 ASCII 名称（≤44 字节，彻底杜绝单下划线拼接碰撞与超长中文/Emoji 超 255 字节 ENAMETOOLONG），数据库展示名 `fileName` 原样保留；确定性名称保证同条目多引用共享、REPAIR 幂等不增生文件且 CRC 变化不复用旧内容；复用已有文件前核对长度；导入会话目录名按 UTF-8 字节预算截断不切代理对。TDD 实测旧代码 `a_b`+`c.txt` 与 `a`+`b_c.txt` 同落 `a_b_c.txt` 失败、90 汉字文件名报 `File name too long` 失败 → 修复后全过。
 - **N32**：`PRICED` 账本项价格快照为 null/空串/损坏时一律拒绝结算并保持待核对与预留，不再落入 UNPRICED 0 元结算；显式 `UNPRICED` 原契约保留。
+  - 全量复验捕获的旧测试夹具契约冲突闭环：对代码提交 `7c25afa1…` 首次执行 83 类全量隔离仪器复验时，首轮 82/83 通过（干净树 JVM 310 项 0 失败、Lint 0 Error），唯一未通过的 `Round3DebugAndEstimatorPerfInstrumentedTest.appContainerStartupRecoveryMovesStaleReservedToReconcilablePendingReview` 独立复跑同样失败；根因是该旧夹具把 `PRICED + priceSnapshotJson=null`（正常 `withAttempt` 不会产生的异常态）当作可按 `UNPRICED` 零元核对断言，与 N32 验收标准直接冲突。保留 N32 防护代码不变（缺快照 `PRICED` 仍留待核对，界面另有手填账单金额 `reconcileConfirmedAmount` 与显式确认零费用 `confirmZeroCostAttempt` 两条人工通道），仅将旧夹具默认改为附带有效价格快照的真实 `PRICED` 行；随后在新提交上重新完整执行干净树无缓存构建与全量仪器复验（不沿用首轮部分通过结果）。
 - **N35**：`FileTools.readText` 预览截断回退到最后完整 UTF-8 码点边界，不再产生末尾 U+FFFD 乱码。
 - **N27**：`createQueuedSnapshot` 快照写入与队列位置分配/队列行写入放入同一 Room `withTransaction`（不加新索引、Room v11 schema 不变），消除崩溃孤儿 `QUEUED` 快照与并发 `maxPosition` 重号。实测旧代码 16 并发仅 2 个不同 position、SQLite 触发器注入失败留 1 孤儿快照 → 修复后全过。
 - **N26**：排队入队失败与协程取消（离开页面）时不再正文/附件分开恢复造成混搭：输入框自提交后未改动则同步整体恢复正文+附件并落盘；用户已输入新内容则完整保留用户新输入，将失败 A 作为独立草稿持久化到 `persistent_drafts` 的独立键并由应用级作用域异步落盘，另提供 `failedDraft` 状态与 `restoreFailedDraftToComposer()` 恢复入口。

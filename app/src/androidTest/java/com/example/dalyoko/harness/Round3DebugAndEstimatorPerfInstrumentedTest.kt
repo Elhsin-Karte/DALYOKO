@@ -8,6 +8,8 @@ import com.example.dalyoko.AppContainer
 import com.example.dalyoko.data.budget.BudgetGate
 import com.example.dalyoko.data.budget.BudgetStore
 import com.example.dalyoko.data.budget.InputEstimator
+import com.example.dalyoko.data.budget.PriceCalculator
+import com.example.dalyoko.data.budget.PriceRule
 import com.example.dalyoko.data.budget.RoomBudgetStore
 import com.example.dalyoko.data.budget.SettlementStates
 import com.example.dalyoko.data.local.UsageLedgerEntryEntity
@@ -159,8 +161,16 @@ class Round3DebugAndEstimatorPerfInstrumentedTest {
         }
     }
 
+    private val testPriceSnapshot: String = PriceCalculator.snapshotJson(
+        PriceRule(
+            ruleId = "test-flash-snapshot", providerMatch = "deepseek", modelPattern = "deepseek-*", currency = "CNY",
+            cacheHitMicrosPerMillion = 200_000L, cacheMissMicrosPerMillion = 2_000_000L,
+            cacheWriteMicrosPerMillion = 0L, outputMicrosPerMillion = 8_000_000L,
+        ),
+    )
+
     private fun ledgerRow(
-        attemptId: String, poolKey: String, dayKey: String, state: String, settled: Long?, reserved: Long, snapshot: String? = null,
+        attemptId: String, poolKey: String, dayKey: String, state: String, settled: Long?, reserved: Long, snapshot: String? = testPriceSnapshot,
     ) = UsageLedgerEntryEntity(
         attemptId = attemptId, logicalRequestId = "lr-$attemptId", parentAttemptId = null,
         poolKey = poolKey, runId = null, conversationId = null, workspaceKey = "default",
