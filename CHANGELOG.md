@@ -1,5 +1,12 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 老大第三轮审查 N20–N35 与 R1 修复（Wave C）
+
+- **N21 完整迁移包含工作区外附件原文件并跨设备重映射路径**：`FullMigrationEngine.exportFullMigration` 在数据库一致性事务内收集 `attachments.localPath`、`send_snapshots.attachmentManifestJson`、`scheduled_tasks.attachmentRefsJson`、`persistent_drafts.stagedJson` 引用的本地文件路径；将存在的非符号链接文件按内容寻址去重写入 ZIP `external_files/<rel>` 条目，并在清单 `externalFiles` 声明 `path`/`size`/`sha256`/`sourcePaths`（相对目标 filesDir 路径限定在 `chat-files`、`imports`、`restored-attachments`、`queued-drafts`、`scheduled-drafts` 五个根内，保留 `scheduled-drafts/<batch>` 与目录父子结构以兼容执行守卫）；源端已缺失的本地文件计数写入 `externalMissingCount` 并在导出与恢复结果文案中明确列出；导出前后核对大小/修改时间未变，纳入既有配额计数与一致性中止。校验与恢复复用 `verifyEntriesAgainstZip` 做条目集合精确相等、逐字节 SHA-256 与长度核对（缺文件或等长篡改一律拒绝且目标库/工作区零改动）。恢复时先落盘暂存并二次哈希核对、原子移动就位（目标已有同内容文件则复用、不同内容同名文件绝不覆盖而自动改用非冲突名），再重写上述 4 类表字段中的 `localPath` 字符串后写入数据库事务；数据库失败或取消时同时回滚数据库、工作区文件与本次新建外部附件（外部被改动的文件只保留不删）；`retryFullMigrationPreferences` 仍只重试偏好不触碰文件。新增可选参数 `targetExternalFilesDir`（默认取目标工作区父目录），备份弹窗「临时空库恢复演练」显式传入独立临时目录并在结束清理，不污染真实 `filesDir` 或激活默认工作区。
+- **N22 正式恢复激活默认工作区 `filesDir/workspace`**：新增 `restoreFullMigrationToDefaultWorkspace(file, targetDb, targetFilesDir, settingsStore, applyPreferences)`，先把非空现有默认工作区完整改名为 `workspace-pre-migration-backup-<id>` 保留（绝不静默覆盖或混入旧文件，路径记入结果 `previousWorkspaceBackupPath` 并写入提示；空目录则移除），再恢复到真正的 `filesDir/workspace` 并同步迁移外部附件到 `targetFilesDir`；恢复失败且数据库未提交时自动还原旧默认工作区备份；数据库已提交后（含 `PARTIAL_PREFERENCES_FAILED` 部分成功情形）默认工作区保持激活并可用偏好重试补齐偏好。备份弹窗正式恢复按钮改调该入口，不再遗留 `workspace-full-migrated-*` 孤儿目录——Agent 文件工具 `WorkspaceFiles.appWorkspace()`、`FilesScreen` 与下次完整迁移导出 `formalWorkspaceDir` 读取同一默认目录。
+- **Room v11 与兼容约束**：未改表/列/索引/schema JSON/数据库版本/Gradle 依赖；既有 5 参数 `restoreFullMigration` 调用签名与严格空目标语义不变（新增参数均有默认值），不含 `externalFiles` 字段的旧包仍可校验恢复。TDD 证据：`V87WaveCExistingApiRedTest` 4 项在未改生产代码上 4/4 业务断言失败（日志 `phaseB-wC-red4`；N21 三项测试源在 RED/GREEN 完全一致，N22 仅恢复入口一行由旧 UI 隔离目录调用替换为新正式入口，完整 SHA-256 与 diff 存于证据 JSON），修复后 4/4 + `V87WaveCGreenGuardsTest` 4/4 全绿；迁移/备份/队列回归与 Room 迁移矩阵合计 18 个设备类 97 项 + 3 个 JVM 类 12 项全部通过（`phaseB-wC-green2`、`phaseB-wC-green-extra`）。
+
+
 ## 8.6.2 老大第三轮审查 N20–N35 与 R1 修复（Wave B）
 
 - **N25 重启孤儿 ADMITTED 恢复误吞相同消息**：移除按 `draftText` 相等与 `createdAt` 时间猜测已提交的旧兜底；改为凭精确 `RUN_ENV` 中的 `sendSnapshotId` 找到 `agent_runs` 行，并核对该 `userMessageId` 对应的用户消息真实存在于同一会话才标记 `CONSUMED` 并清理队列行，其余一律保留/补回队列行并置 `PAUSED` 等用户确认（绝不自动重发）。实测旧代码两条相同「继续」或「空正文不同附件」会把未提交 B 误判为 `CONSUMED` → 修复后 B 保持 `PAUSED` 且队列行保留、确有运行证据的 A 正常消费。

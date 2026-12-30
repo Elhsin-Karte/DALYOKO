@@ -565,8 +565,9 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                                 busy = true
                                 val tmpDb = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.dalyoko.data.local.AppDatabase::class.java).build()
                                 val tmpWs = File(context.cacheDir, "full-rehearsal-ws-${UUID.randomUUID()}")
+                                val tmpExt = File(context.cacheDir, "full-rehearsal-ext-${UUID.randomUUID()}")
                                 try {
-                                    val r = FullMigrationEngine.restoreFullMigration(target, tmpDb, tmpWs, container.settingsStore, applyPreferences = false)
+                                    val r = FullMigrationEngine.restoreFullMigration(target, tmpDb, tmpWs, container.settingsStore, applyPreferences = false, targetExternalFilesDir = tmpExt)
                                     statusText = (if (r.ok) "临时空库恢复演练成功：" else "临时空库恢复演练未通过：") + r.reason
                                 } catch (ce: CancellationException) {
                                     throw ce
@@ -575,6 +576,7 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                                 } finally {
                                     runCatching { tmpDb.close() }
                                     runCatching { tmpWs.deleteRecursively() }
+                                    runCatching { tmpExt.deleteRecursively() }
                                     busy = false
                                 }
                             }
@@ -586,8 +588,7 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                             scope.launch {
                                 busy = true
                                 try {
-                                    val destWs = File(context.filesDir, "workspace-full-migrated-${UUID.randomUUID().toString().take(8)}")
-                                    val r = FullMigrationEngine.restoreFullMigration(target, container.database, destWs, container.settingsStore)
+                                    val r = FullMigrationEngine.restoreFullMigrationToDefaultWorkspace(target, container.database, context.filesDir, container.settingsStore)
                                     partialPrefRetryFile = if (r.status == com.example.dalyoko.data.backup.FullMigrationStatus.PARTIAL_PREFERENCES_FAILED) target else null
                                     statusText = if (r.ok) r.reason else r.reason
                                 } catch (ce: CancellationException) {

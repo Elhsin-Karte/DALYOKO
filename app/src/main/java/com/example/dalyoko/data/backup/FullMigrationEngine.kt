@@ -33,6 +33,9 @@ data class FullMigrationResult(
     val databaseAndWorkspaceRestored: Boolean = false,
     val failedPreferenceKeys: List<String> = emptyList(),
     val preservedFilesDuringRollback: List<String> = emptyList(),
+    val externalFileCount: Int = 0,
+    val externalMissingCount: Long = 0L,
+    val previousWorkspaceBackupPath: String? = null,
 )
 
 /**
@@ -45,6 +48,8 @@ object FullMigrationEngine {
     private const val PREFS_ENTRY = "preferences.json"
     private const val TABLES_PREFIX = "tables/"
     private const val WORKSPACE_PREFIX = "workspace/"
+    private const val EXTERNAL_PREFIX = "external_files/"
+    private val EXTERNAL_ALLOWED_ROOTS = setOf("chat-files", "imports", "restored-attachments", "queued-drafts", "scheduled-drafts")
     private const val KIND = "dalyoko-full-migration"
     private const val MAX_JSON_ENTRY = 512L * 1024 * 1024
     private val json = Json { ignoreUnknownKeys = false }
@@ -161,6 +166,9 @@ object FullMigrationEngine {
         val tablesJson: LinkedHashMap<String, JsonArray>,
         val workspaceEntries: List<WorkspaceFileEntry>,
         val preferences: Map<String, String>,
+        val externalEntries: List<WorkspaceFileEntry> = emptyList(),
+        val externalSourcesByPath: Map<String, List<String>> = emptyMap(),
+        val externalMissingCount: Long = 0L,
     )
 
     private fun validatePrefValueFormat(key: String, raw: String) {
@@ -269,7 +277,45 @@ object FullMigrationEngine {
                 validatePrefValueFormat(k, rawVal)
                 prefs[k] = rawVal
             }
-            return ParsedBundle(root, roomVer, tablesMap, wsEntries, prefs)
+            val extEl = root["externalFiles"]
+            val extArr: JsonArray = when {
+                extEl == null || extEl is JsonNull -> JsonArray(emptyList())
+                extEl is JsonArray -> extEl
+                else -> throw IllegalArgumentException("清单 externalFiles 字段必须是数组")
+            }
+            val extEntries = WorkspaceBackupEngine.parseWorkspaceEntryArray(extArr)
+            val extSources = HashMap<String, MutableList<String>>()
+            for (el in extArr) {
+                val o = el as? JsonObject ?: throw IllegalArgumentException("清单 externalFiles 存在非对象项")
+                val p = (o["path"] as? JsonPrimitive)?.content ?: throw IllegalArgumentException("externalFiles 项缺少 path")
+                val list = extSources.getOrPut(p) { ArrayList() }
+                val spEl = o["sourcePaths"]
+                if (spEl != null && spEl !is JsonNull) {
+                    val spArr = spEl as? JsonArray ?: throw IllegalArgumentException("externalFiles.sourcePaths 必须是字符串数组")
+                    for (s in spArr) {
+                        val prim = s as? JsonPrimitive
+                        require(prim != null && prim.isString) { "externalFiles.sourcePaths 元素必须是字符串" }
+                        list.add(prim.content)
+                    }
+                }
+            }
+            for (fe in extEntries) {
+                val top = fe.path.substringBefore('/')
+                require(fe.path.contains('/') && top in EXTERNAL_ALLOWED_ROOTS) {
+                    "externalFiles 文件路径必须位于应用附件目录内（chat-files/imports/restored-attachments/queued-drafts/scheduled-drafts），拒绝写入其他路径：${fe.path}"
+                }
+            }
+            val extVerify = WorkspaceBackupEngine.verifyEntriesAgainstZip(zip, extEntries, EXTERNAL_PREFIX)
+            require(extVerify.ok) { "外部附件包内校验失败：${extVerify.reason}" }
+            val missingEl = root["externalMissingCount"]
+            val extMissingCount = if (missingEl == null || missingEl is JsonNull) 0L else {
+                val prim = missingEl as? JsonPrimitive ?: throw IllegalArgumentException("externalMissingCount 必须是整数")
+                require(!prim.isString) { "externalMissingCount 必须是数字而非字符串" }
+                val v = prim.longOrNull ?: throw IllegalArgumentException("externalMissingCount 非法：${missingEl}")
+                require(v >= 0L) { "externalMissingCount 不能为负" }
+                v
+            }
+            return ParsedBundle(root, roomVer, tablesMap, wsEntries, prefs, extEntries, extSources, extMissingCount)
         }
     }
 
@@ -307,6 +353,7 @@ object FullMigrationEngine {
             val prefsMap = settingsStore.exportWhitelistedPreferences()
             val wsBefore = workspaceMetaMap(workspaceDir, targetFile.canonicalPath, tmpFile.canonicalPath)
 
+            val rawLocalPaths = LinkedHashSet<String>()
             // Short consistent DB snapshot transaction: stream each table's rows one-by-one into per-table staging files
             // (never holds all tables' JSON objects or byte arrays in memory simultaneously).
             db.withTransaction {
@@ -321,7 +368,9 @@ object FullMigrationEngine {
                             while (c.moveToNext()) {
                                 if (!firstRow) out.write(','.code)
                                 firstRow = false
-                                out.write(rowToJson(c, cols).toString().toByteArray(Charsets.UTF_8))
+                                val rowObj = rowToJson(c, cols)
+                                out.write(rowObj.toString().toByteArray(Charsets.UTF_8))
+                                collectRowLocalPaths(t, rowObj, rawLocalPaths)
                                 rowCount++
                             }
                         }
@@ -333,6 +382,33 @@ object FullMigrationEngine {
 
             afterSnapshotBeforeZipHookForTest?.invoke()
             assertWorkspaceUnchanged(workspaceDir, targetFile.canonicalPath, tmpFile.canonicalPath, wsBefore)
+
+            val usedRels = HashSet<String>()
+            val canonRelMap = LinkedHashMap<String, String>()
+            val relToFile = LinkedHashMap<String, File>()
+            val relToRawSources = LinkedHashMap<String, LinkedHashSet<String>>()
+            val missingPaths = ArrayList<String>()
+            for (raw in rawLocalPaths.sorted()) {
+                val f = File(raw)
+                if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                    missingPaths += raw
+                    continue
+                }
+                val canon = runCatching { f.canonicalFile }.getOrDefault(f.absoluteFile)
+                if (!canon.isFile) {
+                    missingPaths += raw
+                    continue
+                }
+                val rel = canonRelMap.getOrPut(canon.path) {
+                    val r = plannedExternalRelativePath(canon, usedRels)
+                    relToFile[r] = canon
+                    relToRawSources[r] = LinkedHashSet()
+                    r
+                }
+                relToRawSources.getValue(rel).add(raw)
+            }
+            val extMetaBefore = relToFile.values.associate { it.path to (it.length() to it.lastModified()) }
+            val extEntries = ArrayList<WorkspaceFileEntry>(relToFile.size)
 
             val wsFiles = WorkspaceBackupEngine.collectFiles(workspaceDir, targetFile.canonicalPath, setOf(tmpFile.canonicalPath))
             val wsEntries = ArrayList<WorkspaceFileEntry>(wsFiles.size)
@@ -346,7 +422,17 @@ object FullMigrationEngine {
                     val e = WorkspaceBackupEngine.writeFileEntryWithHash(zos, WORKSPACE_PREFIX + rel, f, quota, simulateQuotaBytes)
                     wsEntries += e.copy(path = rel)
                 }
+                for ((rel, f) in relToFile) {
+                    val e = WorkspaceBackupEngine.writeFileEntryWithHash(zos, EXTERNAL_PREFIX + rel, f, quota, simulateQuotaBytes)
+                    extEntries += e.copy(path = rel)
+                }
                 assertWorkspaceUnchanged(workspaceDir, targetFile.canonicalPath, tmpFile.canonicalPath, wsBefore)
+                for ((cp, meta) in extMetaBefore) {
+                    val f = File(cp)
+                    if (!f.isFile || f.length() != meta.first || f.lastModified() != meta.second) {
+                        throw IOException("导出期间外部附件文件被并发修改：${f.name}，已中止以保证快照一致性，请重试")
+                    }
+                }
                 val prefsNow = settingsStore.exportWhitelistedPreferences()
                 if (prefsNow != prefsMap) throw IOException("导出期间白名单偏好被并发修改，已中止以保证快照一致性，请重试")
                 val prefsJson = buildJsonObject { for ((k, v) in prefsMap) put(k, v) }.toString().toByteArray(Charsets.UTF_8)
@@ -361,6 +447,17 @@ object FullMigrationEngine {
                     val tc = buildJsonObject { for ((t, n) in tableCounts) put(t, n) }
                     put("tables", tc)
                     put("workspaceFiles", WorkspaceBackupEngine.entriesToJson(wsEntries))
+                    put("externalFiles", buildJsonArray {
+                        for (e in extEntries) {
+                            add(buildJsonObject {
+                                put("path", e.path)
+                                put("size", e.size)
+                                put("sha256", e.sha256)
+                                put("sourcePaths", buildJsonArray { for (sp in relToRawSources[e.path].orEmpty()) add(JsonPrimitive(sp)) })
+                            })
+                        }
+                    })
+                    put("externalMissingCount", missingPaths.size.toLong())
                 }.toString().toByteArray(Charsets.UTF_8)
                 WorkspaceBackupEngine.writeBytesEntry(zos, MANIFEST, manifest, quota, simulateQuotaBytes)
             }
@@ -368,7 +465,13 @@ object FullMigrationEngine {
             val verified = verifyFullMigrationInternal(tmpFile, db)
             if (!verified.ok) throw IOException("完整迁移包导出后回读校验失败：${verified.reason}")
             WorkspaceBackupEngine.replaceTargetPreservingOld(tmpFile, targetFile, renameOp)
-            FullMigrationResult(true, "完整迁移包已生成并通过回读完整性校验（${tables.size} 张表、${wsEntries.size} 个工作区文件，不含任何 API Key）", tables.size, tableCounts.values.sum(), wsEntries.size, databaseAndWorkspaceRestored = false)
+            val missNote = if (missingPaths.isNotEmpty()) "；注意：${missingPaths.size} 处附件引用在源端已无本地文件未能打包（如 ${missingPaths.take(2).joinToString { File(it).name }}），恢复后将如实提示缺失" else ""
+            FullMigrationResult(
+                true,
+                "完整迁移包已生成并通过回读完整性校验（${tables.size} 张表、${wsEntries.size} 个工作区文件、${extEntries.size} 个外部附件原文件，不含任何 API Key）$missNote",
+                tables.size, tableCounts.values.sum(), wsEntries.size, databaseAndWorkspaceRestored = false,
+                externalFileCount = extEntries.size, externalMissingCount = missingPaths.size.toLong(),
+            )
         } catch (ce: CancellationException) {
             tmpFile.delete()
             stageDir.deleteRecursively()
@@ -387,7 +490,10 @@ object FullMigrationEngine {
     private fun verifyFullMigrationInternal(file: File, db: AppDatabase): FullMigrationResult = try {
         val parsed = parseAndValidateBundle(file, db)
         val totalRows = parsed.tablesJson.values.sumOf { it.size.toLong() }
-        FullMigrationResult(true, "完整迁移包校验通过", parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size)
+        FullMigrationResult(
+            true, "完整迁移包校验通过", parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
+            externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+        )
     } catch (e: Exception) {
         FullMigrationResult(false, "完整迁移包校验未通过：${e.message ?: "格式错误"}")
     }
@@ -464,6 +570,7 @@ object FullMigrationEngine {
         targetWorkspaceDir: File,
         settingsStore: SettingsStore,
         applyPreferences: Boolean = true,
+        targetExternalFilesDir: File? = null,
     ): FullMigrationResult = withContext(Dispatchers.IO) {
         val parsed = try {
             parseAndValidateBundle(file, targetDb)
@@ -527,6 +634,130 @@ object FullMigrationEngine {
             Pair(remainingFiles, cleaned)
         }
 
+        val resolvedExtRoot = (targetExternalFilesDir
+            ?: targetWorkspaceDir.absoluteFile.parentFile
+            ?: targetWorkspaceDir).canonicalFile
+        val extRootExistedBefore = resolvedExtRoot.exists()
+        val extCreatedFiles = ArrayList<Pair<File, String>>()
+        val extCreatedDirs = ArrayList<File>()
+        val extStageDir = File(resolvedExtRoot, ".ext-restore-staging-${UUID.randomUUID()}")
+        val sourceToTargetPath = HashMap<String, String>()
+
+        val extRollback: () -> Pair<List<String>, Int> = {
+            var extCleaned = 0
+            val extPreserved = ArrayList<String>()
+            for ((f, sha) in extCreatedFiles.asReversed()) {
+                if (f.isFile && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                    val curSha = runCatching { WorkspaceBackupEngine.sha256File(f) }.getOrNull()
+                    if (curSha == sha) {
+                        if (f.delete() || !f.exists()) extCleaned++
+                    } else {
+                        extPreserved += f.absolutePath
+                    }
+                }
+            }
+            for (d in extCreatedDirs.sortedByDescending { it.path.length }) {
+                if (d.isDirectory && !java.nio.file.Files.isSymbolicLink(d.toPath()) && d.listFiles().isNullOrEmpty()) d.delete()
+            }
+            extStageDir.deleteRecursively()
+            if (!extRootExistedBefore && resolvedExtRoot.isDirectory && resolvedExtRoot.listFiles().isNullOrEmpty()) {
+                resolvedExtRoot.delete()
+            }
+            Pair(extPreserved, extCleaned)
+        }
+
+        if (parsed.externalEntries.isNotEmpty()) {
+            try {
+                resolvedExtRoot.mkdirs()
+                extStageDir.mkdirs()
+                ZipFile(file).use { zip ->
+                    for ((idx, fe) in parsed.externalEntries.withIndex()) {
+                        val entry = zip.getEntry(EXTERNAL_PREFIX + fe.path) ?: throw IOException("缺少外部附件条目：${fe.path}")
+                        val staged = File(extStageDir, "f$idx.part")
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
+                        var written = 0L
+                        zip.getInputStream(entry).use { input ->
+                            FileOutputStream(staged).use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        out.write(buf, 0, n)
+                                        digest.update(buf, 0, n)
+                                        written += n
+                                    }
+                                }
+                            }
+                        }
+                        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (written != fe.size || hex != fe.sha256) throw IOException("外部附件落盘校验失败：${fe.path}")
+                        var dest = File(resolvedExtRoot, fe.path).canonicalFile
+                        if (!dest.path.startsWith(resolvedExtRoot.path + File.separator)) throw IOException("外部附件目标路径越界：${fe.path}")
+                        var reuseExisting = false
+                        if (dest.exists()) {
+                            val same = dest.isFile && dest.length() == fe.size &&
+                                runCatching { WorkspaceBackupEngine.sha256File(dest) }.getOrNull() == fe.sha256
+                            if (same) {
+                                reuseExisting = true
+                            } else {
+                                val parent = dest.parentFile ?: resolvedExtRoot
+                                val base = dest.name
+                                var alt = File(parent, "$base.mig-${fe.sha256.take(12)}")
+                                var k = 2
+                                while (alt.exists()) {
+                                    alt = File(parent, "$base.mig-${fe.sha256.take(12)}-$k")
+                                    k++
+                                }
+                                dest = alt.canonicalFile
+                                if (!dest.path.startsWith(resolvedExtRoot.path + File.separator)) throw IOException("外部附件冲突避让路径越界")
+                            }
+                        }
+                        val parentDir = dest.parentFile ?: throw IOException("外部附件目标无父目录")
+                        if (!parentDir.exists()) {
+                            val chain = ArrayList<File>()
+                            var cur: File? = parentDir
+                            while (cur != null && cur.canonicalPath.startsWith(resolvedExtRoot.path + File.separator) && !cur.exists()) {
+                                chain.add(cur)
+                                cur = cur.parentFile
+                            }
+                            if (!parentDir.mkdirs() && !parentDir.isDirectory) throw IOException("无法创建外部附件目标目录：${parentDir.path}")
+                            for (cDir in chain.asReversed()) if (cDir.isDirectory && cDir !in extCreatedDirs) extCreatedDirs.add(cDir)
+                        }
+                        if (reuseExisting) {
+                            staged.delete()
+                        } else {
+                            if (!staged.renameTo(dest)) {
+                                staged.inputStream().use { ins -> FileOutputStream(dest).use { os -> ins.copyTo(os) } }
+                                staged.delete()
+                            }
+                            if (!dest.isFile || dest.length() != fe.size) throw IOException("外部附件写入目标失败：${fe.path}")
+                            extCreatedFiles += dest to fe.sha256
+                        }
+                        val destPath = dest.absolutePath
+                        for (sp in parsed.externalSourcesByPath[fe.path].orEmpty()) sourceToTargetPath[sp] = destPath
+                    }
+                }
+                extStageDir.deleteRecursively()
+            } catch (ce: CancellationException) {
+                extRollback()
+                wsRollback()
+                throw ce
+            } catch (e: Exception) {
+                val (ep, _) = extRollback()
+                wsRollback()
+                return@withContext FullMigrationResult(
+                    false,
+                    "外部附件原文件恢复失败（未写入数据库，已回滚本次工作区文件）：${e.message ?: "I/O 错误"}" +
+                        (if (ep.isNotEmpty()) "；部分外部修改过的文件已保留：${ep.take(3).joinToString()}" else ""),
+                    status = FullMigrationStatus.FAILED,
+                )
+            }
+        }
+
+        val tablesForInsert = LinkedHashMap<String, JsonArray>()
+        for ((t, arr) in parsed.tablesJson) tablesForInsert[t] = remapTableRowsForExternalFiles(t, arr, sourceToTargetPath)
+
         try {
             val tables = parsed.tablesJson.keys.toList()
             val ordered = fkOrderedTables(targetDb, tables)
@@ -541,7 +772,7 @@ object FullMigrationEngine {
                             arrayOf(WorkspaceEntity.DEFAULT_ID, WorkspaceEntity.DEFAULT_NAME),
                         )
                     }
-                    val arr = parsed.tablesJson[t] ?: continue
+                    val arr = tablesForInsert[t] ?: continue
                     val colMap = tableColumns(targetDb, t).associateBy { it.name }
                     for (el in arr) {
                         val cv = jsonToContentValues(el.jsonObject, colMap)
@@ -568,7 +799,7 @@ object FullMigrationEngine {
                         arrayOf(nowMs),
                     )
                 }
-                for ((t, arr) in parsed.tablesJson) {
+                for ((t, arr) in tablesForInsert) {
                     val cnt = sdb.query("SELECT COUNT(*) FROM \"$t\"").use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
                     if (cnt != arr.size.toLong()) throw IllegalStateException("表 $t 恢复行数不符：期望 ${arr.size} 实际 $cnt")
                 }
@@ -578,17 +809,21 @@ object FullMigrationEngine {
                 beforeDbCommitHookForTest?.invoke()
             }
         } catch (ce: CancellationException) {
+            extRollback()
             wsRollback()
             throw ce
         } catch (e: Exception) {
+            val (ep, ec) = extRollback()
             val (preserved, cleaned) = wsRollback()
-            val reason = if (preserved.isEmpty()) {
+            val baseReason = if (preserved.isEmpty()) {
                 "数据库导入失败并已回滚（数据库 0 行残留，本次恢复的 $cleaned 个迁移工作区文件已清理）：${e.message ?: "事务失败"}"
             } else {
                 "数据库导入失败，已回滚全部数据库写入并清理 $cleaned 个未被改动的迁移文件；另有 ${preserved.size} 个恢复期间外部新增或被外部修改的文件未擅自删除，已完整保留在 ${targetWorkspaceDir.absolutePath}：${preserved.take(8).joinToString()}${if (preserved.size > 8) " 等" else ""}。原始失败原因：${e.message ?: "事务失败"}"
             }
+            val extNoteFail = (if (ec > 0) "，本次恢复的 $ec 个外部附件文件也已清理" else "") +
+                (if (ep.isNotEmpty()) "；另有 ${ep.size} 个恢复期间被外部修改的外部附件文件未擅自删除：${ep.take(5).joinToString()}" else "")
             return@withContext FullMigrationResult(
-                false, reason, preservedFilesDuringRollback = preserved, status = FullMigrationStatus.FAILED,
+                false, baseReason + extNoteFail, preservedFilesDuringRollback = preserved + ep, status = FullMigrationStatus.FAILED,
             )
         }
 
@@ -601,21 +836,203 @@ object FullMigrationEngine {
             } catch (e: Exception) {
                 return@withContext FullMigrationResult(
                     false,
-                    "部分成功：数据库（${parsed.tablesJson.size} 张表、$totalRows 行）与 ${parsed.workspaceEntries.size} 个工作区文件已完整导入并保留，但白名单偏好写入失败（${e.message ?: "I/O 错误"}）。请使用「仅重试写入白名单偏好」功能重试，重试不会重复导入数据库或工作区文件。",
+                    "部分成功：数据库（${parsed.tablesJson.size} 张表、$totalRows 行）与 ${parsed.workspaceEntries.size} 个工作区文件已完整导入并保留，但白名单偏好写入失败（${e.message ?: "I/O 错误"}）。请使用「仅重试写入白名单偏好」功能重试，重试不会重复导入数据库或工作区文件。" +
+                        "外部附件原文件已一并导入 ${parsed.externalEntries.size} 个并更新本地路径引用。" +
+                        (if (parsed.externalMissingCount > 0L) "注意：源端导出时已有 ${parsed.externalMissingCount} 处附件引用对应本地文件缺失未能打包，相关记录保留但原文件仍缺失。" else ""),
                     parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
                     status = FullMigrationStatus.PARTIAL_PREFERENCES_FAILED,
                     databaseAndWorkspaceRestored = true,
                     failedPreferenceKeys = parsed.preferences.keys.toList(),
+                    externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
                 )
             }
         }
         val prefNote = if (applyPreferences) "白名单非敏感偏好已写入并回读一致；" else "本次按演练模式未写入偏好；"
+        val extNote = "外部附件原文件已一并迁移 ${parsed.externalEntries.size} 个并更新本地路径引用至本机新目录。" +
+            (if (parsed.externalMissingCount > 0L) "注意：源端导出时已有 ${parsed.externalMissingCount} 处附件引用对应本地文件缺失未能打包，相关数据库记录已保留但原文件在新环境仍缺失。" else "")
         FullMigrationResult(
             true,
-            "完整迁移已恢复到全新环境（${parsed.tablesJson.size} 张表、$totalRows 行、${parsed.workspaceEntries.size} 个工作区文件）；${prefNote}非终态运行/队列/调度已全部置为待确认，绝不会自动重跑；API Key 未迁移，请重新输入。",
+            "完整迁移已恢复到全新环境（${parsed.tablesJson.size} 张表、$totalRows 行、${parsed.workspaceEntries.size} 个工作区文件）；${prefNote}非终态运行/队列/调度已全部置为待确认，绝不会自动重跑；API Key 未迁移，请重新输入。" + extNote,
             parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
             status = FullMigrationStatus.COMPLETE,
             databaseAndWorkspaceRestored = true,
+            externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
         )
     }
+
+    suspend fun restoreFullMigrationToDefaultWorkspace(
+        file: File,
+        targetDb: AppDatabase,
+        targetFilesDir: File,
+        settingsStore: SettingsStore,
+        applyPreferences: Boolean = true,
+    ): FullMigrationResult = withContext(Dispatchers.IO) {
+        val canonFilesDir = targetFilesDir.canonicalFile
+        val defaultWs = File(canonFilesDir, "workspace")
+        if (defaultWs.exists() && (!defaultWs.isDirectory || java.nio.file.Files.isSymbolicLink(defaultWs.toPath()))) {
+            return@withContext FullMigrationResult(false, "目标默认工作区路径不是普通目录或为符号链接，已拒绝恢复")
+        }
+        val nonEmpty = nonEmptyTablesForMigration(targetDb)
+        if (nonEmpty.isNotEmpty()) {
+            return@withContext FullMigrationResult(
+                false,
+                "完整迁移只允许恢复到全新空环境（仅允许系统默认空工作区初始行）；检测到目标库非空表：" +
+                    nonEmpty.joinToString { (t, n) -> "$t（$n 行）" } + "，已拒绝混入历史数据且目标未改动",
+            )
+        }
+        var backupWs: File? = null
+        var hadEmptyWs = false
+        if (defaultWs.exists()) {
+            if (defaultWs.listFiles().isNullOrEmpty()) {
+                if (!defaultWs.delete()) return@withContext FullMigrationResult(false, "无法清理空的目标默认工作区目录，未开始恢复")
+                hadEmptyWs = true
+            } else {
+                val bk = File(canonFilesDir, "workspace-pre-migration-backup-${UUID.randomUUID().toString().take(8)}")
+                if (!defaultWs.renameTo(bk)) {
+                    return@withContext FullMigrationResult(false, "无法将现有默认工作区安全移至备份目录（未覆盖任何现有文件），已取消恢复")
+                }
+                backupWs = bk
+            }
+        }
+        val r = restoreFullMigration(file, targetDb, defaultWs, settingsStore, applyPreferences, targetExternalFilesDir = canonFilesDir)
+        if (!r.databaseAndWorkspaceRestored) {
+            if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
+            val bk = backupWs
+            if (bk != null && bk.isDirectory) {
+                if (!defaultWs.exists() || defaultWs.listFiles().isNullOrEmpty()) {
+                    defaultWs.delete()
+                    bk.renameTo(defaultWs)
+                }
+            } else if (hadEmptyWs && !defaultWs.exists()) {
+                defaultWs.mkdirs()
+            }
+            return@withContext r.copy(previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath)
+        }
+        defaultWs.mkdirs()
+        val bkPath = backupWs?.absolutePath
+        val wsToolOk = runCatching {
+            com.example.dalyoko.harness.WorkspaceFiles.openAppWorkspace(canonFilesDir).root == defaultWs.canonicalFile
+        }.getOrDefault(false)
+        if (!wsToolOk) {
+            return@withContext r.copy(
+                reason = r.reason + "（警告：默认工作区路径校验未通过，请检查 filesDir/workspace）",
+                previousWorkspaceBackupPath = bkPath,
+            )
+        }
+        val extra = "已激活为默认工作区（filesDir/workspace），Agent 文件工具、文件管理页与后续完整迁移导出均直接使用该目录。" +
+            (if (bkPath != null) "原目标设备非空默认工作区已完整保留在备份目录（未混入新工作区）：$bkPath" else "")
+        r.copy(reason = r.reason + extra, previousWorkspaceBackupPath = bkPath)
+    }
+
+    private fun sha256Text(s: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun safeFallbackFileName(raw: String): String {
+        val sb = StringBuilder()
+        for (ch in raw) {
+            if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '_' || ch == '-') sb.append(ch) else sb.append('_')
+        }
+        val t = sb.toString().trim('.').takeLast(80)
+        return if (t.isBlank()) "file.bin" else t
+    }
+
+    private fun plannedExternalRelativePath(canon: File, usedRels: MutableSet<String>): String {
+        val norm = canon.path.replace('\\', '/')
+        val segs = norm.split('/')
+        var rootIdx = -1
+        for (i in segs.indices) {
+            if (segs[i] in EXTERNAL_ALLOWED_ROOTS) rootIdx = i
+        }
+        if (rootIdx >= 0 && rootIdx + 1 < segs.size) {
+            val rel = segs.subList(rootIdx, segs.size).joinToString("/")
+            if (rel.contains('/') && WorkspaceBackupEngine.isSafeRelativePath(rel) && usedRels.add(rel)) return rel
+        }
+        val digest = sha256Text(canon.path).take(16)
+        val base = safeFallbackFileName(canon.name)
+        var candidate = "restored-attachments/mig-$digest-$base"
+        var n = 2
+        while (!usedRels.add(candidate)) {
+            candidate = "restored-attachments/mig-$digest-${n}_$base"
+            n++
+        }
+        return candidate
+    }
+
+    private fun extractLocalPathsFromJsonArray(raw: String?, into: MutableSet<String>) {
+        if (raw.isNullOrBlank()) return
+        val arr = runCatching { Json.parseToJsonElement(raw).jsonArray }.getOrNull() ?: return
+        for (el in arr) {
+            val o = el as? JsonObject ?: continue
+            val prim = o["localPath"] as? JsonPrimitive ?: continue
+            if (prim.isString && prim.content.isNotBlank() && prim.content != "null") into.add(prim.content)
+        }
+    }
+
+    private fun collectRowLocalPaths(table: String, row: JsonObject, into: MutableSet<String>) {
+        fun str(key: String): String? = (row[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        when (table) {
+            "attachments" -> {
+                val p = str("localPath")
+                if (!p.isNullOrBlank() && p != "null") into.add(p)
+            }
+            "send_snapshots" -> extractLocalPathsFromJsonArray(str("attachmentManifestJson"), into)
+            "scheduled_tasks" -> extractLocalPathsFromJsonArray(str("attachmentRefsJson"), into)
+            "persistent_drafts" -> extractLocalPathsFromJsonArray(str("stagedJson"), into)
+        }
+    }
+
+    private fun remapJsonArrayLocalPaths(raw: String, pathMap: Map<String, String>): String {
+        if (pathMap.isEmpty() || raw.isBlank()) return raw
+        val arr = runCatching { Json.parseToJsonElement(raw).jsonArray }.getOrNull() ?: return raw
+        var changed = false
+        val mappedArr = JsonArray(arr.map { el ->
+            if (el is JsonObject) {
+                val prim = el["localPath"] as? JsonPrimitive
+                val lp = prim?.takeIf { it.isString }?.content
+                val mapped = lp?.let { pathMap[it] }
+                if (mapped != null && mapped != lp) {
+                    changed = true
+                    buildJsonObject {
+                        for ((k, v) in el) put(k, if (k == "localPath") JsonPrimitive(mapped) else v)
+                    }
+                } else el
+            } else el
+        })
+        return if (changed) mappedArr.toString() else raw
+    }
+
+    private fun remapJsonTextColumn(el: JsonElement, col: String, pathMap: Map<String, String>): JsonElement {
+        val o = el as? JsonObject ?: return el
+        val prim = o[col] as? JsonPrimitive ?: return el
+        if (!prim.isString) return el
+        val raw = prim.content
+        val nr = remapJsonArrayLocalPaths(raw, pathMap)
+        if (nr == raw) return o
+        return buildJsonObject {
+            for ((k, v) in o) put(k, if (k == col) JsonPrimitive(nr) else v)
+        }
+    }
+
+    private fun remapTableRowsForExternalFiles(t: String, arr: JsonArray, pathMap: Map<String, String>): JsonArray {
+        if (pathMap.isEmpty()) return arr
+        return when (t) {
+            "attachments" -> JsonArray(arr.map { el ->
+                val o = el as? JsonObject ?: return@map el
+                val prim = o["localPath"] as? JsonPrimitive ?: return@map el
+                if (!prim.isString) return@map el
+                val mapped = pathMap[prim.content]
+                if (mapped != null && mapped != prim.content) {
+                    buildJsonObject {
+                        for ((k, v) in o) put(k, if (k == "localPath") JsonPrimitive(mapped) else v)
+                    }
+                } else o
+            })
+            "send_snapshots" -> JsonArray(arr.map { remapJsonTextColumn(it, "attachmentManifestJson", pathMap) })
+            "scheduled_tasks" -> JsonArray(arr.map { remapJsonTextColumn(it, "attachmentRefsJson", pathMap) })
+            "persistent_drafts" -> JsonArray(arr.map { remapJsonTextColumn(it, "stagedJson", pathMap) })
+            else -> arr
+        }
+    }
 }
+
