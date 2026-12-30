@@ -7,6 +7,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.example.dalyoko.AppContainer
 import com.example.dalyoko.data.DEEPSEEK_PROFILE_ID
 import com.example.dalyoko.data.local.*
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -22,6 +24,11 @@ class V87WaveFSeamGuardsTest {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
         val c = AppContainer(context, db)
         val cid = "c-n55-proj"
+        val realDir = File(context.cacheDir, "n55-real-${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+        val fA = File(realDir, "A.pdf").apply { writeBytes("REAL_BYTES_A_101".toByteArray(Charsets.UTF_8)) }
+        val fB = File(realDir, "B.pdf").apply { writeBytes("REAL_BYTES_B_202".toByteArray(Charsets.UTF_8)) }
+        val fC = File(realDir, "C.pdf").apply { writeBytes("REAL_BYTES_C_303".toByteArray(Charsets.UTF_8)) }
+        val expectedBytes = mapOf("A.pdf" to fA.readBytes(), "C.pdf" to fC.readBytes())
         try {
             c.recovered.await()
             db.conversationDao().insert(ConversationEntity(cid, "上下文投影会话", "m4", "deepseek-chat", 1L, 1L))
@@ -34,11 +41,11 @@ class V87WaveFSeamGuardsTest {
                     MessageEntity("m4", cid, "m3", MessageRoles.USER, "第四轮问题", createdAt = 5L, status = "COMPLETED"),
                 ),
             )
-            val attA = AttachmentEntity("attA", cid, "m0", "fa", "A.pdf", "application/pdf", 10L, null, createdAt = 1L)
-            val attB = AttachmentEntity("attB", cid, "m0", "fb", "B.pdf", "application/pdf", 10L, null, createdAt = 1L)
-            val attC = AttachmentEntity("attC", cid, "m0", "fc", "C.pdf", "application/pdf", 10L, null, createdAt = 1L)
+            // N65 fix: real localPath non-null and real files on disk (previously null made selectedFiles empty and test vacuous).
+            val attA = AttachmentEntity("attA", cid, "m0", "fa", "A.pdf", "application/pdf", fA.length(), fA.absolutePath, createdAt = 1L)
+            val attB = AttachmentEntity("attB", cid, "m0", "fb", "B.pdf", "application/pdf", fB.length(), fB.absolutePath, createdAt = 1L)
+            val attC = AttachmentEntity("attC", cid, "m0", "fc", "C.pdf", "application/pdf", fC.length(), fC.absolutePath, createdAt = 1L)
             db.attachmentDao().insertAll(listOf(attA, attB, attC))
-            // Context checkpoint rooted at m0 selecting ONLY attA and attC (attB excluded)
             db.contextCheckpointMetaDao().upsert(
                 ContextCheckpointMetaEntity(
                     id = "ckpt1", conversationId = cid, sourceLeafId = "m4", rootMessageId = "m0",
@@ -54,7 +61,6 @@ class V87WaveFSeamGuardsTest {
                 permissionMode = AgentPermissionMode.CHAT, providerProfileId = DEEPSEEK_PROFILE_ID,
             ).copy(historyLimit = 3, includeFiles = true)
             val snapBase = c.sendSnapshotManager.createFromPlan(plan0)
-            // Force snapshot manifest/historyLimit fields as frozen configuration
             val snap = snapBase.copy(historyLimit = 3, includeFiles = true, status = SendSnapshotStatuses.PREPARED)
             db.sendSnapshotDao().upsert(snap)
 
@@ -72,8 +78,15 @@ class V87WaveFSeamGuardsTest {
             assertEquals("includeFiles 必须与快照一致", snapPlan.includeFiles, execPlan.includeFiles)
             assertEquals("selectedAttachmentIds 必须一致（attB 不得混入）", snapPlan.selectedAttachmentIds, execPlan.selectedAttachmentIds)
             assertEquals("selected 消息 ID 序列必须一致", snapPlan.selected.map { it.content }, execPlan.selected.map { it.content })
-            assertEquals("最终 selectedFiles 集合必须与快照投影一致", snapPlan.selectedFiles.map { it.fileName }.toSet(), execPlan.selectedFiles.map { it.fileName }.toSet())
-            assertEquals("检查点排除的 B.pdf 绝不能进入执行附件", false, execPlan.selectedFiles.any { it.fileName == "B.pdf" })
+            assertEquals("N65 非空精确断言：快照投影附件必须恰为 A.pdf 与 C.pdf（空集必失败，消除 vacuous pass）", setOf("A.pdf", "C.pdf"), snapPlan.selectedFiles.map { it.fileName }.toSet())
+            assertEquals(2, snapPlan.selectedFiles.size)
+            assertEquals("N65 非空精确断言：执行计划附件必须恰为 A.pdf 与 C.pdf", setOf("A.pdf", "C.pdf"), execPlan.selectedFiles.map { it.fileName }.toSet())
+            assertEquals(2, execPlan.selectedFiles.size)
+            assertEquals(setOf("attA", "attC"), execPlan.selectedAttachmentIds)
+            for (f in execPlan.selectedFiles) {
+                val exp = expectedBytes[f.fileName] ?: error("意外的附件文件：${f.fileName}")
+                assertArrayEquals("附件字节内容必须与选中文件一致：${f.fileName}", exp, File(f.localPath!!).readBytes())
+            }
             assertEquals("持久任务执行计划预算池键必须固定为 task:scheduled:<id>", "task:scheduled:${task.id}", execPlan.budgetPoolKey)
             assertEquals("固定分支标记开启供 admitForExecution 使用", true, execPlan.fixedBranchAnchor)
             assertEquals("preserveBrowserLeaf 开启保护用户浏览位置", true, execPlan.preserveBrowserLeaf)
@@ -81,6 +94,7 @@ class V87WaveFSeamGuardsTest {
         } finally {
             runCatching { c.appScope.cancel() }
             db.close()
+            realDir.deleteRecursively()
         }
         Unit
     }

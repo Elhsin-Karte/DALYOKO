@@ -299,6 +299,28 @@ class TaskCoordinator(
                 )
             }
             val remoteScope = RemoteFileScopeRegistry(container.context)
+            val localShaById: Map<String, String> = if (initialDemo) emptyMap() else withContext(Dispatchers.IO) {
+                val m = HashMap<String, String>()
+                for (f in plan.selectedFiles) {
+                    val lp = f.localPath ?: continue
+                    val file = java.io.File(lp)
+                    if (!file.isFile) continue
+                    val digest = runCatching {
+                        val md = java.security.MessageDigest.getInstance("SHA-256")
+                        file.inputStream().use { ins ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = ins.read(buf)
+                                if (n < 0) break
+                                if (n > 0) md.update(buf, 0, n)
+                            }
+                        }
+                        md.digest().joinToString("") { b -> "%02x".format(b) }
+                    }.getOrNull()
+                    if (digest != null) m[f.id] = digest
+                }
+                m
+            }
             val uploadBudgetMeta = com.example.dalyoko.data.budget.AttemptMeta(
                 poolKey = attachmentPoolKey, runId = run, conversationId = id,
                 kind = com.example.dalyoko.data.budget.AttemptKinds.MAIN,
@@ -309,7 +331,8 @@ class TaskCoordinator(
                 plan.toRequestMessages(
                     canReuseRemoteFileId = { att ->
                         val r = att.remoteFileId
-                        !initialDemo && r != null && remoteScope.canReuse(r, profileId, key)
+                        val sha = localShaById[att.id]
+                        !initialDemo && r != null && sha != null && remoteScope.canReuse(r, profileId, key, sha)
                     },
                     upload = { attachment, file ->
                         if (initialDemo) {
@@ -319,7 +342,7 @@ class TaskCoordinator(
                             step(id, run, "UPLOAD", "上传文档", attachment.fileName)
                             container.deepSeekApi.uploadDocument(key, file, attachment.fileName).also { uploadedId ->
                                 db.attachmentDao().update(attachment.copy(remoteFileId = uploadedId))
-                                remoteScope.record(uploadedId, profileId, key)
+                                remoteScope.record(uploadedId, profileId, key, localShaById[attachment.id])
                             }
                         }
                     },

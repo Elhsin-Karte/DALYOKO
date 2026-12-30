@@ -1,5 +1,7 @@
 package com.example.dalyoko
 
+import com.example.dalyoko.harness.withCheckpointAttachmentSelection
+
 import android.content.Context
 import androidx.room.withTransaction
 import com.example.dalyoko.data.AnthropicApi
@@ -246,6 +248,22 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             ?: return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "任务所属会话已不存在，保留待核对状态",
             )
+        if (task.providerProfileId.isNotBlank() && activeProfile.value.id != task.providerProfileId) {
+            runCatching {
+                database.scheduledTaskDao().upsert(
+                    task.copy(
+                        state = com.example.dalyoko.data.local.ScheduleStates.PENDING_CONFIRM,
+                        reason = "任务等待期间激活服务商已切换（任务确认时 ${task.providerProfileId}，当前 ${activeProfile.value.id}），已暂停未执行；请切回原服务商或使用重新绑定后再确认",
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            task.snapshotId?.let { sid -> runCatching { sendSnapshotManager.markPaused(sid, "当前激活服务商已切换，任务暂停待重新确认") } }
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
+                reason = "当前激活服务商已切换（任务绑定 ${task.providerProfileId}，当前 ${activeProfile.value.id}），已暂停未发起模型请求；请核对后重绑或切回确认",
+            )
+        }
         val allRows = repository.getAllMessages(cid)
         val allFiles = database.attachmentDao().getByConversation(cid)
 
@@ -395,16 +413,18 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             ?: throw IllegalArgumentException("任务所属会话已不存在")
         val allRows = repository.getAllMessages(cid)
         val allFiles = database.attachmentDao().getByConversation(cid)
-        val targetBranchLeaf = task.branchLeafId ?: initialConv.currentLeafId
+        // N64: branchLeafId == null on a fixed-bound task means FIXED_ROOT (empty history at creation), never follow current leaf.
+        val targetBranchLeaf = task.branchLeafId
         val snapForExec = task.snapshotId?.let { sid -> database.sendSnapshotDao().get(sid) }
-        if (snapForExec != null) {
+        val plan = if (snapForExec != null) {
             // Unify execution projection with snapshot/rebind projection (historyLimit, includeFiles, checkpoint & trial context)
             val snapPlan = sendSnapshotManager.buildPlanForSnapshot(
                 snapForExec,
                 branchLeafOverride = targetBranchLeaf,
                 budgetPoolKeyOverride = "task:scheduled:${task.id}",
+                forceBranchLeafOverride = true,
             )
-            return snapPlan.copy(
+            snapPlan.copy(
                 toolWhitelist = whitelist,
                 preserveBrowserLeaf = true,
                 fixedBranchAnchor = true,
@@ -412,20 +432,26 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 expectedDemoMode = snapForExec.demoMode,
                 budgetPoolKey = "task:scheduled:${task.id}",
             )
+        } else {
+            val convForPlan = initialConv.copy(currentLeafId = targetBranchLeaf)
+            val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
+            val execModel = task.model.ifBlank { activeProfile.value.defaultModel }
+            val basePlan = com.example.dalyoko.harness.planTurn(
+                id = cid, conversation = convForPlan, all = allRows, attachments = allFiles,
+                text = task.draftText, drafts = chosenDrafts, model = execModel,
+                thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
+                permissionMode = mode, providerProfileId = task.providerProfileId,
+            )
+            basePlan.copy(
+                toolWhitelist = whitelist, preserveBrowserLeaf = true, fixedBranchAnchor = true,
+                budgetPoolKey = "task:scheduled:${task.id}",
+            ).withCheckpointAttachmentSelection(database)
         }
-        val convForPlan = initialConv.copy(currentLeafId = targetBranchLeaf)
-        val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
-        val execModel = task.model.ifBlank { activeProfile.value.defaultModel }
-        val basePlan = com.example.dalyoko.harness.planTurn(
-            id = cid, conversation = convForPlan, all = allRows, attachments = allFiles,
-            text = task.draftText, drafts = chosenDrafts, model = execModel,
-            thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
-            permissionMode = mode, providerProfileId = task.providerProfileId,
-        )
-        return basePlan.copy(
-            toolWhitelist = whitelist, preserveBrowserLeaf = true, fixedBranchAnchor = true,
-            budgetPoolKey = "task:scheduled:${task.id}",
-        )
+        val missingFiles = plan.selectedFiles.filter { a -> a.localPath.isNullOrBlank() || !java.io.File(a.localPath!!).isFile }
+        if (missingFiles.isNotEmpty()) {
+            throw IllegalArgumentException("附件缺失或已改变：${missingFiles.joinToString("、") { it.fileName }}（快照/检查点附件已不可用，已暂停执行且未发起模型请求）")
+        }
+        return plan
     }
 
     fun profileForIdOrNull(id: String): ProviderProfile? =

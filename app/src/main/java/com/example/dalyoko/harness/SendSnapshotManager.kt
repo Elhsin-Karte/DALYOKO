@@ -36,21 +36,24 @@ class SendSnapshotManager(private val container: AppContainer) {
             val policy = container.settingsStore.policySnapshot()
             val demo = container.settingsStore.demoModeEnabled.first()
             val baseUrl = normalizedBaseUrl(profile.baseUrl)
-            val stamps = plan.selectedFiles.map { it.toStamp() }
+            // N65: apply checkpoint attachment selection centrally on snapshot creation so checkpoint extras outside
+            // visible history are frozen into the manifest (idempotent for callers that already applied it).
+            val effectivePlan = plan.withCheckpointAttachmentSelection(db)
+            val stamps = effectivePlan.selectedFiles.map { it.toStamp() }
             val nowMs = now()
             val cfg = container.settingsStore.budgetConfigSnapshot()
             val budgetInputEstimate: Pair<Long, Long?> = runCatching {
-                val (msgs, specs) = buildReadOnlyRequestProjection(container, plan)
+                val (msgs, specs) = buildReadOnlyRequestProjection(container, effectivePlan)
                 val prev = container.budgetGate.previewEstimate(
-                    messages = msgs, tools = specs, model = plan.actualModel,
+                    messages = msgs, tools = specs, model = effectivePlan.actualModel,
                     providerProfileId = profile.id, host = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
                     providerType = profile.type.name, defaultMaxTokens = cfg.limits.maxOutputTokens,
-                    poolKey = plan.budgetPoolKey,
+                    poolKey = effectivePlan.budgetPoolKey,
                 )
                 (prev.estimate.upperInputTokens to prev.highCnyMicros)
-            }.getOrElse { estimateTokens(plan) to null }
+            }.getOrElse { estimateTokens(effectivePlan) to null }
             if (ensureBudgetPool) {
-                val poolKeyToFreeze = plan.budgetPoolKey ?: "task:user:${plan.user.id}"
+                val poolKeyToFreeze = effectivePlan.budgetPoolKey ?: "task:user:${effectivePlan.user.id}"
                 db.budgetDao().insertPoolIgnore(
                     com.example.dalyoko.data.local.BudgetPoolEntity(
                         poolKey = poolKeyToFreeze,
@@ -62,31 +65,31 @@ class SendSnapshotManager(private val container: AppContainer) {
             }
             val snap = SendSnapshotEntity(
                 id = newId(),
-                conversationId = plan.conversationId,
+                conversationId = effectivePlan.conversationId,
                 providerProfileId = profile.id,
                 providerLabel = profile.label,
                 baseUrl = baseUrl,
                 endpointHost = baseUrl.toHttpUrlOrNull()?.host.orEmpty(),
                 credentialVersion = container.apiKeyStore.credentialVersion(profile.id),
-                model = plan.preferredModel,
-                thinking = plan.thinking,
-                expectedLeaf = plan.expectedLeaf,
-                permissionMode = plan.permissionMode.storageKey,
-                taskMode = plan.taskMode,
+                model = effectivePlan.preferredModel,
+                thinking = effectivePlan.thinking,
+                expectedLeaf = effectivePlan.expectedLeaf,
+                permissionMode = effectivePlan.permissionMode.storageKey,
+                taskMode = effectivePlan.taskMode,
                 policyRevision = policy.revision,
                 attachmentManifestJson = encodeAttachmentStamps(stamps),
                 demoMode = demo,
-                draftText = plan.user.content,
+                draftText = effectivePlan.user.content,
                 status = status,
                 createdAt = nowMs,
                 updatedAt = nowMs,
                 previousRunId = null,
                 resultLeafId = null,
                 estimatedInputTokens = budgetInputEstimate.first,
-                editMessageId = plan.editMessageId,
-                retryMessageId = if (!plan.insertUser) plan.user.id else null,
-                historyLimit = plan.historyLimit,
-                includeFiles = plan.includeFiles,
+                editMessageId = effectivePlan.editMessageId,
+                retryMessageId = if (!effectivePlan.insertUser) effectivePlan.user.id else null,
+                historyLimit = effectivePlan.historyLimit,
+                includeFiles = effectivePlan.includeFiles,
                 budgetLimitMicros = cfg.limits.taskLimitMicros,
                 estimatedCostMicros = budgetInputEstimate.second,
             )
@@ -335,9 +338,9 @@ class SendSnapshotManager(private val container: AppContainer) {
         }
     }
 
-    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null, budgetPoolKeyOverride: String? = null): TurnPlan = withContext(Dispatchers.IO) {
+    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null, budgetPoolKeyOverride: String? = null, forceBranchLeafOverride: Boolean = false): TurnPlan = withContext(Dispatchers.IO) {
         container.recovered.await()
-        val chat = db.conversationDao().get(snap.conversationId)?.let { c0 -> if (branchLeafOverride != null) c0.copy(currentLeafId = branchLeafOverride) else c0 }
+        val chat = db.conversationDao().get(snap.conversationId)?.let { c0 -> if (branchLeafOverride != null || forceBranchLeafOverride) c0.copy(currentLeafId = branchLeafOverride) else c0 }
         val allRows = db.messageDao().getByConversation(snap.conversationId)
         val allFiles = db.attachmentDao().getByConversation(snap.conversationId)
         val stamps = decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)

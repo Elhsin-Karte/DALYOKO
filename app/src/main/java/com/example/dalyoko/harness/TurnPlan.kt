@@ -52,9 +52,12 @@ data class TurnPlan(
         val ids = selected.filter { it.role == MessageRoles.USER }.mapTo(hashSetOf()) { it.id }
         files.filter {
             !it.localPath.isNullOrEmpty() && (
-                it.messageId in ids ||
-                    (selectedAttachmentIds != null && it.id in selectedAttachmentIds && it.conversationId == conversationId)
-                )
+                if (selectedAttachmentIds != null) {
+                    (it.id in selectedAttachmentIds && it.conversationId == conversationId) || it.messageId == user.id
+                } else {
+                    it.messageId in ids
+                }
+            )
         }
     } else emptyList()
     val actualModel = if (providerProfileId == DEEPSEEK_PROFILE_ID && selectedFiles.any { it.isImage }) "deepseek-flash" else preferredModel

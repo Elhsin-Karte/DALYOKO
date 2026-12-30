@@ -1,5 +1,17 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 外部第五轮可靠性审查修复（Wave J：冻结执行上下文与测试可信度，N64 / N65 / N69 及第九节权限一致性）
+
+- **N64 空会话任务固定空根不吸收未来上下文**：`AppContainer.buildScheduledExecutionTurnPlan` 与 `executeScheduledTask` 对持久任务的 `branchLeafId == null` 统一解释为创建时绑定空根（`FIXED_ROOT` 语义），不再回退到执行时的 `conv.currentLeafId`；`buildPlanForSnapshot` 新增默认关闭参数 `forceBranchLeafOverride`（`true` 时即使 `branchLeafOverride == null` 也显式覆盖 `chat.currentLeafId = null`），`buildScheduledExecutionTurnPlan` 传 `forceBranchLeafOverride = true`，执行计划 `selected` 与模型请求不含后续新增消息/附件且新用户消息 `parentId` 为 null；普通 `buildPlanForSnapshot` 调用默认行为完全不变。
+- **N65 消除空断言测试与检查点附件漏选/混入**：
+  - 重写 `V87WaveFSeamGuardsTest`：三个附件全部写入真实磁盘文件、`localPath` 非空，断言快照投影与执行投影 `selectedFiles` 都精确等于 `setOf("A.pdf","C.pdf")` 且大小恰为 2、`selectedAttachmentIds == setOf("attA","attC")`、逐文件字节数组完全相等（在旧代码上实测拿到非空精确断言失败 `expected:<[A.pdf, C.pdf]> but was:<[]>`，证明若 `selectedFiles` 退化为空集测试必失败，消除 vacuous pass）。
+  - 生产端 `SendSnapshotManager.createFromPlan` 在生成附件清单前统一应用 `withCheckpointAttachmentSelection(db)`（幂等，已调过的入口结果不变），使检查点选中的旧消息附件即使不在当前可见历史窗口内也会冻结进快照 `attachmentManifestJson`，后续 `buildPlanForSnapshot` 的 `allowedAttachmentIds` 交集不再把它们滤掉。
+  - `TurnPlan.selectedFiles` 在存在显式检查点选择（`selectedAttachmentIds != null`）时以检查点选中 ID 决定历史消息附件（当前新提问的草稿附件仍保留），不再用 OR 把检查点明确排除的 B.pdf 因原消息仍在可见历史而混入（实测旧代码混入报 `expected:<[A.pdf, C.pdf]> but was:<[A.pdf, B.pdf, C.pdf]>`）。持久任务执行计划构造对 `selectedFiles` 本地文件做存在性核对，缺失时抛明确附件缺失原因，`executeScheduledTask` 捕获返回 `RESULT_UNKNOWN` 且不启动模型运行。
+- **N69 远程文件 ID 绑定内容哈希**：`RemoteFileScopeRegistry`（SharedPreferences 存储，不在 Room 内）`record`/`canReuse` 增加可选 `contentSha256`（旧签名默认参数兼容）；存储值改为 `scopeTag|contentSha256`。`TaskCoordinator` 在复用判定前在 `Dispatchers.IO` 对 `plan.selectedFiles` 流式计算本地文件 SHA-256 缓存，只有 scope 与内容哈希都一致才 `canReuse`，重新上传后以新内容哈希记录。实测旧代码 `FIRST`（5 字节）改 `OTHER`（5 字节）后第二轮直接复用旧 `file_remote_1` 只上传 1 次（RED `expected:<2> but was:<1>`），修复后等长异内容触发重新上传 2 次且请求使用新 `file_remote_2`。
+- **第九节持久任务权限模式单次冻结 + T19/T20**：`enqueueCurrentDraftToPersistentSchedule` 开始时单次捕获 `capturedMode`（与 `modeStorageKey` 同源）、`thinkingForTask`、服务商与 `policyRev0`，快照与任务行一律用同一 `capturedMode`；复制附件后若在事务内检测到权限模式、激活服务商或策略 revision 变化，快照落 `PAUSED`（写明冻结与暂停原因）且任务保持 `PENDING_CONFIRM`。`executeScheduledTask` 在任务等待期间检测到当前激活服务商 `activeProfile.id` 与任务绑定 `providerProfileId` 不一致时，将任务保持 `PENDING_CONFIRM`、快照暂停并返回 `RESULT_UNKNOWN`（未发起任何模型请求，需用户切回或使用重新绑定后再确认）。
+- **Room v11 与依赖硬约束**：`BranchBindingMode` 语义由任务绑定值与 `forceBranchLeafOverride`（默认参数）实现，未给 `scheduled_tasks` 或 `send_snapshots` 加 `bindingMode`/`sourceDraftId` 列；`RemoteFileScopeRegistry` 用 SharedPreferences 不加表。RED：`V87WaveFSeamGuardsTest`（重写后 1/1 断言失败）与 `V87WaveJFrozenContextRedTest`（4 项中 N64、N65 CTX-01/02、N69 共 3 项业务断言失败；CTX-04 项在基线已被前置拦截通过，保留作回归守卫如实记录），首轮 `r5-wJ-red` 因测试源 N69 `finally` 中 `c`/`container` 变量名笔误编译失败（未运行测试，生产未改），`r5-wJ-red2` 干净执行。
+
+
 ## 8.6.2 外部第五轮可靠性审查修复（Wave I：失败草稿与发送队列一致性，N60 / N61 / N62 / N63）
 
 - **N60 失败重试附件保护与环境冻结**：`retryFailedDraft` 在重试前用 `deserializeStagedDetailed` 检查 `corrupt` / `missingNames` / 实际磁盘文件存在性；任一附件缺失或清单损坏时拒绝静默丢附件重试、保留原失败草稿并给出明确提示（不建快照、不写队列）。`ChatScreen` 失败卡片显示缺失项数警示并提供「恢复草稿」「重试入队」「确认仅发可读项」（仅在有缺失且有可读项时显示）「删除」入口；`retryFailedDraftAllowMissing` 供用户明确确认后仅发送可读副本。重试与普通入队统一走 `copyForQueue` 复制附件到 `queued-drafts/<批次>`，复制后核对服务商/baseUrl/权限模式/凭据/策略版本未变化（变化则清理未入队暂存并保留草稿提示重确认）。重试入队快照默认 `PAUSED`（附原因说明），不再未经二次确认自动发出；补全复制后清理原缓存队列附件仍可读。

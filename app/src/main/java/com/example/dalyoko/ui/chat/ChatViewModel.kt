@@ -42,6 +42,7 @@ private const val MAX_EDITOR_SUMMARY_SEGMENTS = 16
 private const val LEGACY_NEW_DRAFT_KEY = "__new_chat_draft__"
 
 internal var afterRetryCopyHookForTest: (suspend () -> Unit)? = null
+internal var afterScheduledDraftCopyHookForTest: (suspend () -> Unit)? = null
 
 class ChatViewModel(
     private val container: AppContainer,
@@ -2078,12 +2079,15 @@ class ChatViewModel(
         val files = staged.value
         if (text.isBlank() && files.isEmpty()) { localError.value = "草稿为空，无法加入持久队列"; return }
         val batchId = UUID.randomUUID().toString()
-        val modeStorageKey = permissionMode.value.storageKey
+        val capturedMode = permissionMode.value
+        val modeStorageKey = capturedMode.storageKey
+        val thinkingForTask = thinking.value
         val profileId = activeProfile.value.id
         val modelForTask = conversation.value?.modelId?.takeIf { it.isNotBlank() } ?: defaultModel.value
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
+                    val policyRev0 = container.settingsStore.policySnapshot().revision
                     val root = File(container.context.filesDir, "scheduled-drafts").canonicalFile
                     val batchDir = File(root, batchId).canonicalFile
                     require(batchDir.parentFile == root) { "持久任务附件目录无效" }
@@ -2110,8 +2114,13 @@ class ChatViewModel(
                             )
                         }
                     }.toString()
-                    val modeEnum = permissionMode.value
+                    afterScheduledDraftCopyHookForTest?.invoke()
+                    // T19 / Section 9: use the single immutable captured permissionMode everywhere; never re-read modeEnum later.
+                    val modeEnum = capturedMode
                     container.database.withTransaction {
+                        val envChanged = permissionMode.value != capturedMode ||
+                            activeProfile.value.id != profileId ||
+                            container.settingsStore.policySnapshot().revision != policyRev0
                         val existingChat = container.database.conversationDao().get(id)
                         val taskNowMs = System.currentTimeMillis()
                         val convForTask = existingChat ?: com.example.dalyoko.data.local.ConversationEntity(
@@ -2127,10 +2136,19 @@ class ChatViewModel(
                             all = container.database.messageDao().getByConversation(id),
                             attachments = container.database.attachmentDao().getByConversation(id),
                             text = text, drafts = durableAtts, model = modelForTask,
-                            thinking = thinking.value, taskMode = modeEnum != AgentPermissionMode.CHAT,
+                            thinking = thinkingForTask, taskMode = modeEnum != AgentPermissionMode.CHAT,
                             permissionMode = modeEnum, providerProfileId = profileId,
                         ).copy(budgetPoolKey = "task:scheduled:draft-$batchId")
-                        val snap = snapshotManager.createFromPlan(baseTurnPlan, ensureBudgetPool = false)
+                        val snapCreated = snapshotManager.createFromPlan(
+                            baseTurnPlan,
+                            status = if (envChanged) SendSnapshotStatuses.PAUSED else SendSnapshotStatuses.PREPARED,
+                            ensureBudgetPool = false,
+                        )
+                        val snap = if (envChanged) {
+                            snapCreated.copy(pauseReason = "创建持久任务期间权限或服务商环境变化：已按确认时权限冻结并暂停快照，任务保持待确认需核对后手动执行").also {
+                                container.database.sendSnapshotDao().upsert(it)
+                            }
+                        } else snapCreated
                         val entity = container.persistentTaskScheduler.enqueue(
                             conversationId = id, draftText = text,
                             title = text.take(24).ifBlank { "附件任务" },
