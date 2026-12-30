@@ -6,6 +6,7 @@ import androidx.room.withTransaction
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.local.isConversationMarkedDeletedForDrafts
 import com.example.dalyoko.data.ProviderProfile
 import com.example.dalyoko.data.budget.BudgetExceededException
 import com.example.dalyoko.data.budget.CostEstimatePreview
@@ -124,10 +125,14 @@ class ChatViewModel(
         val demoMode: Boolean,
     )
     val localError = MutableStateFlow<String?>(null)
-    val draft = MutableStateFlow("")
-    val staged = MutableStateFlow<List<AttachmentEntity>>(emptyList())
+    private val composerRevision = java.util.concurrent.atomic.AtomicLong(0L)
+    private fun bumpComposerRevision() { composerRevision.incrementAndGet() }
+    val draft: MutableStateFlow<String> = ComposerTrackedStateFlow(MutableStateFlow(""), ::bumpComposerRevision)
+    val staged: MutableStateFlow<List<AttachmentEntity>> = ComposerTrackedStateFlow(MutableStateFlow(emptyList()), ::bumpComposerRevision)
     data class FailedEnqueueDraft(val text: String, val attachments: List<AttachmentEntity>)
+    data class FailedDraftItem(val key: String, val text: String, val attachments: List<AttachmentEntity>, val updatedAt: Long)
     val failedDraft = MutableStateFlow<FailedEnqueueDraft?>(null)
+    val failedDrafts = MutableStateFlow<List<FailedDraftItem>>(emptyList())
     val hasKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id) || demoMode.value)
     val hasRealApiKey = MutableStateFlow(container.apiKeyStore.hasKey(activeProfile.value.id))
     val canSend: StateFlow<Boolean> get() = hasKey
@@ -305,6 +310,7 @@ class ChatViewModel(
                 }
             }
         }
+        val revBeforeDraftLoad = composerRevision.get()
         viewModelScope.launch {
             try {
                 val keyToLoad = currentDraftKey
@@ -328,32 +334,47 @@ class ChatViewModel(
                     }
                 } else null
                 if (resolved != null) {
-                    // Non-suspending consecutive assignments on Main: combine never observes a half-restored pair.
-                    if (draft.value.isBlank() && resolved.first.isNotBlank()) draft.value = resolved.first
-                    val stagedRestore = resolved.second
-                    if (staged.value.isEmpty() && stagedRestore.available.isNotEmpty()) staged.value = stagedRestore.available
-                    // Bug 31: never silently drop missing staged attachments — surface explicit warning before sending.
-                    if (stagedRestore.corrupt || stagedRestore.missingNames.isNotEmpty()) {
-                        val totalStaged = stagedRestore.available.size + stagedRestore.missingNames.size
-                        localError.value = if (stagedRestore.corrupt) {
-                            "暂存草稿附件清单数据损坏，原附件未能完整恢复，请重新添加后再发送（草稿文本已恢复）。"
-                        } else {
-                            "草稿附件已恢复 ${stagedRestore.available.size}/${totalStaged} 个，${stagedRestore.missingNames.size} 个无法读取（${stagedRestore.missingNames.take(4).joinToString("、") { it.take(40) }}），请重新添加或确认移除后再发送。"
+                    if (composerRevision.get() == revBeforeDraftLoad) {
+                        if (draft.value.isBlank() && resolved.first.isNotBlank()) draft.value = resolved.first
+                        val stagedRestore = resolved.second
+                        if (staged.value.isEmpty() && stagedRestore.available.isNotEmpty()) staged.value = stagedRestore.available
+                        if (stagedRestore.corrupt || stagedRestore.missingNames.isNotEmpty()) {
+                            val totalStaged = stagedRestore.available.size + stagedRestore.missingNames.size
+                            localError.value = if (stagedRestore.corrupt) {
+                                "暂存草稿附件清单数据损坏，原附件未能完整恢复，请重新添加后再发送（草稿文本已恢复）。"
+                            } else {
+                                "草稿附件已恢复 ${stagedRestore.available.size}/${totalStaged} 个，${stagedRestore.missingNames.size} 个无法读取（${stagedRestore.missingNames.take(4).joinToString("、") { it.take(40) }}），请重新添加或确认移除后再发送。"
+                            }
                         }
+                    } else {
+                        // User edited composer during async load: never mix partial text/attachments; keep loaded draft recoverable
+                        container.appScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                persistFailedDraftRecordInDb(resolved.first, resolved.second.available)
+                                refreshFailedDraftsNow()
+                            }
+                        }
+                        localError.value = "暂存草稿加载完成时检测到输入框已被修改，未自动覆盖或混搭当前输入；原草稿已单独保存在未入队草稿列表中供手动恢复或重试。"
                     }
                 }
             } finally {
                 draftRestoreDone.value = true
             }
         }
+        viewModelScope.launch(Dispatchers.IO) { refreshFailedDraftsNow() }
         viewModelScope.launch {
             draftRestoreDone.first { it }
             @OptIn(kotlinx.coroutines.FlowPreview::class)
             combine(draft, staged) { d, st -> d to st }.debounce(250).collect { (d, st) ->
-                if (deleted) return@collect
+                if (deleted || isConversationMarkedDeletedForDrafts(id)) return@collect
                 draftSaveMutex.withLock {
+                    if (deleted || isConversationMarkedDeletedForDrafts(id)) return@withLock
                     val key = currentDraftKey
-                    withContext(Dispatchers.IO) { runCatching { draftStore.save(key, d, st, null) } }
+                    withContext(Dispatchers.IO) {
+                        if (!deleted && !isConversationMarkedDeletedForDrafts(id)) {
+                            runCatching { draftStore.save(key, d, st, null) }
+                        }
+                    }
                 }
             }
         }
@@ -393,7 +414,9 @@ class ChatViewModel(
                 val d = draft.value
                 val st = staged.value
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    runCatching { draftStore.save(key, d, st, null) }
+                    if (!deleted && !isConversationMarkedDeletedForDrafts(id)) {
+                        runCatching { draftStore.save(key, d, st, null) }
+                    }
                 }
             }
         }
@@ -914,37 +937,177 @@ class ChatViewModel(
 
     private val enqueueMutex = Mutex()
 
-    private fun preserveFailedEnqueueSync(text: String, files: List<AttachmentEntity>, causeMessage: String) {
-        val key = currentDraftKey
-        if (draft.value.isBlank() && staged.value.isEmpty()) {
-            draft.value = text
-            staged.value = files
-            failedDraft.value = null
-            container.appScope.launch(Dispatchers.IO) {
-                runCatching {
-                    draftStore.save(key, text, files, null)
-                    draftStore.clear("$key#failed_enqueue")
-                }
+    private fun isFailedDraftKeyForConversation(k: String): Boolean =
+        k == "$id#failed_enqueue" || k.startsWith("$id#failed_enqueue:") ||
+            k == "new:$id#failed_enqueue" || k.startsWith("new:$id#failed_enqueue:")
+
+    private suspend fun loadFailedDraftItemsFromDb(): List<FailedDraftItem> {
+        val all = runCatching { container.database.persistentDraftDao().getAll() }.getOrDefault(emptyList())
+        return all.filter { isFailedDraftKeyForConversation(it.conversationId) }
+            .sortedByDescending { it.updatedAt }
+            .map { row ->
+                val det = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson)
+                FailedDraftItem(row.conversationId, row.text, det.available, row.updatedAt)
             }
-        } else {
-            failedDraft.value = FailedEnqueueDraft(text, files)
-            container.appScope.launch(Dispatchers.IO) {
-                runCatching { draftStore.save("$key#failed_enqueue", text, files, null) }
+    }
+
+    private suspend fun refreshFailedDraftsNow() {
+        val items = loadFailedDraftItemsFromDb()
+        failedDrafts.value = items
+        failedDraft.value = items.firstOrNull()?.let { FailedEnqueueDraft(it.text, it.attachments) }
+    }
+
+    fun refreshFailedDrafts() {
+        viewModelScope.launch(Dispatchers.IO) { runCatching { refreshFailedDraftsNow() } }
+    }
+
+    private suspend fun persistFailedDraftRecordInDb(text: String, files: List<AttachmentEntity>): String? {
+        if (deleted || isConversationMarkedDeletedForDrafts(id)) return null
+        if (text.isBlank() && files.isEmpty()) return null
+        val key = currentDraftKey
+        val candidates = ArrayList<String>()
+        candidates.add("$key#failed_enqueue")
+        repeat(20) { candidates.add("$key#failed_enqueue:${UUID.randomUUID()}") }
+        for (candidate in candidates) {
+            val inserted = runCatching {
+                container.database.withTransaction {
+                    if (deleted || isConversationMarkedDeletedForDrafts(id)) return@withTransaction false
+                    if (draftStore.load(candidate) == null) {
+                        draftStore.save(candidate, text, files, null)
+                        true
+                    } else false
+                }
+            }.getOrDefault(false)
+            if (inserted) return candidate
+        }
+        return null
+    }
+
+    private fun findCommittedQueueSnapshotId(dirId: String): String? {
+        return container.database.query(
+            "SELECT id FROM send_snapshots WHERE conversationId = ? AND attachmentManifestJson LIKE ? LIMIT 1",
+            arrayOf(id, "%$dirId%"),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }
+
+    private fun handleFailedEnqueueOutcome(
+        dirId: String,
+        text: String,
+        files: List<AttachmentEntity>,
+        submitRev: Long,
+        causeMessage: String,
+    ) {
+        container.appScope.launch(Dispatchers.IO) {
+            val committed: Boolean? = runCatching { findCommittedQueueSnapshotId(dirId) != null }.getOrNull()
+            if (committed == true) {
+                // Snapshot is already persisted for this queue batch: keep files, never duplicate into composer/failed list
+                return@launch
+            }
+            if (committed == false) {
+                // Confirmed no persisted snapshot references this staging dir: safe to remove temporary copy
+                runCatching { deleteQueueDir(dirId) }
+            }
+            val savedKey = runCatching { persistFailedDraftRecordInDb(text, files) }.getOrNull()
+            val refreshedItems = loadFailedDraftItemsFromDb()
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                if (savedKey != null && composerRevision.get() == submitRev && !deleted) {
+                    draft.value = text
+                    staged.value = files
+                }
+                failedDrafts.value = refreshedItems
+                failedDraft.value = refreshedItems.firstOrNull()?.let { FailedEnqueueDraft(it.text, it.attachments) }
+                localError.value = causeMessage.take(240)
             }
         }
-        localError.value = causeMessage.take(240)
+    }
+
+    fun restoreFailedDraft(key: String) {
+        if (!isFailedDraftKeyForConversation(key)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (draft.value.isNotBlank() || staged.value.isNotEmpty()) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    localError.value = "当前输入框已有新内容，未覆盖原输入；可直接点击「重试入队」将该条失败草稿加入队列，或先清空输入框后再恢复"
+                }
+                return@launch
+            }
+            val row = runCatching { draftStore.load(key) }.getOrNull() ?: return@launch
+            val det = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson)
+            runCatching { draftStore.clear(key) }
+            val items = loadFailedDraftItemsFromDb()
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                if (draft.value.isBlank() && staged.value.isEmpty()) {
+                    draft.value = row.text
+                    staged.value = det.available
+                }
+                failedDrafts.value = items
+                failedDraft.value = items.firstOrNull()?.let { FailedEnqueueDraft(it.text, it.attachments) }
+                localError.value = if (det.corrupt || det.missingNames.isNotEmpty()) {
+                    "失败草稿正文已恢复，但有 ${det.missingNames.size} 个原附件已无法读取，请核对后再发送"
+                } else "已恢复失败草稿到输入框"
+            }
+        }
     }
 
     fun restoreFailedDraftToComposer() {
-        if (draft.value.isNotBlank() || staged.value.isNotEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val key = currentDraftKey
-            val row = runCatching { draftStore.load("$key#failed_enqueue") }.getOrNull() ?: return@launch
-            if (draft.value.isBlank() && staged.value.isEmpty()) {
-                draft.value = row.text
-                staged.value = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson).available
-                failedDraft.value = null
-                runCatching { draftStore.clear("$key#failed_enqueue") }
+            val items = loadFailedDraftItemsFromDb()
+            val first = items.firstOrNull() ?: return@launch
+            restoreFailedDraft(first.key)
+        }
+    }
+
+    fun deleteFailedDraft(key: String) {
+        if (!isFailedDraftKeyForConversation(key)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { draftStore.clear(key) }
+            runCatching { refreshFailedDraftsNow() }
+        }
+    }
+
+    fun retryFailedDraft(key: String) {
+        if (!isFailedDraftKeyForConversation(key)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val row = runCatching { draftStore.load(key) }.getOrNull() ?: return@launch
+            val det = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson)
+            val usableFiles = det.available.filter { a -> a.localPath?.let { File(it).isFile } == true }
+            if (row.text.isBlank() && usableFiles.isEmpty()) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) { localError.value = "原失败草稿正文与附件均不可读，无法重试入队（草稿仍保留）" }
+                return@launch
+            }
+            try {
+                val profileId = activeProfile.value.id
+                val model = conversation.value?.modelId?.takeIf { it.isNotBlank() }
+                    ?: defaultModel.value.takeIf { it.isNotBlank() } ?: activeProfile.value.defaultModel
+                val leaf = repo.getConversation(id)?.currentLeafId
+                val snap = snapshotManager.createQueuedSnapshot(
+                    conversationId = id,
+                    draftText = row.text,
+                    draftAttachments = usableFiles,
+                    model = model,
+                    thinking = thinking.value,
+                    permissionMode = permissionMode.value,
+                    profileId = profileId,
+                    previousRunId = null,
+                    expectedLeaf = leaf,
+                )
+                val qRow = container.database.queuedSendDao().getBySnapshot(snap.id)
+                if (qRow != null) {
+                    draftStore.clear(key)
+                    val items = loadFailedDraftItemsFromDb()
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        failedDrafts.value = items
+                        failedDraft.value = items.firstOrNull()?.let { FailedEnqueueDraft(it.text, it.attachments) }
+                        localError.value = "已重新加入发送队列（按队列规则确认后发送）"
+                    }
+                } else {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { localError.value = "重试入队未生成队列记录，失败草稿仍保留" }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    localError.value = "重试入队失败，失败草稿仍完整保留：${e.message?.take(140) ?: "未知错误"}"
+                }
             }
         }
     }
@@ -962,12 +1125,11 @@ class ChatViewModel(
         val mode = permissionMode.value
         draft.value = ""
         staged.value = emptyList()
-        // UNDISPATCHED + FIFO enqueueMutex: coroutines enter and acquire lock synchronously in exact click order,
-        // so attachment copy completion timing never reorders queued positions (A04 + C01 chain order).
+        val submitRev = composerRevision.get()
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            enqueueMutex.withLock {
-                data class CapturedEnv(val cred: String, val demo: Boolean, val rev: Long, val prevRun: String?, val leaf: String?)
-                try {
+            try {
+                enqueueMutex.withLock {
+                    data class CapturedEnv(val cred: String, val demo: Boolean, val rev: Long, val prevRun: String?, val leaf: String?)
                     val before = withContext(Dispatchers.IO) {
                         container.recovered.await()
                         val cred = container.apiKeyStore.credentialVersion(capturedProfileId)
@@ -1011,15 +1173,12 @@ class ChatViewModel(
                         )
                         if (!changed && !coordinator.busy(id)) triggerDrain()
                     }
-                } catch (cancel: CancellationException) {
-                    deleteQueueDir(dirId)
-                    preserveFailedEnqueueSync(text, files, "加入队列已取消，原草稿已保留")
-                    throw cancel
-                } catch (e: Exception) {
-                    deleteQueueDir(dirId)
-                    val msg = e.message?.take(180) ?: "加入队列失败"
-                    preserveFailedEnqueueSync(text, files, msg)
                 }
+            } catch (cancel: CancellationException) {
+                handleFailedEnqueueOutcome(dirId, text, files, submitRev, "加入队列已取消，原草稿已保留")
+                throw cancel
+            } catch (e: Exception) {
+                handleFailedEnqueueOutcome(dirId, text, files, submitRev, e.message?.take(180) ?: "加入队列失败")
             }
         }
     }
@@ -1915,4 +2074,16 @@ class ChatViewModel(
             override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatViewModel(container, id, fresh) as T
         }
     }
+}
+
+private class ComposerTrackedStateFlow<T>(
+    private val backing: MutableStateFlow<T>,
+    private val onSet: () -> Unit,
+) : MutableStateFlow<T> by backing {
+    override var value: T
+        get() = backing.value
+        set(v) {
+            onSet()
+            backing.value = v
+        }
 }

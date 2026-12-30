@@ -1,5 +1,16 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 外部第四轮可靠性审查 N36–N57 修复（Wave E：草稿与排队取消一致性）
+
+- **N43 多条独立失败草稿互不覆盖**：每次入队失败都持久化为独立记录——首个空位用 `"$key#failed_enqueue"`（兼容既有读取契约），其后每次用 `"$key#failed_enqueue:<uuid>"` 新键；在 `database.withTransaction` 内「先查存在再写」原子占坑，任何新失败都**绝不覆盖或清空**已有失败草稿（未动输入框回填恢复也不再清除失败键）。实测旧代码交替「留白/输入新文」连续 10 次入队失败只留 1 行（RED `expected:<10> but was:<1>`），修复后 10 行齐全且 10 段正文全部独立存在。
+- **N42 聊天页失败草稿恢复入口**：`ChatViewModel` 提供 `failedDrafts` 列表状态与 `refreshFailedDrafts()`、`restoreFailedDraft(key)`、`retryFailedDraft(key)`、`deleteFailedDraft(key)`（`restoreFailedDraftToComposer()` 保留兼容）；`ChatScreen` 输入框上方新增「未入队草稿」卡片，含内容预览、「查看内容/收起」「恢复草稿」「重试入队」「删除」。规则：输入框非空时恢复拒绝直接覆盖并提示可单独重试；重试入队只有快照和队列记录真实写入成功后才删除该失败键，重试失败原记录完整保留。`V87WaveEUiRedTest` 真实渲染 `ChatScreen` RED（旧界面无「恢复草稿」按钮）→ GREEN（点击后正文进输入框、失败记录清除、卡片消失）。
+- **N44 删会话清干净失败草稿并防异步复活**：`HarnessRepository.deleteConversation` 删除 `persistent_drafts` 同时覆盖 `conversationId`、`new:$conversationId` 及两者的 `#failed_enqueue%` 前缀键，候选清理附件也纳入被删失败草稿的 `stagedJson` 路径；并在仓库层维护进程级删除墓碑集合。`ChatViewModel` 自动保存草稿、`flushDraftToDisk` 与失败草稿异步落盘全部在写库前/事务内检查墓碑与 `deleted` 标志，删除会话后迟到的异步保存绝不会把草稿写回数据库（隐私不残留）。
+- **N45 异步草稿加载按编辑版本整体判断**：新增输入框编辑版本号 `composerRevision`（`draft`/`staged` 的 `value` 赋值即递增——用户输入后又删空也算编辑）；启动异步加载前记版本，加载回来时版本未变才整体恢复正文与附件，版本已变则**完全不改动当前输入框**，把读到的旧草稿作为独立记录放入未入队草稿列表并提示手动恢复。实测用 DAO 门闩阻塞加载期间输入新正文（旧代码混入旧附件 RED）与「输入再删空」（旧代码回填旧正文 RED），修复后均不混入、不覆盖。
+- **N49 等互斥锁期间取消也保留草稿**：`enqueueDraft` 的 `try/catch` 移到 `enqueueMutex.withLock` **外层**，等待锁阶段被取消同样进入统一保留处理。测试用反射持有 `enqueueMutex` 让 A、B 两协程都卡在锁入口后取消 `viewModelScope`：旧代码 A、B 正文与草稿双双消失（RED），修复后 A、B 各自可恢复。
+- **N50 队列事务提交后取消不误删附件、不重复回填**：`handleFailedEnqueueOutcome` 在应用级作用域先查库确认该批次（`send_snapshots` 引用 `queued-drafts/<dirId>` 路径）是否已持久化——已提交则**保留队列附件文件且不重复写失败草稿/不重复回填输入框**；确认未提交才删除临时暂存目录并保存独立失败草稿；查询失败（未知态）保守保留文件不删。composer 恢复先于 `localError` 赋值完成（保证未动输入框时观察到 `localError` 即已恢复，兼容 Wave A 断言）。用 `afterCreateQueuedSnapshotCommitHookForTest` 精确在事务提交后注入 `viewModelScope.cancel()` 验证队列附件原文件仍在、无重复失败记录（钩子测试轨，测试后 hook 清空）。
+- **Room v11**：全部复用 `persistent_drafts` 现有表列（字符串主键存草稿键）与 `withTransaction`/`@Query` 查询，未加表/列/索引，实体与 `AppDatabase.kt`、`build.gradle.kts` 零改动，零新增 Gradle 依赖。TDD 证据：`phaseB-wE-red2`（6/6 业务断言失败、0 崩溃）→ `phaseB-wE-green`（16 设备类 93 项 + 2 JVM 类 7 项 `--expect-pass` 首轮一次全过，含 3 项 N50/动作/墓碑守卫 seam 测试）。
+
+
 ## 8.6.2 外部第四轮可靠性审查 N36–N57 修复（Wave D：迁移备份与文件引用）
 
 - **N36 主线程 I/O 风险**：`writeFileToUriShaVerified` 整体放入 `withContext(Dispatchers.IO)`（含 `openOutput`/`openInput` 流打开），复制源文件流式写出时同步计算源 SHA-256（省去一轮完整源文件预读，读取量由 3 次降为 2 次）；导出 UI 分阶段显示「正在生成…」与「正在写入并回读校验…」。实测未改代码时 `Dispatchers.Main` 调用触发 13 次主线程文件 I/O（RED），修复后 0 次并开启 `StrictMode` 复核通过。

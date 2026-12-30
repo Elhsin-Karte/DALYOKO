@@ -129,6 +129,7 @@ class HarnessRepository(private val database: AppDatabase) {
      *   and orphaned staged queue/schedule files), never touching workspace files or files still referenced elsewhere.
      */
     suspend fun deleteConversation(conversationId: String) {
+        markConversationDeletedForDrafts(conversationId)
         val extraStagedPaths = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val snapManifestsBefore = runCatching {
                 database.query("SELECT attachmentManifestJson FROM send_snapshots WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
@@ -142,8 +143,8 @@ class HarnessRepository(private val database: AppDatabase) {
             }.getOrDefault(emptyList())
             val draftStagedBefore = runCatching {
                 database.query(
-                    "SELECT stagedJson FROM persistent_drafts WHERE conversationId IN (?, ?)",
-                    arrayOf(conversationId, "new:$conversationId"),
+                    "SELECT stagedJson FROM persistent_drafts WHERE conversationId IN (?, ?) OR conversationId LIKE ? OR conversationId LIKE ?",
+                    arrayOf(conversationId, "new:$conversationId", "$conversationId#failed_enqueue%", "new:$conversationId#failed_enqueue%"),
                 ).use { cur -> buildList { while (cur.moveToNext()) add(cur.getString(0)) } }
             }.getOrDefault(emptyList())
             val paths = mutableSetOf<String>()
@@ -176,7 +177,10 @@ class HarnessRepository(private val database: AppDatabase) {
             wdb.execSQL("DELETE FROM context_pins WHERE conversationId = ?", arrayOf<Any?>(conversationId))
             wdb.execSQL("DELETE FROM context_references WHERE conversationId = ?", arrayOf<Any?>(conversationId))
             wdb.execSQL("DELETE FROM context_checkpoints WHERE conversationId = ?", arrayOf<Any?>(conversationId))
-            wdb.execSQL("DELETE FROM persistent_drafts WHERE conversationId IN (?, ?)", arrayOf<Any?>(conversationId, "new:$conversationId"))
+            wdb.execSQL(
+                "DELETE FROM persistent_drafts WHERE conversationId IN (?, ?) OR conversationId LIKE ? OR conversationId LIKE ?",
+                arrayOf<Any?>(conversationId, "new:$conversationId", "$conversationId#failed_enqueue%", "new:$conversationId#failed_enqueue%"),
+            )
             wdb.execSQL("DELETE FROM scheduled_tasks WHERE conversationId = ?", arrayOf<Any?>(conversationId))
             wdb.execSQL("UPDATE usage_ledger_entries SET conversationId = NULL WHERE conversationId = ?", arrayOf<Any?>(conversationId))
             conversationDao.delete(conversationId)
@@ -299,3 +303,12 @@ internal fun reconstructPath(
     }
     return path.asReversed()
 }
+
+private val conversationDraftDeletionTombstones: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+internal fun markConversationDeletedForDrafts(conversationId: String) {
+    conversationDraftDeletionTombstones.add(conversationId)
+}
+
+internal fun isConversationMarkedDeletedForDrafts(conversationId: String): Boolean =
+    conversationDraftDeletionTombstones.contains(conversationId)

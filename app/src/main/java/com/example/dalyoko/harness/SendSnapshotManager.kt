@@ -26,6 +26,7 @@ object SendSnapshotStatuses {
 data class AdmitResult(val ok: Boolean, val reason: String? = null)
 
 class SendSnapshotManager(private val container: AppContainer) {
+    internal var afterCreateQueuedSnapshotCommitHookForTest: (suspend () -> Unit)? = null
     private val db get() = container.database
 
     suspend fun createFromPlan(plan: TurnPlan, status: String = SendSnapshotStatuses.PREPARED): SendSnapshotEntity =
@@ -171,6 +172,7 @@ class SendSnapshotManager(private val container: AppContainer) {
                 QueuedSendEntity(snap.id, snap.id, conversationId, position, nowMs, nowMs),
             )
         }
+        afterCreateQueuedSnapshotCommitHookForTest?.invoke()
         snap
     }
 

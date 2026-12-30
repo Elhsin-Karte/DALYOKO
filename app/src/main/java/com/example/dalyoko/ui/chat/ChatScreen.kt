@@ -53,6 +53,7 @@ fun ChatScreen(
     val approvals by vm.approvals.collectAsStateWithLifecycle()
     val key by vm.hasKey.collectAsStateWithLifecycle()
     val draft by vm.draft.collectAsStateWithLifecycle()
+    val failedDraftList by vm.failedDrafts.collectAsStateWithLifecycle()
     val task by vm.task.collectAsStateWithLifecycle()
     val taskMode by vm.taskMode.collectAsStateWithLifecycle()
     val loading by vm.busy.collectAsStateWithLifecycle()
@@ -534,6 +535,44 @@ fun ChatScreen(
                         color = if (vs.status == RunAcceptanceStatuses.VERIFIED_ALL) com.example.dalyoko.ui.statusSuccessColor() else MaterialTheme.colorScheme.primary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+            if (failedDraftList.isNotEmpty()) {
+                Surface(
+                    Modifier.padding(horizontal = 12.dp, vertical = 2.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp), tonalElevation = 1.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "有 ${failedDraftList.size} 条消息入队失败或未能恢复已单独保存（不会自动发送）",
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+                        )
+                        failedDraftList.take(5).forEach { item ->
+                            var expanded by remember(item.key) { mutableStateOf(false) }
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(
+                                    item.text.ifBlank { "（纯附件草稿）" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = if (expanded) 20 else 2, overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${item.attachments.size} 个附件" + if (item.attachments.isNotEmpty()) "：" + item.attachments.take(3).joinToString("、") { it.fileName } else "",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "查看内容") }
+                                    TextButton(onClick = { vm.restoreFailedDraft(item.key) }) { Text("恢复草稿") }
+                                    TextButton(onClick = { vm.retryFailedDraft(item.key) }) { Text("重试入队") }
+                                    TextButton(onClick = { vm.deleteFailedDraft(item.key) }) { Text("删除") }
+                                }
+                            }
+                        }
+                        if (failedDraftList.size > 5) {
+                            Text("其余 ${failedDraftList.size - 5} 条请先处理上方记录后查看", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
             BudgetSummaryBar(
