@@ -557,14 +557,19 @@ fun ChatScreen(
                                     maxLines = if (expanded) 20 else 2, overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "${item.attachments.size} 个附件" + if (item.attachments.isNotEmpty()) "：" + item.attachments.take(3).joinToString("、") { it.fileName } else "",
-                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    "${item.attachments.size} 个可读附件" + if (item.missingCount > 0) "（另有 ${item.missingCount} 项附件缺失/清单损坏，重试已默认拦截）" else "" +
+                                        (if (item.attachments.isNotEmpty()) "：" + item.attachments.take(3).joinToString("、") { it.fileName } else ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (item.missingCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
                                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "查看内容") }
                                     TextButton(onClick = { vm.restoreFailedDraft(item.key) }) { Text("恢复草稿") }
                                     TextButton(onClick = { vm.retryFailedDraft(item.key) }) { Text("重试入队") }
+                                    if (item.missingCount > 0 && item.attachments.isNotEmpty()) {
+                                        TextButton(onClick = { vm.retryFailedDraftAllowMissing(item.key) }) { Text("确认仅发可读项") }
+                                    }
                                     TextButton(onClick = { vm.deleteFailedDraft(item.key) }) { Text("删除") }
                                 }
                             }

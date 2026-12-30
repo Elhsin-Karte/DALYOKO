@@ -1,5 +1,14 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 外部第五轮可靠性审查修复（Wave I：失败草稿与发送队列一致性，N60 / N61 / N62 / N63）
+
+- **N60 失败重试附件保护与环境冻结**：`retryFailedDraft` 在重试前用 `deserializeStagedDetailed` 检查 `corrupt` / `missingNames` / 实际磁盘文件存在性；任一附件缺失或清单损坏时拒绝静默丢附件重试、保留原失败草稿并给出明确提示（不建快照、不写队列）。`ChatScreen` 失败卡片显示缺失项数警示并提供「恢复草稿」「重试入队」「确认仅发可读项」（仅在有缺失且有可读项时显示）「删除」入口；`retryFailedDraftAllowMissing` 供用户明确确认后仅发送可读副本。重试与普通入队统一走 `copyForQueue` 复制附件到 `queued-drafts/<批次>`，复制后核对服务商/baseUrl/权限模式/凭据/策略版本未变化（变化则清理未入队暂存并保留草稿提示重确认）。重试入队快照默认 `PAUSED`（附原因说明），不再未经二次确认自动发出；补全复制后清理原缓存队列附件仍可读。
+- **N61 重试幂等与事务原子认领**：`retryFailedDraft` 同时加 ViewModel 内存键锁（防双击并发进入）与数据库层原子认领——在单个 `database.withTransaction` 内重新读取失败草稿是否存在（存在才 `insertPreparedQueuedSnapshotInTx` 写入快照+队列行并 `draftStore.clear(key)` 删来源草稿，三者同事务提交或回滚）。任何中途失败（含删除草稿时 IO 异常）整事务回滚，绝不会残留半提交队列导致二次重试重复入队；跨 ViewModel 实例并发也仅 1 个快照。`SendSnapshotManager.createQueuedSnapshot` 拆分为 `prepareQueuedSnapshotEntity` 与 `insertPreparedQueuedSnapshotInTx` 并支持可选 `snapshotIdOverride`，全部既有调用默认参数不变。
+- **N62 恢复先保存目标再删来源**：`restoreFailedDraft` 改为先在 `NonCancellable` 中将原草稿正文与附件持久写入当前会话正常草稿行（`draftSaveMutex` 保护），再清理失败来源键；随后仅在输入框版本 `composerRevision` 未变且仍为空时回填输入框（因此输入框出现 A 时来源早已安全转移），若恢复完成期间用户输入了新内容则绝不覆盖新输入并把 A 重新保留进失败列表。任何阶段取消都保证 A 至少存在于持久草稿、失败记录或输入框之一。
+- **N63 纯文本提交后取消精确判重**：`enqueueDraft` 预分配队列批次 `dirId` 同时作为快照主键（`snapshotIdOverride = dirId`），`findCommittedQueueSnapshotId` 改为按主键 `id = dirId` 精确查询（保留旧 manifest LIKE 兼容兜底），不再依赖 `attachmentManifestJson` 是否含目录名；纯文本 `[]` 附件清单在事务提交后取消也能准确识别为已提交，保留队列文件且不重复写失败草稿。
+- **Room v11 与依赖硬约束**：全部复用 `send_snapshots` 主键、`queued_sends` 与 `persistent_drafts` 现有表列和 `withTransaction`，未加表/列/索引（审查建议的新增 `sourceDraftId` 列改由事务内原子认领实现，语义等价且不升 schema）；零新增依赖。TDD：现有 API RED `V87WaveIDraftQueueRedTest` 在未改生产代码上 **9/9 业务断言失败、0 崩溃**（`phaseB-r5-wI-red` 首轮即干净 RED：含纯文本取消重复、缺 1/全部附件与损坏 JSON 静默发送、重试未复制导致缓存清理后丢文件、并发 20 次产生 20 快照 expected 1 was 20、删除草稿失败重试产生 2 快照 expected 1 was 2、输入新内容与退出取消两种恢复丢草稿窗口）。
+
+
 ## 8.6.2 外部第五轮可靠性审查修复（Wave H：迁移完整性与故障恢复，N58 / N59）
 
 - **N58 数据库提交后异常绝不回滚文件**：`restoreFullMigration` 将 `targetDb.withTransaction` 与提交后回调 `onDatabaseCommitted()` 彻底拆开——`withTransaction` 内部失败（含提交前钩子 `beforeDbCommitHookForTest` 与取消）照旧回滚外部附件与未改工作区文件；而 `withTransaction` 成功返回后调用 `onDatabaseCommitted` 若抛异常（如写已提交标记磁盘满）或取消，一律返回 `FullMigrationStatus.NEEDS_REPAIR`（新增状态值）、`databaseAndWorkspaceRestored = true` 并保留全部数据库行、工作区文件与外部附件，文案明确提示「数据库已提交、数据完整保留、请勿重复导入」，绝不出现「数据库 0 行残留」误报。外层 `restoreFullMigrationToDefaultWorkspace` 的失败分支与取消/异常分支统一走 `settleAfterOuterFailure` 按提交探针决策，已提交时绝不把旧工作区切回覆盖新数据。

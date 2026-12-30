@@ -130,7 +130,39 @@ class SendSnapshotManager(private val container: AppContainer) {
         policyRevisionOverride: Long? = null,
         initialStatus: String = SendSnapshotStatuses.QUEUED,
         pauseReasonOverride: String? = null,
+        snapshotIdOverride: String? = null,
     ): SendSnapshotEntity = withContext(Dispatchers.IO) {
+        val snap = prepareQueuedSnapshotEntity(
+            conversationId = conversationId, draftText = draftText, draftAttachments = draftAttachments,
+            model = model, thinking = thinking, permissionMode = permissionMode, profileId = profileId,
+            previousRunId = previousRunId, expectedLeaf = expectedLeaf, baseUrlOverride = baseUrlOverride,
+            credentialVersionOverride = credentialVersionOverride, demoModeOverride = demoModeOverride,
+            policyRevisionOverride = policyRevisionOverride, initialStatus = initialStatus,
+            pauseReasonOverride = pauseReasonOverride, snapshotIdOverride = snapshotIdOverride,
+        )
+        db.withTransaction { insertPreparedQueuedSnapshotInTx(snap) }
+        afterCreateQueuedSnapshotCommitHookForTest?.invoke()
+        snap
+    }
+
+    internal suspend fun prepareQueuedSnapshotEntity(
+        conversationId: String,
+        draftText: String,
+        draftAttachments: List<com.example.dalyoko.data.local.AttachmentEntity>,
+        model: String,
+        thinking: String,
+        permissionMode: AgentPermissionMode,
+        profileId: String,
+        previousRunId: String?,
+        expectedLeaf: String?,
+        baseUrlOverride: String? = null,
+        credentialVersionOverride: String? = null,
+        demoModeOverride: Boolean? = null,
+        policyRevisionOverride: Long? = null,
+        initialStatus: String = SendSnapshotStatuses.QUEUED,
+        pauseReasonOverride: String? = null,
+        snapshotIdOverride: String? = null,
+    ): SendSnapshotEntity {
         val profile = container.profileForIdOrNull(profileId)
             ?: throw IllegalArgumentException("所选服务商配置不存在或已删除，请重新选择服务商")
         val policy = container.settingsStore.policySnapshot()
@@ -140,8 +172,8 @@ class SendSnapshotManager(private val container: AppContainer) {
         val resultLeaf = previousRunId?.let { runId -> resultLeafOf(conversationId, runId) }
         val nowMs = now()
         val cfg = container.settingsStore.budgetConfigSnapshot()
-        val snap = SendSnapshotEntity(
-            id = newId(),
+        return SendSnapshotEntity(
+            id = snapshotIdOverride ?: newId(),
             conversationId = conversationId,
             providerProfileId = profile.id,
             providerLabel = profile.label,
@@ -167,15 +199,15 @@ class SendSnapshotManager(private val container: AppContainer) {
             budgetLimitMicros = cfg.limits.taskLimitMicros,
             estimatedCostMicros = null,
         )
-        db.withTransaction {
-            db.sendSnapshotDao().upsert(snap)
-            val position = (db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L
-            db.queuedSendDao().insert(
-                QueuedSendEntity(snap.id, snap.id, conversationId, position, nowMs, nowMs),
-            )
-        }
-        afterCreateQueuedSnapshotCommitHookForTest?.invoke()
-        snap
+    }
+
+    /** Inserts snapshot + queued_sends row inside the CALLER's Room transaction (never opens its own withContext/withTransaction). */
+    internal suspend fun insertPreparedQueuedSnapshotInTx(snap: SendSnapshotEntity) {
+        db.sendSnapshotDao().upsert(snap)
+        val position = (db.queuedSendDao().maxPosition(snap.conversationId) ?: 0L) + 1L
+        db.queuedSendDao().insert(
+            QueuedSendEntity(snap.id, snap.id, snap.conversationId, position, snap.createdAt, snap.createdAt),
+        )
     }
 
     suspend fun validate(
