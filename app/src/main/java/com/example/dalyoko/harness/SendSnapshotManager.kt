@@ -29,7 +29,7 @@ class SendSnapshotManager(private val container: AppContainer) {
     internal var afterCreateQueuedSnapshotCommitHookForTest: (suspend () -> Unit)? = null
     private val db get() = container.database
 
-    suspend fun createFromPlan(plan: TurnPlan, status: String = SendSnapshotStatuses.PREPARED): SendSnapshotEntity =
+    suspend fun createFromPlan(plan: TurnPlan, status: String = SendSnapshotStatuses.PREPARED, ensureBudgetPool: Boolean = true): SendSnapshotEntity =
         withContext(Dispatchers.IO) {
             val profile = container.profileForIdOrNull(plan.providerProfileId)
                 ?: throw IllegalArgumentException("所选服务商配置不存在或已删除，请重新选择服务商")
@@ -49,15 +49,17 @@ class SendSnapshotManager(private val container: AppContainer) {
                 )
                 (prev.estimate.upperInputTokens to prev.highCnyMicros)
             }.getOrElse { estimateTokens(plan) to null }
-            val poolKeyToFreeze = plan.budgetPoolKey ?: "task:user:${plan.user.id}"
-            db.budgetDao().insertPoolIgnore(
-                com.example.dalyoko.data.local.BudgetPoolEntity(
-                    poolKey = poolKeyToFreeze,
-                    limitMicros = cfg.limits.taskLimitMicros,
-                    maxRequests = cfg.limits.taskMaxRequests,
-                    createdAt = nowMs, updatedAt = nowMs,
-                ),
-            )
+            if (ensureBudgetPool) {
+                val poolKeyToFreeze = plan.budgetPoolKey ?: "task:user:${plan.user.id}"
+                db.budgetDao().insertPoolIgnore(
+                    com.example.dalyoko.data.local.BudgetPoolEntity(
+                        poolKey = poolKeyToFreeze,
+                        limitMicros = cfg.limits.taskLimitMicros,
+                        maxRequests = cfg.limits.taskMaxRequests,
+                        createdAt = nowMs, updatedAt = nowMs,
+                    ),
+                )
+            }
             val snap = SendSnapshotEntity(
                 id = newId(),
                 conversationId = plan.conversationId,
@@ -98,7 +100,7 @@ class SendSnapshotManager(private val container: AppContainer) {
         clearPreviousRun: Boolean = false,
     ): SendSnapshotEntity = withContext(Dispatchers.IO) {
         val existing = db.sendSnapshotDao().get(id) ?: return@withContext createFromPlan(plan)
-        val fresh = createFromPlan(plan, SendSnapshotStatuses.PREPARED)
+        val fresh = createFromPlan(plan, SendSnapshotStatuses.PREPARED, ensureBudgetPool = false)
         if (fresh.id != id) db.sendSnapshotDao().delete(fresh.id)
         val merged = fresh.copy(
             id = id,
@@ -180,6 +182,7 @@ class SendSnapshotManager(private val container: AppContainer) {
         id: String,
         checkBranchAnchor: Boolean = true,
         checkActiveProfile: Boolean = true,
+        fixedBranchAnchor: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
         val snap = db.sendSnapshotDao().get(id) ?: return@withContext "发送快照不存在或已清理"
         val profile = container.profileForIdOrNull(snap.providerProfileId)
@@ -208,7 +211,18 @@ class SendSnapshotManager(private val container: AppContainer) {
                 return@withContext "服务商凭据已变更或未保存 API Key，请重新确认凭据"
             }
         }
-        if (checkBranchAnchor) {
+        if (fixedBranchAnchor) {
+            // Fixed-branch background task: validate bound node exists and belongs to conversation, never require browsing leaf == bound leaf
+            val conv = db.conversationDao().get(snap.conversationId)
+                ?: return@withContext "任务所属会话已不存在，无法按固定分支执行"
+            val bound = snap.expectedLeaf
+            if (bound != null) {
+                val node = db.messageDao().get(bound)
+                if (node == null || node.conversationId != snap.conversationId) {
+                    return@withContext "任务绑定的分支节点不存在或不属于该会话"
+                }
+            }
+        } else if (checkBranchAnchor) {
             val conv = db.conversationDao().get(snap.conversationId)
             if (snap.previousRunId != null) {
                 if (conv == null) return@withContext "会话分支已删除或变化，请重新确认"
@@ -223,13 +237,15 @@ class SendSnapshotManager(private val container: AppContainer) {
             if (prevRun == null || prevRun.conversationId != snap.conversationId || prevRun.status != RunStatuses.COMPLETED) {
                 return@withContext "前一轮未自然完成，队列已暂停，请确认后手动发送"
             }
-            val conv = db.conversationDao().get(snap.conversationId)
-            val targetLeaf = resultLeafOf(snap.conversationId, snap.previousRunId) ?: snap.expectedLeaf
-            if (conv != null && targetLeaf != null && conv.currentLeafId != targetLeaf) {
-                return@withContext "分支锚点已变化（已离开前一轮结果节点），队列已暂停"
-            }
-            if (targetLeaf != null && targetLeaf != snap.resultLeafId) {
-                db.sendSnapshotDao().upsert(snap.copy(resultLeafId = targetLeaf, expectedLeaf = targetLeaf, updatedAt = now()))
+            if (!fixedBranchAnchor) {
+                val conv = db.conversationDao().get(snap.conversationId)
+                val targetLeaf = resultLeafOf(snap.conversationId, snap.previousRunId) ?: snap.expectedLeaf
+                if (conv != null && targetLeaf != null && conv.currentLeafId != targetLeaf) {
+                    return@withContext "分支锚点已变化（已离开前一轮结果节点），队列已暂停"
+                }
+                if (targetLeaf != null && targetLeaf != snap.resultLeafId) {
+                    db.sendSnapshotDao().upsert(snap.copy(resultLeafId = targetLeaf, expectedLeaf = targetLeaf, updatedAt = now()))
+                }
             }
         }
         val stamps = try {
@@ -256,8 +272,8 @@ class SendSnapshotManager(private val container: AppContainer) {
         null
     }
 
-    suspend fun admit(id: String): AdmitResult = withContext(Dispatchers.IO) {
-        val reason = validate(id)
+    suspend fun admit(id: String, fixedBranchAnchor: Boolean = false): AdmitResult = withContext(Dispatchers.IO) {
+        val reason = validate(id, fixedBranchAnchor = fixedBranchAnchor)
         if (reason != null) {
             db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
             AdmitResult(false, reason)
@@ -280,14 +296,14 @@ class SendSnapshotManager(private val container: AppContainer) {
             db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "执行参数与已确认快照不一致", now())
             throw IllegalStateException("执行参数与已确认的发送快照不一致，已阻止发送")
         }
-        val reason = validate(id)
+        val reason = validate(id, fixedBranchAnchor = plan.fixedBranchAnchor)
         if (reason != null) {
             db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
             throw IllegalStateException(reason)
         }
     }
 
-    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null): TurnPlan = withContext(Dispatchers.IO) {
+    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null, budgetPoolKeyOverride: String? = null): TurnPlan = withContext(Dispatchers.IO) {
         container.recovered.await()
         val chat = db.conversationDao().get(snap.conversationId)?.let { c0 -> if (branchLeafOverride != null) c0.copy(currentLeafId = branchLeafOverride) else c0 }
         val allRows = db.messageDao().getByConversation(snap.conversationId)
@@ -316,7 +332,7 @@ class SendSnapshotManager(private val container: AppContainer) {
             includeFiles = snap.includeFiles,
             sendSnapshotId = snap.id,
             editMessageId = snap.editMessageId,
-            budgetPoolKey = "task:user:${base.user.id}",
+            budgetPoolKey = budgetPoolKeyOverride ?: "task:user:${base.user.id}",
         ).withCheckpointAttachmentSelection(db, allowedAttachmentIds = stamps.mapTo(hashSetOf()) { it.id })
             .withTrialOriginContext(db)
     }

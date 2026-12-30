@@ -284,8 +284,13 @@ class ChatQueueDrainer(
     /** Startup recovery for ADMITTED snapshots left by process death: never auto-resend. */
     suspend fun recoverOrphanAdmittedSnapshots(): Int = withContext(Dispatchers.IO) {
         val admitted = db.sendSnapshotDao().getAdmitted()
+        val taskOwnedSnapshotIds = HashSet<String>()
+        db.query("SELECT snapshotId FROM scheduled_tasks WHERE snapshotId IS NOT NULL", emptyArray<Any?>()).use { cur ->
+            while (cur.moveToNext()) { cur.getString(0)?.let { taskOwnedSnapshotIds.add(it) } }
+        }
         var handled = 0
         for (snap in admitted) {
+            if (snap.id in taskOwnedSnapshotIds) continue
             val runId = findRunIdForSnapshot(snap.id)
             val runRow = runId?.let { db.agentRunDao().get(it) }
             val committedUserVerified = runRow != null && runCatching {

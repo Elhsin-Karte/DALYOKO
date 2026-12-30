@@ -1,5 +1,15 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 外部第四轮可靠性审查 N36–N57 修复（Wave F：持久任务与执行一致性）
+
+- **N46 新聊天第一条持久任务建会话（方案 A）**：`enqueueCurrentDraftToPersistentSchedule` 把「确保会话行存在 + 快照 + 持久任务 + 任务预算池」放进同一 `database.withTransaction`：会话行不存在时先创建 `ConversationEntity`（标题取正文前 30 字、初始 `currentLeafId` 为 null）并参与 `planTurn`，任务 `branchLeafId` 与快照 `expectedLeaf` 均取该会话行 `currentLeafId`；创建快照传 `ensureBudgetPool = false` 避免在创建期额外生成无用 `task:user:*` 池（只建 `task:scheduled:<taskId>` 真实池）。实测旧代码新聊天任务创建成功但 `conversations` 无行、执行时报「任务所属会话已不存在」（RED），修复后离线 demo 下任务真实执行 `COMPLETED` 并产出助手回答。
+- **N47 固定分支持久任务准入**：`TurnPlan` 新增 `fixedBranchAnchor: Boolean = false` 字段（纯 Kotlin 数据类不进 Room schema），`SendSnapshotManager.validate`/`admit` 新增默认参数 `fixedBranchAnchor`（`admitForExecution` 直接读 `plan.fixedBranchAnchor` 使 `TaskCoordinator.execute` 二次准入自动遵循）。固定分支模式**不关闭分支校验**：仍校验会话存在、绑定节点存在且属于该会话、快照 `expectedLeaf` 与任务绑定一致，但不再要求 `conv.currentLeafId == snap.expectedLeaf`，也不因浏览叶变化重写固定分支锚点。`executeScheduledTask` 走 `admit(..., fixedBranchAnchor = true)` 且执行计划 `fixedBranchAnchor = true` + `preserveBrowserLeaf = true`。普通聊天队列默认参数不变仍按浏览锚点校验。实测老大「绑定 A、浏览 B、重绑成功、执行仍报 `分支锚点已变化`」反例在旧代码 RED，修复后离线执行 `COMPLETED`、用户浏览位置仍为 B、结果接入 A 分支链且不包含 B 分支节点。
+- **N48 持久任务快照不进普通聊天队列**：`ChatQueueDrainer.recoverOrphanAdmittedSnapshots` 在恢复前查询 `SELECT snapshotId FROM scheduled_tasks WHERE snapshotId IS NOT NULL` 建立归属集合，属于持久化任务的 `ADMITTED` 快照直接跳过（不插入 `queued_sends`、不篡改其快照状态），交由 `PersistentTaskScheduler.recoverOnStartup` 独立恢复为 `RESULT_REVIEW` 等正确任务状态，避免两个页面引用同一快照。实测旧代码恢复后多出 `QueuedSendEntity`（RED），修复后队列行为空且任务为 `RESULT_REVIEW`。
+- **N54 消除重绑垃圾预算池**：`createFromPlan` 新增可选参数 `ensureBudgetPool: Boolean = true`，`updateFromPlan` 构造临时对比行 `fresh` 时传 `ensureBudgetPool = false`（不再因临时新 `user.id` 产生 `task:user:UUID` 垃圾池，更新后临时快照行删除逻辑保留），`buildPlanForSnapshot` 支持 `budgetPoolKeyOverride` 使持久任务重绑预估与执行统一使用 `task:scheduled:<taskId>`。实测旧代码重绑 100 次预算池从 2 涨到 102（RED），修复后总数不变。
+- **N55 统一持久任务执行投影**：`AppContainer` 抽出共享 `internal suspend fun buildScheduledExecutionTurnPlan(...)`，`executeScheduledTask` 与 seam 测试调用同一入口：有快照时直接复用 `buildPlanForSnapshot(snap, branchLeafOverride = targetBranchLeaf, budgetPoolKeyOverride = "task:scheduled:<id>")`（统一 `historyLimit`、`includeFiles`、检查点附件选择 `withCheckpointAttachmentSelection` 与试做来源上下文 `withTrialOriginContext`），再叠加任务 `toolWhitelist`、`preserveBrowserLeaf`、`fixedBranchAnchor`、稳定预算池键；无快照旧任务保留兼容 `planTurn` 回退。测试核对检查点排除附件（A、C 入选、B 排除）与快照/执行投影完全一致。
+- **测试纪律与 Room v11**：`TurnPlan` 非 Room 实体，全部 `@Entity`/`@Database` 文件、`build.gradle.kts` 与 `DALYOKO_DATABASE_VERSION = 11` 零改动。RED 在未改生产代码上 4/4 业务断言失败（`phaseB-wF-red`）；GREEN 首轮跑 `wF-green` 仅因生产字符串转义笔误编译失败（已修）、`wF-green2` 中 N54 池总数断言已过仅自加的 `maxRequests=5` 夹具假设与设置刷新值（40）不符，修正该句测试断言（生产代码未再改）后 `wF-green3` **16 设备类 91 项 + 3 JVM 类 12 项 `--expect-pass` 全部通过**（原始运行分别留档并如实说明）。
+
+
 ## 8.6.2 外部第四轮可靠性审查 N36–N57 修复（Wave E：草稿与排队取消一致性）
 
 - **N43 多条独立失败草稿互不覆盖**：每次入队失败都持久化为独立记录——首个空位用 `"$key#failed_enqueue"`（兼容既有读取契约），其后每次用 `"$key#failed_enqueue:<uuid>"` 新键；在 `database.withTransaction` 内「先查存在再写」原子占坑，任何新失败都**绝不覆盖或清空**已有失败草稿（未动输入框回填恢复也不再清除失败键）。实测旧代码交替「留白/输入新文」连续 10 次入队失败只留 1 行（RED `expected:<10> but was:<1>`），修复后 10 行齐全且 10 段正文全部独立存在。

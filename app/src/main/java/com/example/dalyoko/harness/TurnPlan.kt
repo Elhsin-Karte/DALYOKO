@@ -41,6 +41,7 @@ data class TurnPlan(
     val preserveBrowserLeaf: Boolean = false,
     val permissionCeiling: AgentPermissionMode? = null,
     val selectedAttachmentIds: Set<String>? = null,
+    val fixedBranchAnchor: Boolean = false,
 ) {
     val user get() = path.last()
     val selected: List<MessageEntity> = (historyLimit?.let { limit ->

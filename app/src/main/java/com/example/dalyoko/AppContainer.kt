@@ -320,7 +320,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                     reason = "持久任务绑定的发送快照缺失或模型/服务商记录不一致，未启动模型请求，请核对任务环境",
                 )
             }
-            val admitRes = sendSnapshotManager.admit(snapForExec.id)
+            val admitRes = sendSnapshotManager.admit(snapForExec.id, fixedBranchAnchor = true)
             if (!admitRes.ok) {
                 return com.example.dalyoko.harness.TaskRunOutcome(
                     com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
@@ -328,29 +328,13 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                 )
             }
         }
-        val convForPlan = initialConv.copy(currentLeafId = targetBranchLeaf)
-        val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
-        val execModel = snapForExec?.model?.takeIf { it.isNotBlank() } ?: task.model.ifBlank { activeProfile.value.defaultModel }
-        val execThinking = snapForExec?.thinking ?: "auto"
-        val basePlan = try {
-            com.example.dalyoko.harness.planTurn(
-                id = cid, conversation = convForPlan, all = allRows, attachments = allFiles,
-                text = task.draftText, drafts = chosenDrafts,
-                model = execModel,
-                thinking = execThinking, taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
-                permissionMode = mode, providerProfileId = task.providerProfileId,
-            )
+        val plan = try {
+            buildScheduledExecutionTurnPlan(task, chosenDrafts, whitelist)
         } catch (e: Exception) {
             return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = e.message ?: "任务上下文校验未通过",
             )
         }
-        val plan = basePlan.copy(
-            toolWhitelist = whitelist, preserveBrowserLeaf = true,
-            sendSnapshotId = snapForExec?.id,
-            expectedDemoMode = snapForExec?.demoMode,
-            budgetPoolKey = if (snapForExec != null) "task:scheduled:${task.id}" else basePlan.budgetPoolKey,
-        )
         val runId = taskCoordinator.startWithRunId(plan)
             ?: return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "当前会话正有任务运行或分支已变化，未重复启动",
@@ -396,6 +380,49 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         }
     }
 
+    internal suspend fun buildScheduledExecutionTurnPlan(
+        task: com.example.dalyoko.data.local.ScheduledTaskEntity,
+        chosenDrafts: List<com.example.dalyoko.data.local.AttachmentEntity>,
+        whitelist: Set<String>?,
+    ): com.example.dalyoko.harness.TurnPlan {
+        val cid = task.conversationId
+        val initialConv = database.conversationDao().get(cid)
+            ?: throw IllegalArgumentException("任务所属会话已不存在")
+        val allRows = repository.getAllMessages(cid)
+        val allFiles = database.attachmentDao().getByConversation(cid)
+        val targetBranchLeaf = task.branchLeafId ?: initialConv.currentLeafId
+        val snapForExec = task.snapshotId?.let { sid -> database.sendSnapshotDao().get(sid) }
+        if (snapForExec != null) {
+            // Unify execution projection with snapshot/rebind projection (historyLimit, includeFiles, checkpoint & trial context)
+            val snapPlan = sendSnapshotManager.buildPlanForSnapshot(
+                snapForExec,
+                branchLeafOverride = targetBranchLeaf,
+                budgetPoolKeyOverride = "task:scheduled:${task.id}",
+            )
+            return snapPlan.copy(
+                toolWhitelist = whitelist,
+                preserveBrowserLeaf = true,
+                fixedBranchAnchor = true,
+                sendSnapshotId = snapForExec.id,
+                expectedDemoMode = snapForExec.demoMode,
+                budgetPoolKey = "task:scheduled:${task.id}",
+            )
+        }
+        val convForPlan = initialConv.copy(currentLeafId = targetBranchLeaf)
+        val mode = com.example.dalyoko.harness.AgentPermissionMode.fromStorage(task.permissionMode)
+        val execModel = task.model.ifBlank { activeProfile.value.defaultModel }
+        val basePlan = com.example.dalyoko.harness.planTurn(
+            id = cid, conversation = convForPlan, all = allRows, attachments = allFiles,
+            text = task.draftText, drafts = chosenDrafts, model = execModel,
+            thinking = "auto", taskMode = mode != com.example.dalyoko.harness.AgentPermissionMode.CHAT,
+            permissionMode = mode, providerProfileId = task.providerProfileId,
+        )
+        return basePlan.copy(
+            toolWhitelist = whitelist, preserveBrowserLeaf = true, fixedBranchAnchor = true,
+            budgetPoolKey = "task:scheduled:${task.id}",
+        )
+    }
+
     fun profileForIdOrNull(id: String): ProviderProfile? =
         profilesById[id] ?: if (id == DEEPSEEK_PROFILE_ID) BUILT_IN_DEEPSEEK_PROFILE else null
 
@@ -407,7 +434,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         val snap = database.sendSnapshotDao().get(snapId) ?: return@withContext false
         val targetLeaf = initialTask.branchLeafId ?: database.conversationDao().get(initialTask.conversationId)?.currentLeafId
         val plan = try {
-            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf)
+            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf, budgetPoolKeyOverride = "task:scheduled:$taskId")
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (e: Exception) {

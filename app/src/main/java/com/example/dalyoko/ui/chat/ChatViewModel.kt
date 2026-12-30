@@ -1959,7 +1959,6 @@ class ChatViewModel(
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val chat = repo.getConversation(id)
                     val root = File(container.context.filesDir, "scheduled-drafts").canonicalFile
                     val batchDir = File(root, batchId).canonicalFile
                     require(batchDir.parentFile == root) { "持久任务附件目录无效" }
@@ -1987,21 +1986,31 @@ class ChatViewModel(
                         }
                     }.toString()
                     val modeEnum = permissionMode.value
-                    val baseTurnPlan = planTurn(
-                        id = id, conversation = chat,
-                        all = repo.getAllMessages(id),
-                        attachments = container.database.attachmentDao().getByConversation(id),
-                        text = text, drafts = durableAtts, model = modelForTask,
-                        thinking = thinking.value, taskMode = modeEnum != AgentPermissionMode.CHAT,
-                        permissionMode = modeEnum, providerProfileId = profileId,
-                    )
                     container.database.withTransaction {
-                        val snap = snapshotManager.createFromPlan(baseTurnPlan)
+                        val existingChat = container.database.conversationDao().get(id)
+                        val taskNowMs = System.currentTimeMillis()
+                        val convForTask = existingChat ?: com.example.dalyoko.data.local.ConversationEntity(
+                            id = id,
+                            title = text.replace(Regex("\\s+"), " ").take(30).ifBlank { "持久任务会话" },
+                            currentLeafId = null,
+                            modelId = modelForTask,
+                            createdAt = taskNowMs,
+                            updatedAt = taskNowMs,
+                        ).also { row -> container.database.conversationDao().insert(row) }
+                        val baseTurnPlan = planTurn(
+                            id = id, conversation = convForTask,
+                            all = container.database.messageDao().getByConversation(id),
+                            attachments = container.database.attachmentDao().getByConversation(id),
+                            text = text, drafts = durableAtts, model = modelForTask,
+                            thinking = thinking.value, taskMode = modeEnum != AgentPermissionMode.CHAT,
+                            permissionMode = modeEnum, providerProfileId = profileId,
+                        ).copy(budgetPoolKey = "task:scheduled:draft-$batchId")
+                        val snap = snapshotManager.createFromPlan(baseTurnPlan, ensureBudgetPool = false)
                         val entity = container.persistentTaskScheduler.enqueue(
                             conversationId = id, draftText = text,
                             title = text.take(24).ifBlank { "附件任务" },
                             attachmentRefsJson = refsJson,
-                            branchLeafId = chat?.currentLeafId,
+                            branchLeafId = convForTask.currentLeafId,
                             providerProfileId = profileId,
                             model = modelForTask,
                             permissionMode = modeStorageKey,
