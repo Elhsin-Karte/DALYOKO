@@ -276,19 +276,20 @@ DALYOKO/
 
 ### 5.3 干净树全量验收（`git archive` 全新目录 + `--no-build-cache`）
 
-- 在代码提交 `5b4627dc79c12608220115dba92e29a5e7f9fe92` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`78bd46e5337aea1d047edb757eb2bde19077a475`**，与最终 README 提交的 `app/` tree 完全一致（最终提交仅改 README 与文档）。验证在短路径全新目录完成后已安全清理临时目录，**未安装任何正式包**。
+- 在代码提交 `d7054ec116ded9532a1424333be0af8fcef5472c` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`c812140845a0c50fba2bef3be53053ab35ba3f65`**，与最终 README 提交的 `app/` tree 完全一致（最终提交仅改 README 与文档）。验证在短路径全新目录完成后已安全清理临时目录，**未安装任何正式包**。
 
-- **干净树构建结果（`git archive` 导出代码提交 `5b4627dc79c12608220115dba92e29a5e7f9fe92` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖老大要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
-- **JVM 单元测试（干净树 XML 统计）**：共 **308** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 60 个）。
+- **干净树构建结果（`git archive` 导出代码提交 `d7054ec116ded9532a1424333be0af8fcef5472c` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖老大要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
+- **JVM 单元测试（干净树 XML 统计）**：共 **310** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 61 个）。
 - **Android Lint（干净树）**：**0 Error** / 33 Warning / 3 Hint。
 - **验证后清理与证据副本**：`D:\tmp` 临时干净目录已用扩展路径前缀安全删除；干净树 JUnit XML 与 Lint XML 副本已复制保存到本地验收证据目录（`clean-jvm-xml-862/`、`clean-lint-results-debug-862.xml`、`clean-archive-862-build.log`）。
 
 ### 5.4 隔离包仪器测试全量（每类 `pm clear` + 独立进程）
 
-- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **77 个测试类**，源码 `@Test` 声明注解总数 **368**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **368**，最终通过类内 `OK` 计数合计 **368**。
-- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **77/77** 个测试类；首轮累计执行 368 项，通过 368 项。
-- **首轮与复跑说明**：全部测试类均在首轮一次通过（首轮失败类数 = 0，未触发复跑）。
-- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.13 18.88 33.89 1/2991 23810）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。 | 断点续跑说明：干净树无缓存构建与前 58 个仪器类在首次 Phase C2 进程完成（全部首轮 OK）；运行器在第 58 类保存 summary 时因 Windows 文件替换瞬态占用 PermissionError(WinError 5) 退出，修复 save_summary 原子替换重试并保留原日志后，从第 59 个类起在同机同 APK（代码提交 5b4627dc，源码树未变）继续执行，所有 firstPass 原始记录保留，首轮失败若有自动独立复跑，全程如实记录。
+- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **83 个测试类**，源码 `@Test` 声明注解总数 **396**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **396**，最终通过类内 `OK` 计数合计 **396**。
+- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **82/83** 个测试类；首轮累计执行 396 项，通过 395 项。
+- **首轮未一次通过类与独立复跑（如实记录，绝不把复跑通过写成首轮全过）**：首轮有 **1** 个类未一次通过，在全部首轮结束后对每个未通过类再次 `pm clear` 并在全新独立进程中复跑 1 次；复跑通过 **1/1** 个，最终覆盖通过 **83/83** 个测试类。
+  - `V81AcceptanceAndSearchIntegrationTest`：首轮 ok=False（通过 9/10，进程崩溃标记=False）→ 复跑 ok=True（通过 10/10）
+- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.22 0.47 0.76 1/3066 10071）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
 
 - **专项集成与覆盖升级证据**：
   - 覆盖安装升级数据保留（`adb install -r`，绝不卸载）：隔离包先在原安装上写入会话标记并断言成功（step1 `OK (1 test)`），随后 `adb install -r` 覆盖安装新构建隔离 APK（输出 `Success`，无卸载步骤），重装后同一会话 ID 与消息原文逐字仍在（step2 `OK (1 test)`）；三段原始输出日志已保存（该测试在 8.6.1 隔离构建上实测通过；8.6.2 同样只覆盖安装隔离包，不触碰正式包）。
@@ -447,7 +448,7 @@ DALYOKO/
   2. 试做同会话父指针与备份图同构（commit c9a9a3a，A02/D03 延续）：本人否决放宽外键，定「本地同会话 parentId + 独立谱系表 + 前缀注入」与 D03 禁旧 ID 回退；证据：TrialManager.kt:489、TrialOriginContext.kt:12–21、DalyokoBackupEngine.kt:1093；A02 全链路 E2E 与 D03 测试通过。
   3. 队列提交确认与状态机推进（commit c9a9a3a，C01–C06）：本人要求用原始卡死状态定位而非加长 sleep；证据：ChatQueueDrainer.kt:83、:184；V85ReliabilityAndBackupInstrumentedTest 通过。
   4. 第三轮审查复测取舍（8.6.2）：本人收到外部对 `dced5e3` 的 N1–N6 审查后指令「先修完整迁移，再冻结评阅版本」，拍板要求逐项先写真实失败测试（N1 漏表/凑行数与 N3 `.partial-` 文件遗漏拿到断言 RED，N5 建表次数行为计数拿到 RED），拍板完整迁移回滚只清理未被外部改动的自建文件而不整目录清空、偏好写入失败返回部分成功并提供只重试偏好通道且取消异常必须向上传播、失效 pin 保持 DataStore 方案不升 Room v11、试做维持 4 MiB 单文件快照安全上限并如实写入 README；证据：`V861MigrationRedReproInstrumentedTest` 与 `V861ReviewFixesExtendedInstrumentedTest` 全过，RED 原始日志留存于本地证据目录。
-  5. 早期数据保护与防自动重跑取舍（8.6.1 commit）：本人拍板独立三层备份格式（不动既有 .dalyoko G03 协议）、旧备份 .bak 保护替换、完整迁移只进空库且非终态任务强制中断/暂停/待确认、失效 pin 用 DataStore 而不升 Room 版本；证据：WorkspaceBackupEngine.kt:178/271、FullMigrationEngine.kt:461/561、ChatViewModel.kt:1196/:1464；V87FullMigrationAndSafetyInstrumentedTest 与 V861ThreeLayerAndPrivacyInstrumentedTest 全过。
+  5. 早期数据保护与防自动重跑取舍（8.6.1 commit）：本人拍板独立三层备份格式（不动既有 .dalyoko G03 协议）、旧备份 .bak 保护替换、完整迁移只进空库且非终态任务强制中断/暂停/待确认、失效 pin 用 DataStore 而不升 Room 版本；证据：WorkspaceBackupEngine.kt:178/271、FullMigrationEngine.kt:567/792、ChatViewModel.kt:1196/:1464；V87FullMigrationAndSafetyInstrumentedTest 与 V861ThreeLayerAndPrivacyInstrumentedTest 全过。
   （以上证据均为仓库真实源码位置、测试源码、原始测试输出与 Git 提交记录，可在仓库直接复核，不含聊天原话摘录。）
 引用与复用的外部资源：
   - Android / Jetpack（Activity Compose、Compose BOM / Material3、Navigation Compose、Room、Lifecycle / ViewModel、DataStore Preferences 等，Apache License 2.0）与 Android 框架（Keystore、WindowManager 等）：https://developer.android.com/jetpack
@@ -469,17 +470,15 @@ DALYOKO/
 2. **原始文档附件**：同排版源导出的 `.docx`（内嵌图片单文件不丢图）与 `.md` 源文件。
 3. **可评阅版本**：公开仓库 `Elhsin-Karte/DALYOKO` 分支 `main`；评阅 commit 以 PDF 封面标注的最终 SHA 为准，其 `app/` 代码树与上述干净构建验证代码树完全一致。
 
-## 附：8.6.2 阶段 B 全库遍历深度修复记录（Wave 1 / Wave 2，TDD 先红后绿）
+---
 
-- 两轮修复提交（均已通过 GitHub REST 推送并核对为干净验证代码提交 `5b4627dc79c12608220115dba92e29a5e7f9fe92` 的祖先，纳入本次干净树无缓存全量构建与全量隔离仪器复验）：
-  - Wave 1 提交：`6f04601e4d4647e2e54690bb66f95b9cd444cef9`
-  - Wave 2 提交：`685168d2bbf5a392bd11ccda0b4f9a1fd347a48c`
-- **Wave 1 TDD RED 证据**：未改生产代码时，新增 JVM 溢出用例抛出预算异常、递归列表用例实测 `expected:<280> but was:<229>`；新增设备类 `V87Wave1DeepAuditInstrumentedTest` **10/10 全部断言失败（0 崩溃）**，其中并发竞态用例修正夹具叶子快照后单独跑出干净断言 RED（`expected:<0> but was:<1>` 次运行覆盖）。证据目录：`phaseB-w1-red`、`phaseB-w1-red-device3`、`phaseB-w1-red-race-only`。
-- **Wave 1 TDD GREEN 证据**：修复后新设备类 **10/10 通过**，与 8 个既有回归类同轮合计 **9 个类 46/46 项通过**（36 项既有回归 + 10 项新增）；JVM 预算与价格相关 **6 类 26/26 项通过**。证据目录：`phaseB-w1-green3`、`phaseB-w1-green4`。
-- **Wave 2 TDD RED 证据**：未改生产代码时，新增 Compose 测试类 `V87Wave2UiPolishInstrumentedTest` **11/11 全部失败（0 崩溃）**（含弹窗按钮无滚动父语义、旋转后状态丢失、链接实测触控高度仅 **40.38dp** 低于 48dp 断言阈值等）。证据目录：`phaseB-w2-red-device2`。另有对比度独立 WCAG 计算核验：旧硬编码深绿 `0xFF1B7A3D` 在深色背景 `0xFF111827` 上对比度低于 4.5（测试固定断言其 < 4.5 证明原色板不达 AA），浅色警告色候选值白底对比度校准（由 4.238 的初版改为 5.426 的 `0xFF9A5B00`），最终深/浅成功与警告色均通过 `>= 4.5` 断言。
-- **Wave 2 TDD GREEN 证据**：修复后新 UI 测试 **11/11 通过**；既有 UI 回归与 API Key/跨环境回归合计 **41 项全部通过**（11 个回归类全 OK）；JVM WCAG 对比度计算测试 **1/1 通过**（深色/浅色成功与警告色对白底/深底均 ≥ 4.5）。证据目录：`phaseB-w2-green-device-full`、`phaseB-w2-green-fix3`、`phaseB-w2-green4`、`phaseB-w2-green-reg1`、`phaseB-w2-green-reg2`、`phaseB-w2-green-api`。
-- **最终干净树与全量仪器复核（本阶段 C）**：对代码提交 `5b4627dc79c12608220115dba92e29a5e7f9fe92`（`app/` 树 `78bd46e5337aea1d047edb757eb2bde19077a475`）重新执行 `git archive` 干净导出与 `--no-build-cache` 构建（`testDebugUnitTest assembleDebug assembleRelease lintDebug`），随后自动枚举全部 **77 个仪器测试类**、**368 项 `@Test`**（含上述两波新增测试类）在隔离包 `com.example.dalyoko.validation` 上逐类 `pm clear` + 独立进程运行，最终覆盖通过 **77/77** 个测试类、通过类内测试项 **368** 项。
-  - 执行环境透明说明（无测试失败）：本轮最终代码全量仪器中前 58 个测试类在首次进程内完成且全部首轮通过；第 58 类写结果汇总时测试运行器自身在 Windows `os.replace` 替换 `summary.json` 时遇到瞬态文件占用 `PermissionError(WinError 5)` 退出（第 58 类本身 `OK (12 tests)` 已写入临时文件）。修复运行器原子替换重试并逐条核验原日志后，保留全部 58 条首轮记录在同一批干净构建 APK 上从第 59 类续跑剩余 19 类，最终全部 **77/77 个测试类在首轮记录中一次通过（368/368 项）**，未触发任何测试复跑。
+## 附：8.6.2 阶段 B 全库遍历修复历史摘要（Wave 1 / Wave 2，已包含在当前代码提交中）
+
+- 以下为更早阶段 B 的内部遍历修复历史记录（对应当时的分阶段测试规模，不替代第五节当前最终代码提交的干净树与全量仪器统计；上述提交均已核验为当前干净验证代码提交的祖先，全部包含在本轮全量复验内）。
+  - Wave 1 提交：`6f04601e4d4647e2e54690bb66f95b9cd444cef9`；Wave 2 提交：`685168d2bbf5a392bd11ccda0b4f9a1fd347a48c`；导入路径契约回归修复提交：`5b4627dc79c12608220115dba92e29a5e7f9fe92`。
+- **Wave 1 TDD 摘要**：未改生产代码时新设备类 `V87Wave1DeepAuditInstrumentedTest` 10/10 断言失败，JVM 预算溢出与递归列表截断复现 RED；修复后新类 10/10 通过，Wave 1 定向组合 9 类 46/46 项通过、JVM 预算与价格 6 类 26/26 项通过。
+- **Wave 2 TDD 摘要**：未改生产代码时 Compose 新测试类 `V87Wave2UiPolishInstrumentedTest` 11/11 失败（含触控高度实测 40.38dp 低于 48dp 断言）；修复后 11/11 通过，Wave 2 定向组合设备测试与 WCAG 对比度 JVM 测试全部通过。
+- **导入回归闭环**：Phase C 全量跑曾发现 Wave 1 导入哈希命名改变干净 UUID 会话目录名导致 `DeepSeekExportImporterTest` 7 项失败，提交 `5b4627d` 改为干净 ID 保持原名、仅净化后名称加哈希，导入定向回归 4 类 31/31 项全过。
 - **Wave 1 修复清单**：
   - 预算 maxTokens 计算 thinkingBudget+output 上限 Int 溢出与 affordable BigDecimal 溢出（溢出导致误暂停）
   - 文件递归 listFilesRecursive 单目录超过 200 项被内部 list 上限静默截断
@@ -495,9 +494,6 @@ DALYOKO/
   - 持久任务 stopTask 在启动窗口（DB 状态尚未变 RUNNING）漏取消已注册 Job 导致停止后仍执行计费任务
   - TaskCoordinator 旧 run 完成回调把紧接启动的新 run 的 running 覆盖为 false（并发实测复现）
   - 白名单偏好恢复 permission_mode 不写 policyMigratedKey 导致权限被吞成 CHAT、缺域值校验、预算快照脏值防御
-- **Phase C 首轮全量回归捕获并修复的一处集成回归（诚实记录闭环）**：
-  - 首次对 Wave 2 提交全量跑 77 个仪器类时，`DeepSeekExportImporterTest` 16 项中 7 项失败、独立复跑仍失败（76/77 类首轮通过）；根因是 Wave 1 给所有导入会话目录/文件统一追加哈希后缀破坏了干净 UUID 会话既有 `imports/<safeName(conversationId)>/` 路径契约。
-  - 修复提交 `5b4627dc79c12608220115dba92e29a5e7f9fe92`（干净 ID 保持原命名、仅净化/截断后名称加哈希防碰撞，保留原子写入与预算退款）；修复后定向 GREEN **4 类 31/31 项全过**（含 `DeepSeekExportImporterTest` **16/16**、示例包导入预期全保持）。随后对该修复后的最终代码提交**重新执行干净 `git archive` 无缓存全量构建与全量仪器复验**（即本节最终统计）。
 - **Wave 2 修复与优化清单**：
   - RunLedger 手动核对弹窗与 SendReviewDialog 的 verticalScroll/heightIn 修饰符顺序颠倒导致底部按钮不可达
   - BudgetChoiceDialog 在横屏/大字号下 3 个堆叠按钮与非滚动文本区导致金额输入与档位 chips 被裁切（改为可滚动并横向滚动 chips）
@@ -514,8 +510,38 @@ DALYOKO/
   - setPinDisabled 更新后未刷新上下文预览 tick 与部分预览 LaunchedEffect 缺 key 导致预览过期
   - API Key 删除设置 busy=true 无 try/finally 导致异常后按钮永久卡死
   - 文档工坊 PDF 列表 item key 混入 idx 导致重排时页面状态错配与多处 catch(Exception) 吞 CancellationException
-- **已审计但未在本轮冻结前合入的候选优化（如实列为后续待办，不冒充已修复）**：
-  - Chat Markdown 大列表多分支导出移到后台线程并避免 SAF 选择器期间旋转导致写 0 字节文件；
-  - 备份恢复对话框文件预校验互斥（防快速连选并发乱序）与会话勾选集在旋转时的保持；
-  - `PriceCalculator` 自定义汇率非法字符串容错与极端单价换算饱和上限（UI 层已拦截非法汇率与负单价，属纵深防御）；
-  - 导入/备份压缩包解压比与超大条目上限的进一步边界复核。
+
+
+---
+
+## 附：老大第三轮深度审查 N20–N35 与 R1 修复记录（Wave A / Wave B / Wave C，TDD 先红后绿）
+
+- **审查对象与范围**：老大对提交 `5b4627d`（应用版本 8.6.2，静态源码审查）提出 16 个正式问题 N20–N35 及 4 个候选点 R1–R4。本人逐项对照本地真实源码核验（16/16 正式项在源码层均成立），并在选择题中明确选定修复范围为 **全部 16 项 + R1 修复**、课程处理为 **重新冻结新 FINAL_SHA 并刷新报告与 APK**。
+- **三波提交（均已通过 GitHub REST 字节一致推送并核对为干净验证代码提交 `d7054ec116ded9532a1424333be0af8fcef5472c` 的祖先）**：
+  - Wave A（N20、N32、N33、N34、N35、N23、N24、N27、N26）：`850bbbd2e285b15c77d66b77e38a1f06701378e2`
+  - Wave B（N25、N28、N29、N30、N31、R1）：`95ec7ddc41bac33acebc42c16462d6a4e7feb650`
+  - Wave C（N21、N22）：`7c25afa1707d1c954250e94b95c62b88be9381a7`
+- **Room v11 与依赖硬约束（脚本自动断言通过）**：相对老大审查的 `5b4627d`，`app/src/main/java/com/example/dalyoko/data/local/` 全部数据库实体/DAO/数据库定义文件与 `app/build.gradle.kts` **零差异**（未加表、未加列、未加索引、未改 `DALYOKO_DATABASE_VERSION = 11`、未改 schema identityHash，覆盖升级与 v1–v10 → v11 迁移契约不变）；零新增第三方 Gradle 依赖；全程只对隔离包 `com.example.dalyoko.validation` 运行 `pm clear` 与安装测试，绝不触碰正式包 `com.example.dalyoko` 与用户手机。
+- **Wave A 修复与实测**：
+  - RED（日志目录 ['phaseB-wA-red', 'phaseB-wA-red-valid']）：JVM 侧 Utf8PreviewBoundaryJvmTest.previewAt64KiBDoesNotSplitUtf8CharactersIntoReplacementChars: preview ended with U+FFFD for c1.txt（同测试类另1精确边界用例基线通过）；仪器侧 V87WaveAExistingApiRedTest 在修正 export_path 夹具后的合法输入下 8 项中 7 项业务断言失败、1 项正向基线通过、0 崩溃：N20 两附件同落 a_b_c.txt、N34 报 File name too long（failed=1）、N32 PRICED null 快照结算成功、N26 旧附件混入新正文与取消丢草稿、N27 16 并发仅 2 个不同 position 与触发器故障留 1 孤儿快照。。
+  - 辅助测试诚实说明：N23/N24/N33 原本为 BackupRestoreDialog 内不可独立调用的局部函数，抽成 BackupTransferSupport.kt 顶层可测函数后补 3 个单元测试（修复前因函数未抽离编译期不可独立调用，不冒充断言 RED）。
+  - GREEN：既有 API 测试类 8/8 通过，转移辅助函数测试 3/3 通过，另有 10 个回归类合计 56 项通过（证据目录 ['phaseB-wA-green-part1', 'phaseB-wA-green-part2', 'phaseB-wA-dlg-green', 'phaseB-wA-c01-rerun', 'phaseB-wA-c01-r2', 'phaseB-wA-c01-r3', 'phaseB-wA-green-jvm-more']）。
+  - 波动如实记录：V85ReliabilityAndBackupInstrumentedTest 初跑 C01 出现一次 25s 超时，随后连续 4 次独立运行该类均 10/10 全过（每次约 7.4s），不冒充首轮一次全过。
+- **Wave B 修复与实测**：
+  - RED（日志目录 `phaseB-wB-red4`，生产源码未改动）：新增 `V87WaveBExecRedTest` **7/7 项全部业务断言失败（0 崩溃）**，覆盖 N25 相同正文/空正文不同附件被旧模糊恢复误吞、N28 SQLite 触发器注入预算池失败留下任务但删附件、N29 重绑池上限不刷新、N30 重绑快照分支变成用户浏览分支、N31 插话接收后点停止丢失、R1 6/6 轮并发重绑把 RUNNING 写回 PENDING_CONFIRM。
+  - RED 夹具迭代诚实记录：phaseB-wB-red (test-only compile error: missing 4 imports) and phaseB-wB-red2 (List/Array Elvis Any inference) did not run tests; app/src/main untouched.；phaseB-wB-red3 had 5 genuine assertion RED plus 2 fixture setup issues (R1 conversation.currentLeafId mismatch caused buildPlanForSnapshot IllegalArgumentException; N31 planTurn taskMode=false forced CHAT hiding tools causing 6s timeout); fixed test fixtures only and re-ran on unmodified production source -> phaseB-wB-red4 7/7 assertion RED in 2.92s.
+  - GREEN（日志目录 `phaseB-wB-green`，`--expect-pass`）：新增 7 项 RED 测试全部转绿 + 2 项 GREEN-only 守卫（含 N30 分支不一致拒绝启动任何模型运行）全过；同轮 **16 个设备测试类共 88 项**（含队列/快照/预算/持久任务中心/可靠性回归）与 **8 个 JVM 测试类共 30 项**首轮一次全过。
+- **Wave C 修复与实测**：
+  - RED（日志目录 `phaseB-wC-red4`，生产源码未改动）：`V87WaveCExistingApiRedTest` **4/4 项全部业务断言失败（0 崩溃）**——删除模拟源设备 A 后，旧代码恢复出的聊天/导入附件与快照/草稿/定时任务附件仍指向已不存在的源路径；ZIP 内无任何外部附件二进制条目；N22 按旧 UI 隔离目录恢复后真实默认 `FileListTool()` 输出 `(empty)` 看不到 `probe.txt`。
+  - RED/GREEN 测试源差异透明披露：N21 三项测试源在 RED 与 GREEN 间逐字节一致；N22 一项仅把旧 UI 恢复入口（3 行 `restoreFullMigration(..., destWs=workspace-full-migrated-*)`）换成正式新入口（1 行 `restoreFullMigrationToDefaultWorkspace(...)`），其余断言行完全一致。RED 测试文件 SHA-256 `5b5b04f3da4e65952ea0fb59db7770de69fb4f1d5dc6693fb36d8e455843ba11`，GREEN 版本 SHA-256 `50fbdf6ce8782ce0d1f4c1d398793016fe1728ef81e74f8f4e0923a3aa65efda`，完整 unified diff 存于本地 `review-n20-n35-waveC.json`。
+  - RED 前期夹具修正诚实记录：phaseB-wC-red (compile error in test: 2 writeFile String vs ByteArray args) and phaseB-wC-red2 (fixture issues: zip placed inside deleted envA in 2 tests; missing parent MessageEntity rows causing FK constraint in test 3) did not produce clean business RED and are preserved separately.；phaseB-wC-red3 achieved 4/4 business assertion RED; to make RED and GREEN test files differ by strictly the N22 production entry call only, unified the post-assertion round-trip tail and re-ran RED on unmodified production source as phaseB-wC-red4 (4/4 assertion RED, 2.15s).；For N21 tests (3 of 4) RED and GREEN test files are byte-identical. For N22 test, RED runs the pre-fix UI call sequence restoreFullMigration(..., destWs=filesDir/workspace-full-migrated-*) and fails on real default FileListTool() not seeing probe.txt; GREEN replaces only those 3 lines with the new production entry FullMigrationEngine.restoreFullMigrationToDefaultWorkspace(...) (exact unified diff recorded above).
+  - GREEN（日志目录 ['phaseB-wC-green2', 'phaseB-wC-green-extra']，`--expect-pass`）：新增 4 项 RED 测试全部转绿 + 4 项 GREEN-only 守卫全过；连同迁移严格校验、备份回滚、Wave A 用例、队列回归合计 **18 个设备测试类 97 项**，以及 Room 迁移矩阵/备份对话框/加密备份与草稿恢复 JVM **3 个 JVM 测试类 12 项**全部通过。
+  - GREEN 编译修正记录：phaseB-wC-green failed assemble due to local val extEntries scope inside ZipOutputStream.use; moved declaration outside use (production-only variable scope fix, no test changes), re-ran as phaseB-wC-green2 -> all pass.
+- **N21/N22 跨设备与文件工具验收口径**：测试在两个彼此隔离的模拟目录环境中执行，导出完整迁移包后先物理删除模拟源设备 A 整个目录再恢复到全新空库与目标 filesDir；逐项核对聊天附件、导入附件（含中文展示名原样保留）、快照附件清单（`decodeAttachmentStampsOrThrow` 与 SHA-256 核对）、持久草稿（`deserializeStagedDetailed` 的 `missingNames` 为空）与定时任务持久副本（`parseAttachmentRefsStrict` 且落在目标 `scheduled-drafts` 根下）；缺二进制或等长字节篡改包在 `verifyFullMigration` 与 `restoreFullMigration` 双层拒绝且目标库/工作区零改动。N22 用默认无参 `FileListTool()`/`FileReadTool()`/`FileWriteTool()` 完成「列出 → 读取 → 修改 → 以默认 `filesDir/workspace` 再次完整导出 → 新环境再次恢复」闭环，旧目标工作区同名文件不混入，非空旧默认工作区整体改名保留并在结果中给出路径。
+  - **全量首轮捕获的旧测试夹具契约冲突闭环（如实记录）**：第一轮对代码提交 `7c25afa` 的干净构建通过（JVM 310 项 0 失败、Lint 0 Error），全量隔离仪器首轮 **82/83 个测试类一次通过（通过 395/396 项）；唯一未通过的 `Round3DebugAndEstimatorPerfInstrumentedTest.appContainerStartupRecoveryMovesStaleReservedToReconcilablePendingReview` 独立复跑仍失败。根因是该旧夹具默认 `PRICED` 但价格快照为 null，期望 `reconcileAttempt` 按 0 元结算成功——这正是 N32 要求拒绝的异常路径（N32 专项测试类同轮 8/8 通过）。保留 N32 生产防护不变（缺快照 `PRICED` 仍留待核对，UI 另有手填账单金额与显式确认零费用人工通道），仅将旧夹具默认改为带有效价格快照的真实 `PRICED` 行，提交 `d7054ec116ded9532a1424333be0af8fcef5472c`（仅改 1 个测试源文件与 `CHANGELOG.md`，已推送核对远端一致）。定向 `Round3DebugAndEstimatorPerfInstrumentedTest`（6 项）与 `V87WaveAExistingApiRedTest`（8 项）14/14 全过后，在新提交 `d7054ec` 上**重新从头完整执行**干净 `git archive` 无缓存构建与全新目录全量隔离仪器复验（本节 5.1/5.2 即为第二轮全新全量结果，未沿用首轮通过类；首轮汇总副本与失败原始日志保留在本地 `full-instrumented-review3-final/` 和 `review3-full-run-round1.json`）。
+- **候选点 R2–R4 未列入本次选定范围的边界说明（如实交代，不冒充已改）**：
+  - R2（15 分钟审批超时后续队列暂停）：属于既定防误扣费的产品安全策略，非代码缺陷，本次保持该安全暂停语义。
+  - R3（队列同 position 排序不确定）：现有 DAO 查询已带确定性兜底排序 `ORDER BY position ASC, createdAt ASC, id ASC`；且 Wave A 已将队列位置分配与快照写入放进同一 Room 事务消除并发重号来源。
+  - R4（工具副作用中途进程终止）：现有代码已具备 `file_operations` 写前哈希快照、非终态运行恢复为中断且绝不自动重发等缓解；审查设想的完整逐工具操作状态账本表会新增数据表，违反本项目 Room v11 不加表硬约束且超出本次选定范围，留作后续架构评估项。
+  - **本轮全量首轮 UI 超时与复跑稳定性实测（如实记录，不写成首轮全过）**：本轮全量隔离仪器首轮一次通过 82/83 类；首轮未一次通过的类 ['com.example.dalyoko.harness.V81AcceptanceAndSearchIntegrationTest'] 在独立 `pm clear` 复跑中全部通过（复跑通过类数 1），最终覆盖 **83/83** 个测试类、类内 OK 计数 **396** 项。具体地，`V81AcceptanceAndSearchIntegrationTest.bug11_addExternalItemViaUiPreservesOriginalKeywordsMinCharsAndFailureCount` 首轮在等待验收卡状态文案时出现 `ComposeTimeoutException: Condition still not satisfied after 5000 ms`（首轮该类耗时 24.39 s，高于该类复跑与单独复测约 17.6–18.7 s 的常态耗时，属连续全量负载下首屏渲染超时，非业务断言错误）；复跑 10/10 通过（17.57 s），随后在同一隔离构建上连续 3 次独立复测该类均 10/10 通过（耗时分别约 18.36、18.67、18.26 s，日志目录 phaseB-v81-stability-1/2/3）。本报告不将复跑通过写成首轮全过。
+- **最终代码提交的干净树与全量隔离复验（本节数字由脚本直接读取当前 JSON 生成）**：代码提交 `d7054ec116ded9532a1424333be0af8fcef5472c`（`app/` 树 `c812140845a0c50fba2bef3be53053ab35ba3f65`），干净 `git archive` 目录禁用构建缓存运行 `testDebugUnitTest assembleDebug assembleRelease lintDebug` 通过，JVM **310** 项（失败 0、错误 0）、Lint Error **0**；全量隔离仪器枚举 **83** 个测试类，首轮一次通过 **82/83** 个测试类；首轮未通过的 1 个类为 ['com.example.dalyoko.harness.V81AcceptanceAndSearchIntegrationTest']，全部首轮结束后逐类再次 `pm clear` 并在全新独立进程复跑，复跑通过 1 个类，最终覆盖通过 **83/83** 个测试类（复跑与首轮分开如实记录，不冒充首轮全过）。 最终通过类覆盖测试项计数见第五节 5.2。
