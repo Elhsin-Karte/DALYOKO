@@ -1444,12 +1444,20 @@ class DeepSeekExportImporter(
             }
 
             val importsRoot = File(appContext.filesDir, "imports")
-            val safeConversation = safeName(conversationId).take(72).ifBlank { "conversation" } + "-" + shortHashHex(conversationId)
+            val baseConversation = safeName(conversationId)
+                .ifBlank { "conversation" }
+                .let { name -> if (name == "." || name == "..") "conversation" else name }
+            val safeConversation = if (baseConversation == conversationId) baseConversation else baseConversation.take(72) + "-" + shortHashHex(conversationId)
             val directory = File(importsRoot, safeConversation)
-            val safeFileId = safeName(fileId).take(48).ifBlank { "f" }
-            val safeFileName = safeName(fileName).ifBlank { "file" }.take(80)
-            val fileKeyHash = shortHashHex(fileId + "\n" + (exportPath ?: safePath))
-            val target = File(directory, "${safeFileId}-${fileKeyHash}_$safeFileName")
+            val baseFileId = safeName(fileId).ifBlank { "file" }
+            val baseFileName = safeName(fileName).ifBlank { "file" }.take(120)
+            val targetName = if (baseFileId == fileId && baseFileName == fileName && fileName.length <= 120) {
+                "${baseFileId}_$baseFileName"
+            } else {
+                val fileKeyHash = shortHashHex(fileId + Char(0).toString() + (exportPath ?: safePath))
+                "${baseFileId.take(48)}-${fileKeyHash}_${baseFileName.take(80)}"
+            }
+            val target = File(directory, targetName)
             val canonicalRoot = importsRoot.canonicalFile
             val canonicalDirectory = directory.canonicalFile
             val canonicalTarget = target.canonicalFile
