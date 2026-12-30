@@ -370,13 +370,13 @@ interface FileOperationDao {
     @Query("SELECT * FROM file_operations WHERE id = :id")
     suspend fun get(id: String): FileOperationEntity?
 
-    @Query("SELECT * FROM file_operations WHERE runId = :runId ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT * FROM file_operations WHERE runId = :runId ORDER BY rowid ASC")
     suspend fun getByRun(runId: String): List<FileOperationEntity>
 
-    @Query("SELECT * FROM file_operations WHERE runId = :runId AND relativePath = :relativePath ORDER BY createdAt DESC, rowid DESC LIMIT 1")
+    @Query("SELECT * FROM file_operations WHERE runId = :runId AND relativePath = :relativePath ORDER BY rowid DESC LIMIT 1")
     suspend fun getLatestForPath(runId: String, relativePath: String): FileOperationEntity?
 
-    @Query("SELECT * FROM file_operations WHERE runId = :runId AND relativePath = :relativePath ORDER BY createdAt ASC, rowid ASC")
+    @Query("SELECT * FROM file_operations WHERE runId = :runId AND relativePath = :relativePath ORDER BY rowid ASC")
     suspend fun getAllForPath(runId: String, relativePath: String): List<FileOperationEntity>
 
     @Query("SELECT * FROM file_operations WHERE runId = :runId ORDER BY createdAt ASC, rowid ASC")

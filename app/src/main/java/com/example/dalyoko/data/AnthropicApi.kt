@@ -149,6 +149,7 @@ class AnthropicApi(
                                             block["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.id = it }
                                             block["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.name = it }
                                             (block["input"] as? JsonObject)?.takeIf { it.isNotEmpty() }?.let { acc.startInput = it }
+                                            if (block.containsKey("input") && block["input"] !is JsonObject && block["input"] !is kotlinx.serialization.json.JsonNull) acc.rawNonObjectInput = block["input"].toString()
                                         }
                                     }
                                 }
@@ -436,14 +437,26 @@ class AnthropicApi(
             var name: String = ""
             val arguments = StringBuilder()
             var startInput: JsonObject? = null
+            var rawNonObjectInput: String? = null
 
             fun build(index: Int): ToolCall {
-                val raw = if (arguments.isNotBlank()) arguments.toString() else startInput?.toString() ?: "{}"
-                val valid = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                val raw = when {
+                    arguments.isNotBlank() -> arguments.toString()
+                    rawNonObjectInput != null -> rawNonObjectInput!!
+                    else -> startInput?.toString() ?: "{}"
+                }
+                val parsed = runCatching { Json.parseToJsonElement(raw) }.getOrNull()
+                val obj = parsed as? JsonObject
+                val err = when {
+                    obj != null -> null
+                    parsed == null -> "工具参数 JSON 解析失败（可能被截断或格式损坏），已拒绝执行"
+                    else -> "工具参数必须是 JSON 对象（非数组/null/标量），已拒绝执行"
+                }
                 return ToolCall(
                     id = id?.takeIf { it.isNotBlank() } ?: "toolu_stream_$index",
                     name = name.ifBlank { "unknown_tool" },
-                    argumentsJson = valid?.toString() ?: "{}",
+                    argumentsJson = if (obj != null) obj.toString() else raw,
+                    argumentsError = err,
                 )
             }
         }

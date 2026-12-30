@@ -24,6 +24,7 @@ data class ToolCall(
     val id: String,
     val name: String,
     val argumentsJson: String,
+    val argumentsError: String? = null,
 )
 
 data class ToolSpec(
@@ -96,6 +97,7 @@ enum class AgentStopReason {
     APPROVAL_DENIED,
     TOOL_ERROR,
     MODEL_ERROR,
+    EMPTY_RESPONSE,
 }
 
 data class AgentResult(

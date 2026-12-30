@@ -186,7 +186,8 @@ class DeepSeekApi(
                                 ?: throw IOException("Empty streaming response")
                             val content = StringBuilder()
                             val reasoning = StringBuilder()
-                            val toolBuilders = sortedMapOf<Int, StreamingToolCallAccumulator>()
+                            val toolBuilders = LinkedHashMap<String, StreamingToolCallAccumulator>()
+                            var lastTouchedSlotKey: String? = null
                             var usage: JsonObject? = null
                             var completed = false
                             var sawFinishReason: String? = null
@@ -244,9 +245,15 @@ class DeepSeekApi(
                                 }
 
                                 delta.toolCalls?.forEach { fragment ->
-                                    val index = fragment.index ?: 0
-                                    toolBuilders.getOrPut(index) { StreamingToolCallAccumulator() }
-                                        .append(fragment)
+                                    val slotKey = when {
+                                        fragment.index != null -> "idx:${fragment.index}"
+                                        !fragment.id.isNullOrBlank() -> "id:${fragment.id}"
+                                        lastTouchedSlotKey != null -> lastTouchedSlotKey!!
+                                        else -> "auto:0"
+                                    }
+                                    val acc = toolBuilders.getOrPut(slotKey) { StreamingToolCallAccumulator() }
+                                    acc.append(fragment)
+                                    lastTouchedSlotKey = slotKey
                                 }
                             }
 
@@ -259,7 +266,7 @@ class DeepSeekApi(
 
                             ModelResponse(
                                 content = content.toString(),
-                                toolCalls = toolBuilders.entries.map { (index, accumulator) ->
+                                toolCalls = toolBuilders.values.mapIndexed { index, accumulator ->
                                     accumulator.build(index)
                                 },
                                 reasoningContent = reasoning.toString(),
@@ -730,22 +737,35 @@ private class StreamingToolCallAccumulator {
     private var id: String? = null
     private var name: String = ""
     private val arguments = StringBuilder()
+    private var conflictError: String? = null
 
     fun append(fragment: StreamToolCallDelta) {
-        if (id.isNullOrBlank() && !fragment.id.isNullOrBlank()) {
-            id = fragment.id
+        val fid = fragment.id?.takeIf { it.isNotBlank() }
+        if (id.isNullOrBlank() && fid != null) {
+            id = fid
+        } else if (id != null && fid != null && id != fid) {
+            conflictError = "流式工具槽位出现冲突的 call id（$id 与 $fid），已拒绝合并执行"
         }
-        if (name.isBlank() && !fragment.function?.name.isNullOrBlank()) {
-            name = fragment.function?.name.orEmpty()
+        val fn = fragment.function?.name?.takeIf { it.isNotBlank() }
+        if (name.isBlank() && fn != null) {
+            name = fn
+        } else if (name.isNotBlank() && fn != null && name != fn) {
+            conflictError = "流式工具槽位出现冲突的工具名（$name 与 $fn），已拒绝合并执行"
         }
         arguments.append(fragment.function?.arguments.orEmpty())
     }
 
-    fun build(index: Int): ToolCall = ToolCall(
-        id = id?.takeIf { it.isNotBlank() } ?: "stream_call_$index",
-        name = name.ifBlank { "unknown_tool" },
-        argumentsJson = arguments.toString().ifBlank { "{}" },
-    )
+    fun build(index: Int): ToolCall {
+        val raw = arguments.toString().ifBlank { "{}" }
+        val validObj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        val err = conflictError ?: if (validObj != null) null else "流式工具参数不是合法 JSON 对象（可能被截断），已拒绝执行"
+        return ToolCall(
+            id = id?.takeIf { it.isNotBlank() } ?: "stream_call_$index",
+            name = name.ifBlank { "unknown_tool" },
+            argumentsJson = if (validObj != null) validObj.toString() else raw,
+            argumentsError = err,
+        )
+    }
 }
 
 @Serializable

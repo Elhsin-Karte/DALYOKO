@@ -248,22 +248,8 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             ?: return com.example.dalyoko.harness.TaskRunOutcome(
                 com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN, reason = "任务所属会话已不存在，保留待核对状态",
             )
-        if (task.providerProfileId.isNotBlank() && activeProfile.value.id != task.providerProfileId) {
-            runCatching {
-                database.scheduledTaskDao().upsert(
-                    task.copy(
-                        state = com.example.dalyoko.data.local.ScheduleStates.PENDING_CONFIRM,
-                        reason = "任务等待期间激活服务商已切换（任务确认时 ${task.providerProfileId}，当前 ${activeProfile.value.id}），已暂停未执行；请切回原服务商或使用重新绑定后再确认",
-                        updatedAt = System.currentTimeMillis(),
-                    ),
-                )
-            }
-            task.snapshotId?.let { sid -> runCatching { sendSnapshotManager.markPaused(sid, "当前激活服务商已切换，任务暂停待重新确认") } }
-            return com.example.dalyoko.harness.TaskRunOutcome(
-                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
-                reason = "当前激活服务商已切换（任务绑定 ${task.providerProfileId}，当前 ${activeProfile.value.id}），已暂停未发起模型请求；请核对后重绑或切回确认",
-            )
-        }
+        // Tasks execute on their pinned providerProfileId (never reroute to current activeProfile);
+        // snapshot admit below validates frozen provider/credential/env consistency before any model request.
         val allRows = repository.getAllMessages(cid)
         val allFiles = database.attachmentDao().getByConversation(cid)
 

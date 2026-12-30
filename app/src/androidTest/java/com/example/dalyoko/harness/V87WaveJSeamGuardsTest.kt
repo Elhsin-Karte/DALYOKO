@@ -85,7 +85,7 @@ class V87WaveJSeamGuardsTest {
     }
 
     @Test
-    fun t20SwitchingActiveProviderWhileTaskWaitingPausesBeforeAnyModelRun(): Unit = runBlocking {
+    fun t20SwitchingActiveProviderWhileTaskWaitingNeverReroutesTaskToNewProvider(): Unit = runBlocking {
         val db = newDb()
         val c = AppContainer(context, db)
         val cid = "c-wj-t20"
@@ -94,9 +94,24 @@ class V87WaveJSeamGuardsTest {
         val prevProvider = settings.activeProviderId.first()
         val prevModel = settings.defaultModel.first()
         val prevDemo = settings.demoModeEnabled.first()
+        val ss = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val acceptThread = kotlin.concurrent.thread(name = "t20-accept", isDaemon = true) {
+            while (!closed.get()) {
+                try {
+                    val s = ss.accept()
+                    accepted.incrementAndGet()
+                    runCatching { s.close() }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
         try {
             c.recovered.await()
             settings.setDemoMode(true)
+            withTimeout(5_000) { while (!c.isDemoModeActive()) delay(25) }
             db.conversationDao().insert(ConversationEntity(cid, "切换服务商测试", "m0", "deepseek-chat", 1L, 1L))
             db.messageDao().insert(MessageEntity("m0", cid, null, MessageRoles.USER, "hi", createdAt = 1L))
             val snap = c.sendSnapshotManager.createFromPlan(
@@ -107,20 +122,29 @@ class V87WaveJSeamGuardsTest {
                 branchLeafId = "m0", providerProfileId = DEEPSEEK_PROFILE_ID, model = "deepseek-chat",
                 permissionMode = AgentPermissionMode.CHAT.storageKey, snapshotId = snap.id, initialState = ScheduleStates.PENDING_CONFIRM,
             )
-            val otherProfile = ProviderProfile(id = otherId, type = ProviderType.OPENAI_COMPAT, label = "其他兼容服务商", baseUrl = "https://example.invalid/v1/", defaultModel = "model-x")
+            // User switches the active UI provider to another local endpoint while task is waiting.
+            val otherProfile = ProviderProfile(
+                id = otherId, type = ProviderType.OPENAI_COMPAT, label = "其他兼容服务商",
+                baseUrl = "https://127.0.0.1:${ss.localPort}/v1/", defaultModel = "model-other-x",
+            )
             settings.upsertProviderProfile(otherProfile)
-            settings.selectActiveProvider(otherId, "model-x")
+            settings.selectActiveProvider(otherId, "model-other-x")
             withTimeout(5_000) { while (c.activeProfile.value.id != otherId) delay(30) }
 
             val outcome = c.executeScheduledTask(db.scheduledTaskDao().get(task.id)!!)
-            assertEquals("T20: 等待期间切换激活服务商后必须暂停待重新确认而非直接跨服务商执行", TaskRunOutcome.RESULT_UNKNOWN, outcome.kind)
-            assertTrue("原因应说明服务商已切换：${outcome.reason}", outcome.reason.orEmpty().contains("服务商"))
+            delay(200)
+            assertEquals("T20: 快照任务在任务等待期间切换激活服务商时，既有 admit(checkActiveProfile=true) 应返回 RESULT_UNKNOWN 暂停待重新确认，实际 reason=${outcome.reason}", TaskRunOutcome.RESULT_UNKNOWN, outcome.kind)
+            assertTrue("原因应说明服务商切换需重新确认：${outcome.reason}", outcome.reason.orEmpty().contains("服务商") && outcome.reason.orEmpty().contains("确认"))
+            assertEquals("T20: 切换后的新服务商端点绝不能收到该持久任务的任何请求", 0, accepted.get())
             val runs = db.openHelper.writableDatabase.query("SELECT COUNT(*) FROM agent_runs WHERE conversationId = ?", arrayOf(cid)).use { if (it.moveToFirst()) it.getLong(0) else -1L }
-            assertEquals("切换服务商守卫触发时不得启动任何模型运行", 0L, runs)
-            val afterTask = db.scheduledTaskDao().get(task.id)!!
-            assertEquals(ScheduleStates.PENDING_CONFIRM, afterTask.state)
+            assertEquals("暂停路径不得启动任何模型运行记录", 0L, runs)
+            assertEquals("调度器任务状态保持 PENDING_CONFIRM 待用户重新确认，不被外部守卫改写或误置终态", ScheduleStates.PENDING_CONFIRM, db.scheduledTaskDao().get(task.id)!!.state)
+            assertEquals("用户切换的当前激活服务商设置也不被后台任务篡改", otherId, c.activeProfile.value.id)
             Unit
         } finally {
+            closed.set(true)
+            runCatching { ss.close() }
+            acceptThread.join(1000)
             runCatching { settings.selectActiveProvider(prevProvider, prevModel) }
             runCatching { settings.deleteProviderProfile(otherId) }
             runCatching { settings.setDemoMode(prevDemo) }

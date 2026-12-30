@@ -577,6 +577,7 @@ class TaskCoordinator(
                 AgentStopReason.COMPLETED -> RunStatuses.COMPLETED
                 AgentStopReason.TRUNCATED -> RunStatuses.TRUNCATED
                 AgentStopReason.MAX_STEPS -> RunStatuses.MAX_STEPS
+                AgentStopReason.EMPTY_RESPONSE -> RunStatuses.FAILED
                 else -> RunStatuses.FAILED
             }
             if (status == RunStatuses.TRUNCATED) error = null

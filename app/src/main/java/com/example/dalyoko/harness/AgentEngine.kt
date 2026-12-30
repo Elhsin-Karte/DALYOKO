@@ -21,6 +21,7 @@ class AgentEngine(
 ) {
     suspend fun run(
         initialMessages: List<AgentMessage>,
+        allowEmptyFinalResponse: Boolean = false,
         onMessage: suspend (AgentMessage) -> Unit = {},
         onDelta: suspend (ModelStreamDelta) -> Unit = {},
         steerInbox: SteerInbox? = null,
@@ -166,6 +167,15 @@ class AgentEngine(
                 }
 
                 if (response.toolCalls.isEmpty()) {
+                    if (response.content.isBlank() && !allowEmptyFinalResponse) {
+                        steps += AgentStep(
+                            AgentStepKind.ERROR,
+                            "模型空响应（未生成最终正文）",
+                            "服务商流式结束但未返回有效助手正文（可能仅含结束标记、usage 或推理片段），未记为成功完成，后续自动队列将暂停，真实费用记录已保留",
+                        )
+                        val lateSteerEmpty = steerInbox?.drain().orEmpty()
+                        return AgentResult(null, steps, AgentStopReason.EMPTY_RESPONSE, leftoverSteers = lateSteerEmpty)
+                    }
                     val assistant = AgentMessage(
                         role = AgentRole.ASSISTANT,
                         content = response.content,
@@ -201,6 +211,13 @@ class AgentEngine(
                         val reason = if (tool == null) "Tool not found: ${call.name}" else "Tool unavailable in current permission mode: ${call.name}"
                         steps += AgentStep(AgentStepKind.ERROR, "工具不可用", call.name)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: $reason", toolCallId = call.id))
+                        continue
+                    }
+
+                    val argValidationError = validateToolCallArguments(call, tool.spec)
+                    if (argValidationError != null) {
+                        steps += AgentStep(AgentStepKind.ERROR, "工具参数非法已拒绝执行", "${call.name}: $argValidationError")
+                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Invalid tool arguments (tool NOT executed): $argValidationError", toolCallId = call.id))
                         continue
                     }
 
@@ -256,4 +273,53 @@ class AgentEngine(
     companion object {
         const val CANCELLED_TOOL_RESULT = "ERROR: Tool execution cancelled before completion (turn interrupted)."
     }
+}
+
+internal fun validateToolCallArguments(call: ToolCall, spec: ToolSpec): String? {
+    call.argumentsError?.let { return it }
+    val raw = call.argumentsJson.trim().ifBlank { "{}" }
+    val obj = try {
+        kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject
+    } catch (_: Exception) {
+        null
+    } ?: return "参数必须是合法 JSON 对象"
+
+    val schema = runCatching {
+        kotlinx.serialization.json.Json.parseToJsonElement(spec.parametersJson) as? kotlinx.serialization.json.JsonObject
+    }.getOrNull() ?: return null
+
+    val reqArr = schema["required"] as? kotlinx.serialization.json.JsonArray
+    if (reqArr != null) {
+        for (el in reqArr) {
+            val prim = el as? kotlinx.serialization.json.JsonPrimitive ?: continue
+            val r = if (prim.isString) prim.content else continue
+            if (!obj.containsKey(r) || obj[r] is kotlinx.serialization.json.JsonNull) {
+                return "缺少必填参数 $r"
+            }
+        }
+    }
+
+    val props = schema["properties"] as? kotlinx.serialization.json.JsonObject
+    if (props != null) {
+        for ((name, schEl) in props) {
+            val v = obj[name]
+            if (v == null || v is kotlinx.serialization.json.JsonNull) continue
+            val schObj = schEl as? kotlinx.serialization.json.JsonObject ?: continue
+            val typeEl = schObj["type"] as? kotlinx.serialization.json.JsonPrimitive ?: continue
+            if (!typeEl.isString) continue
+            val t = typeEl.content
+            if (!matchesBasicJsonType(v, t)) return "参数 $name 类型应为 $t"
+        }
+    }
+    return null
+}
+
+private fun matchesBasicJsonType(v: kotlinx.serialization.json.JsonElement, type: String): Boolean = when (type) {
+    "string" -> v is kotlinx.serialization.json.JsonPrimitive && v.isString
+    "integer" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && v.content.toLongOrNull() != null
+    "number" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && v.content.toDoubleOrNull() != null
+    "boolean" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && (v.content == "true" || v.content == "false")
+    "object" -> v is kotlinx.serialization.json.JsonObject
+    "array" -> v is kotlinx.serialization.json.JsonArray
+    else -> true
 }

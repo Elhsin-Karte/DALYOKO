@@ -421,8 +421,13 @@ class FileRollbackManager(
 
     private val mutex = Mutex()
 
-    private suspend fun allRunOps(runId: String): List<FileOperationEntity> =
-        db.fileOperationDao().getByRun(runId).sortedWith(compareBy({ it.createdAt }, { it.id }))
+    internal var fullRunOpsFetchCountForTest: Int = 0
+
+    private suspend fun allRunOps(runId: String): List<FileOperationEntity> {
+        fullRunOpsFetchCountForTest++
+        // Ordered by SQLite implicit rowid (monotonic insertion order), never UUID lexicographic tie-break.
+        return db.fileOperationDao().getByRun(runId)
+    }
 
     /** Non-null only when all recorded operation workspaceKeys exist and agree on one canonical existing directory. */
     private fun strictWorkspaceFromOps(ops: List<FileOperationEntity>): WorkspaceFiles? {
@@ -477,6 +482,7 @@ class FileRollbackManager(
                 .sortedBy { it.relativePath }
             if (pending.isEmpty()) return@withContext RollbackResult(0, 0, 0, emptyList())
 
+            fullRunOpsFetchCountForTest = 0
             val ops = allRunOps(runId)
             val strictWs = strictWorkspaceFromOps(ops)
             val anyCommittedEvidence = pending.any { snap ->
@@ -507,7 +513,7 @@ class FileRollbackManager(
                 val ws = strictWs
                 try {
                     val persisted = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
-                        val pathOps = opsForSnapshot(allRunOps(runId), snapshot)
+                        val pathOps = opsForSnapshot(db.fileOperationDao().getAllForPath(runId, canonical), snapshot)
                         val committedOps = pathOps.filter { isCommittedState(it.commitState) }
                         val latestCommitted = committedOps.lastOrNull()
                         val expectedFinalHash = latestCommitted?.let { it.actualPostHash ?: it.expectedPostHash }
@@ -643,7 +649,7 @@ class FileRollbackManager(
         val snapshot = db.fileSnapshotDao().getForPath(runId, canonical)
             ?: throw IllegalArgumentException("未找到该路径的本轮快照")
         WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
-            val pathOps = opsForSnapshot(allRunOps(runId), snapshot)
+            val pathOps = opsForSnapshot(db.fileOperationDao().getAllForPath(runId, canonical), snapshot)
             snapshotImageProblem(snapshot, pathOps)?.let { throw IOException(it) }
             val snapshotBytes = snapshot.content
             val snapshotSha = snapshotBytes?.let { sha256HexBytes(it) }
