@@ -251,10 +251,12 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                 busy = true
                 val tmp = File(context.cacheDir, "full-mig-${UUID.randomUUID()}.dalyoko-full.zip")
                 try {
+                    statusText = "正在生成完整迁移包（一致性数据库快照、工作区与外部附件打包）…"
                     val r = FullMigrationEngine.exportFullMigration(tmp, container.database, formalWorkspaceDir, container.settingsStore, context)
                     if (r.ok) {
+                        statusText = "迁移包已生成，正在写入目标位置并回读 SHA-256 内容校验…"
                         val okCopy = writeLocalToUri(tmp, uri).ok
-                        statusText = if (okCopy) "完整迁移包已保存并通过校验（${r.tableCount} 张表、${r.rowCount} 行、${r.workspaceFileCount} 个工作区文件；不含 API Key）。" else "完整迁移包写入目标位置后回读 SHA-256 校验未通过，请重试"
+                        statusText = formatFullMigrationExportStatus(r, okCopy)
                     } else statusText = r.reason
                 } catch (ce: CancellationException) {
                     throw ce
@@ -314,10 +316,8 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                     val v = FullMigrationEngine.verifyFullMigration(p, container.database)
                     if (v.ok) {
                         verifiedFullFile = p; picked = null
-                        fullVerifyText = "完整迁移包校验通过：${v.tableCount} 张表、${v.rowCount} 行、${v.workspaceFileCount} 个工作区文件。完整迁移只恢复到全新空库（当前库非空时安全拒绝覆盖）；下方也可在隔离全新内存库做迁移预演验证。"
-                    } else {
-                        fullVerifyText = "完整迁移包校验未通过（未修改数据）：${v.reason}"
                     }
+                    fullVerifyText = formatFullMigrationVerifyStatus(v)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
@@ -568,7 +568,7 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                                 val tmpExt = File(context.cacheDir, "full-rehearsal-ext-${UUID.randomUUID()}")
                                 try {
                                     val r = FullMigrationEngine.restoreFullMigration(target, tmpDb, tmpWs, container.settingsStore, applyPreferences = false, targetExternalFilesDir = tmpExt)
-                                    statusText = (if (r.ok) "临时空库恢复演练成功：" else "临时空库恢复演练未通过：") + r.reason
+                                    statusText = formatFullMigrationRestoreStatus(r, rehearsal = true)
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (e: Exception) {
@@ -590,7 +590,7 @@ fun BackupRestoreDialog(container: AppContainer, onClose: () -> Unit) {
                                 try {
                                     val r = FullMigrationEngine.restoreFullMigrationToDefaultWorkspace(target, container.database, context.filesDir, container.settingsStore)
                                     partialPrefRetryFile = if (r.status == com.example.dalyoko.data.backup.FullMigrationStatus.PARTIAL_PREFERENCES_FAILED) target else null
-                                    statusText = if (r.ok) r.reason else r.reason
+                                    statusText = formatFullMigrationRestoreStatus(r, rehearsal = false)
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (e: Exception) {

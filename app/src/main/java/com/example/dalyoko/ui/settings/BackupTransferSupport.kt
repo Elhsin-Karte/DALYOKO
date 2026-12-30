@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import com.example.dalyoko.data.backup.FullMigrationResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -81,44 +82,103 @@ internal suspend fun writeFileToUriShaVerified(
     uri: Uri,
     openOutput: (Uri) -> OutputStream?,
     openInput: (Uri) -> InputStream?,
-): LocalWriteVerifyResult {
-    if (!file.isFile) return LocalWriteVerifyResult(false, "本地临时备份文件不存在")
-    val expectedSha = file.inputStream().buffered().use { sha256OfStream(it) }
-    val out = openOutput(uri) ?: return LocalWriteVerifyResult(false, "无法打开目标输出流")
+): LocalWriteVerifyResult = withContext(Dispatchers.IO) {
+    if (!file.isFile) return@withContext LocalWriteVerifyResult(false, "本地临时备份文件不存在")
+    val md = MessageDigest.getInstance("SHA-256")
+    var copied = 0L
     try {
+        val out = openOutput(uri) ?: return@withContext LocalWriteVerifyResult(false, "无法打开目标输出流")
         out.use { sink ->
-            file.inputStream().buffered().use { src -> src.copyTo(sink, 64 * 1024) }
+            file.inputStream().buffered().use { src ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = src.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        sink.write(buf, 0, n)
+                        md.update(buf, 0, n)
+                        copied += n
+                    }
+                }
+            }
             sink.flush()
         }
     } catch (ce: CancellationException) {
         throw ce
     } catch (e: Exception) {
-        return LocalWriteVerifyResult(false, "写入目标失败：${e.message ?: e.javaClass.simpleName}")
+        return@withContext LocalWriteVerifyResult(false, "写入目标失败：${e.message ?: e.javaClass.simpleName}")
     }
+    val expectedShaHex = md.digest().joinToString("") { "%02x".format(it) }
     val input = try {
         openInput(uri)
     } catch (ce: CancellationException) {
         throw ce
     } catch (e: Exception) {
-        return LocalWriteVerifyResult(false, "目标不支持回读校验：${e.message ?: e.javaClass.simpleName}")
-    } ?: return LocalWriteVerifyResult(false, "目标不支持回读校验")
+        return@withContext LocalWriteVerifyResult(false, "目标不支持回读校验：${e.message ?: e.javaClass.simpleName}")
+    } ?: return@withContext LocalWriteVerifyResult(false, "目标不支持回读校验")
     val actual = try {
         input.buffered().use { sha256OfStream(it) }
     } catch (ce: CancellationException) {
         throw ce
     } catch (e: Exception) {
-        return LocalWriteVerifyResult(false, "回读校验异常：${e.message ?: e.javaClass.simpleName}")
+        return@withContext LocalWriteVerifyResult(false, "回读校验异常：${e.message ?: e.javaClass.simpleName}")
     }
-    if (actual.first != expectedSha.first) {
-        return LocalWriteVerifyResult(false, "回读字节数不一致（期望 ${expectedSha.first}，实际 ${actual.first}）")
+    if (actual.first != copied) {
+        return@withContext LocalWriteVerifyResult(false, "回读字节数不一致（期望 $copied，实际 ${actual.first}）")
     }
-    if (actual.second != expectedSha.second) {
-        return LocalWriteVerifyResult(false, "回读 SHA-256 内容摘要不一致")
+    if (actual.second != expectedShaHex) {
+        return@withContext LocalWriteVerifyResult(false, "回读 SHA-256 内容摘要不一致")
     }
-    return LocalWriteVerifyResult(true, "SHA-256 回读校验一致")
+    return@withContext LocalWriteVerifyResult(true, "SHA-256 回读校验一致")
 }
 
 internal fun reduceVerifiedSelection(current: File?, verifiedNow: File?, preserveFile: File?): Pair<File?, File?> {
     val toDelete = current?.takeIf { it != verifiedNow && it != preserveFile }
     return verifiedNow to toDelete
+}
+
+internal fun formatFullMigrationExportStatus(r: FullMigrationResult, savedOk: Boolean): String {
+    if (!r.ok) return r.reason
+    if (!savedOk) return "完整迁移包写入目标位置后回读 SHA-256 校验未通过，请重试"
+    return if (r.externalMissingCount > 0L) {
+        val names = if (r.missingExternalNames.isNotEmpty()) {
+            " 缺失文件示例：${r.missingExternalNames.take(5).joinToString("、")}${if (r.externalMissingCount > 5) " 等" else ""}。"
+        } else ""
+        "完整迁移包已保存并通过内容校验，但有 ${r.externalMissingCount} 处有效附件原文件缺失未能打包（迁移后这些附件可能无法打开，请保留原设备数据）。" +
+            "已打包 ${r.externalFileCount} 个附件原文件、${r.workspaceFileCount} 个工作区文件、${r.rowCount} 行数据。$names"
+    } else {
+        "完整迁移包已保存并通过内容校验（${r.tableCount} 张表、${r.rowCount} 行、${r.externalFileCount} 个外部附件原文件、${r.workspaceFileCount} 个工作区文件；不含 API Key）。"
+    }
+}
+
+internal fun formatFullMigrationVerifyStatus(v: FullMigrationResult): String {
+    if (!v.ok) return "完整迁移包校验未通过（未修改数据）：${v.reason}"
+    val base = "完整迁移包校验通过：${v.tableCount} 张表、${v.rowCount} 行、${v.workspaceFileCount} 个工作区文件、${v.externalFileCount} 个外部附件原文件。"
+    val warn = when {
+        v.legacyFormatWarning != null -> " 警告：${v.legacyFormatWarning}"
+        v.externalMissingCount > 0L -> {
+            val names = if (v.missingExternalNames.isNotEmpty()) {
+                " 缺失文件：${v.missingExternalNames.take(5).joinToString("、")}${if (v.externalMissingCount > 5) " 等" else ""}。"
+            } else ""
+            " 警告：源端有 ${v.externalMissingCount} 处有效附件原文件缺失未能打包，恢复后可能无法打开。$names"
+        }
+        else -> ""
+    }
+    return base + warn + " 完整迁移只恢复到全新空库（当前库非空时安全拒绝覆盖）；下方也可在隔离全新内存库做迁移预演验证。"
+}
+
+internal fun formatFullMigrationRestoreStatus(r: FullMigrationResult, rehearsal: Boolean): String {
+    val prefix = if (rehearsal) (if (r.ok) "临时空库恢复演练成功：" else "临时空库恢复演练未通过：") else ""
+    val extra = buildString {
+        if (r.externalMissingCount > 0L && !r.reason.contains("缺失") && !r.reason.contains("未包含")) {
+            append(" 警告：有 ${r.externalMissingCount} 处有效附件原文件缺失未能打包，迁移后可能无法打开，请保留原设备数据。")
+        }
+        if (r.externalMissingCount > 0L && r.missingExternalNames.isNotEmpty() && r.missingExternalNames.none { r.reason.contains(it) }) {
+            append(" 缺失文件：${r.missingExternalNames.take(5).joinToString("、")}。")
+        }
+        if (r.legacyFormatWarning != null && !r.reason.contains("未包含")) {
+            append(" ${r.legacyFormatWarning}")
+        }
+    }
+    return prefix + r.reason + extra
 }

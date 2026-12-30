@@ -36,6 +36,8 @@ data class FullMigrationResult(
     val externalFileCount: Int = 0,
     val externalMissingCount: Long = 0L,
     val previousWorkspaceBackupPath: String? = null,
+    val missingExternalNames: List<String> = emptyList(),
+    val legacyFormatWarning: String? = null,
 )
 
 /**
@@ -169,6 +171,9 @@ object FullMigrationEngine {
         val externalEntries: List<WorkspaceFileEntry> = emptyList(),
         val externalSourcesByPath: Map<String, List<String>> = emptyMap(),
         val externalMissingCount: Long = 0L,
+        val missingExternalNames: List<String> = emptyList(),
+        val legacyFormatWarning: String? = null,
+        val isLegacyFormat: Boolean = false,
     )
 
     private fun validatePrefValueFormat(key: String, raw: String) {
@@ -277,24 +282,49 @@ object FullMigrationEngine {
                 validatePrefValueFormat(k, rawVal)
                 prefs[k] = rawVal
             }
+            val formatEl = root["formatVersion"]
+            val formatVersion = if (formatEl == null || formatEl is JsonNull) 1 else {
+                val prim = formatEl as? JsonPrimitive ?: throw IllegalArgumentException("清单 formatVersion 必须是整数")
+                require(!prim.isString) { "清单 formatVersion 必须是数字而非字符串" }
+                val v = prim.longOrNull ?: throw IllegalArgumentException("清单 formatVersion 非法：${prim.content}")
+                v.toInt()
+            }
+            require(formatVersion == 1 || formatVersion == 2) {
+                "不支持的完整迁移包格式版本 formatVersion=$formatVersion（支持 1、2）"
+            }
+            val hasExternalMetadata = root["externalFiles"] != null || root["missingExternalPaths"] != null
+            val strictExternalValidation = formatVersion >= 2 || hasExternalMetadata
+
             val extEl = root["externalFiles"]
             val extArr: JsonArray = when {
-                extEl == null || extEl is JsonNull -> JsonArray(emptyList())
+                extEl == null || extEl is JsonNull -> {
+                    if (strictExternalValidation) throw IllegalArgumentException("清单缺少 externalFiles 数组")
+                    JsonArray(emptyList())
+                }
                 extEl is JsonArray -> extEl
                 else -> throw IllegalArgumentException("清单 externalFiles 字段必须是数组")
             }
             val extEntries = WorkspaceBackupEngine.parseWorkspaceEntryArray(extArr)
             val extSources = HashMap<String, MutableList<String>>()
+            val seenSourceOwner = HashMap<String, String>()
             for (el in extArr) {
                 val o = el as? JsonObject ?: throw IllegalArgumentException("清单 externalFiles 存在非对象项")
                 val p = (o["path"] as? JsonPrimitive)?.content ?: throw IllegalArgumentException("externalFiles 项缺少 path")
                 val list = extSources.getOrPut(p) { ArrayList() }
                 val spEl = o["sourcePaths"]
-                if (spEl != null && spEl !is JsonNull) {
-                    val spArr = spEl as? JsonArray ?: throw IllegalArgumentException("externalFiles.sourcePaths 必须是字符串数组")
+                if (strictExternalValidation) {
+                    val spArr = spEl as? JsonArray
+                        ?: throw IllegalArgumentException("externalFiles 项 $p 缺少合法 sourcePaths 数组")
+                    require(spArr.isNotEmpty()) { "externalFiles 项 $p 的 sourcePaths 为空，无法映射数据库附件引用" }
+                    val seenInThisEntry = HashSet<String>()
                     for (s in spArr) {
                         val prim = s as? JsonPrimitive
-                        require(prim != null && prim.isString) { "externalFiles.sourcePaths 元素必须是字符串" }
+                        require(prim != null && prim.isString && prim.content.isNotBlank()) { "externalFiles.sourcePaths 元素必须是非空字符串" }
+                        require(seenInThisEntry.add(prim.content)) { "externalFiles 项 $p 的 sourcePaths 内部重复：${prim.content}" }
+                        val prevOwner = seenSourceOwner.putIfAbsent(prim.content, p)
+                        require(prevOwner == null) {
+                            "同一来源路径被映射到多个不同外部文件条目（后写覆盖拒绝）：${prim.content} 同时映射到 $prevOwner 与 $p"
+                        }
                         list.add(prim.content)
                     }
                 }
@@ -307,15 +337,67 @@ object FullMigrationEngine {
             }
             val extVerify = WorkspaceBackupEngine.verifyEntriesAgainstZip(zip, extEntries, EXTERNAL_PREFIX)
             require(extVerify.ok) { "外部附件包内校验失败：${extVerify.reason}" }
+
+            val allDbPaths = LinkedHashSet<String>()
+            val activeDbPaths = LinkedHashSet<String>()
+            val nameByPath = HashMap<String, String>()
+            for ((t, arr) in tablesMap) {
+                for (rowEl in arr) {
+                    val obj = rowEl as? JsonObject ?: continue
+                    scanRowLocalPaths(t, obj, allDbPaths, activeDbPaths, nameByPath)
+                }
+            }
+
             val missingEl = root["externalMissingCount"]
-            val extMissingCount = if (missingEl == null || missingEl is JsonNull) 0L else {
+            val declaredMissingCount = if (missingEl == null || missingEl is JsonNull) null else {
                 val prim = missingEl as? JsonPrimitive ?: throw IllegalArgumentException("externalMissingCount 必须是整数")
                 require(!prim.isString) { "externalMissingCount 必须是数字而非字符串" }
                 val v = prim.longOrNull ?: throw IllegalArgumentException("externalMissingCount 非法：${missingEl}")
                 require(v >= 0L) { "externalMissingCount 不能为负" }
                 v
             }
-            return ParsedBundle(root, roomVer, tablesMap, wsEntries, prefs, extEntries, extSources, extMissingCount)
+
+            val effectiveMissingCount: Long
+            val missingNames: List<String>
+            val legacyWarning: String?
+            val isLegacy: Boolean
+            if (strictExternalValidation) {
+                val missingArrEl = root["missingExternalPaths"]
+                val missingArr = missingArrEl as? JsonArray
+                    ?: throw IllegalArgumentException("清单缺少 missingExternalPaths 数组（声明未打包的来源路径以做引用完备校验）")
+                val missingSet = HashSet<String>()
+                for (el in missingArr) {
+                    val prim = el as? JsonPrimitive
+                    require(prim != null && prim.isString && prim.content.isNotBlank()) { "missingExternalPaths 元素必须是非空字符串" }
+                    require(missingSet.add(prim.content)) { "missingExternalPaths 存在重复来源路径：${prim.content}" }
+                }
+                val packedSourceSet = seenSourceOwner.keys
+                require(packedSourceSet.intersect(missingSet).isEmpty()) { "同一来源路径同时出现在 externalFiles 映射与 missingExternalPaths 中" }
+                val mappedUnion = packedSourceSet + missingSet
+                val unmapped = allDbPaths - mappedUnion
+                val undeclared = mappedUnion - allDbPaths
+                require(unmapped.isEmpty() && undeclared.isEmpty()) {
+                    "外部附件来源映射与数据库附件路径引用集合不一致：数据库有 ${unmapped.size} 处本地附件路径未在清单映射或缺失中声明" +
+                        (if (unmapped.isNotEmpty()) "（如 ${unmapped.take(2)}）" else "") +
+                        (if (undeclared.isNotEmpty()) "；清单另有 ${undeclared.size} 处非数据库引用的多余映射" else "")
+                }
+                val computedActiveMissing = activeDbPaths.count { it in missingSet }.toLong()
+                require(declaredMissingCount != null && declaredMissingCount == computedActiveMissing) {
+                    "清单 externalMissingCount=$declaredMissingCount 与按活跃引用核实的有效缺失数 $computedActiveMissing 不一致"
+                }
+                effectiveMissingCount = computedActiveMissing
+                missingNames = activeDbPaths.filter { it in missingSet }.toList().sorted().map { nameByPath[it] ?: File(it).name }
+                legacyWarning = null
+                isLegacy = false
+            } else {
+                val packedSourceSet = extSources.values.flatten().toSet()
+                val legacyUnpackedActive = activeDbPaths.filter { it !in packedSourceSet }.toList().sorted()
+                effectiveMissingCount = legacyUnpackedActive.size.toLong()
+                legacyWarning = "该迁移包由旧版本创建（格式 formatVersion=$formatVersion），未包含完整的聊天附件原文件；按数据库记录估算约 $effectiveMissingCount 处有效附件本地文件可能无法打开。恢复后请先核对附件，在确认无误前请保留原设备数据。"
+                missingNames = legacyUnpackedActive.take(20).map { nameByPath[it] ?: File(it).name }
+                isLegacy = true
+            }
+            return ParsedBundle(root, roomVer, tablesMap, wsEntries, prefs, extEntries, extSources, effectiveMissingCount, missingNames, legacyWarning, isLegacy)
         }
     }
 
@@ -353,7 +435,9 @@ object FullMigrationEngine {
             val prefsMap = settingsStore.exportWhitelistedPreferences()
             val wsBefore = workspaceMetaMap(workspaceDir, targetFile.canonicalPath, tmpFile.canonicalPath)
 
-            val rawLocalPaths = LinkedHashSet<String>()
+            val allRawPaths = LinkedHashSet<String>()
+            val activeRawPaths = LinkedHashSet<String>()
+            val nameByPath = HashMap<String, String>()
             // Short consistent DB snapshot transaction: stream each table's rows one-by-one into per-table staging files
             // (never holds all tables' JSON objects or byte arrays in memory simultaneously).
             db.withTransaction {
@@ -370,7 +454,7 @@ object FullMigrationEngine {
                                 firstRow = false
                                 val rowObj = rowToJson(c, cols)
                                 out.write(rowObj.toString().toByteArray(Charsets.UTF_8))
-                                collectRowLocalPaths(t, rowObj, rawLocalPaths)
+                                scanRowLocalPaths(t, rowObj, allRawPaths, activeRawPaths, nameByPath)
                                 rowCount++
                             }
                         }
@@ -387,18 +471,13 @@ object FullMigrationEngine {
             val canonRelMap = LinkedHashMap<String, String>()
             val relToFile = LinkedHashMap<String, File>()
             val relToRawSources = LinkedHashMap<String, LinkedHashSet<String>>()
-            val missingPaths = ArrayList<String>()
-            for (raw in rawLocalPaths.sorted()) {
+            val packedSourceSet = LinkedHashSet<String>()
+            for (raw in allRawPaths.sorted()) {
                 val f = File(raw)
-                if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) {
-                    missingPaths += raw
-                    continue
-                }
+                if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) continue
                 val canon = runCatching { f.canonicalFile }.getOrDefault(f.absoluteFile)
-                if (!canon.isFile) {
-                    missingPaths += raw
-                    continue
-                }
+                if (!canon.isFile) continue
+                packedSourceSet.add(raw)
                 val rel = canonRelMap.getOrPut(canon.path) {
                     val r = plannedExternalRelativePath(canon, usedRels)
                     relToFile[r] = canon
@@ -407,6 +486,10 @@ object FullMigrationEngine {
                 }
                 relToRawSources.getValue(rel).add(raw)
             }
+            val unpackedRawSet = allRawPaths - packedSourceSet
+            val activeMissingList = activeRawPaths.filter { it in unpackedRawSet }.toList().sorted()
+            val activeMissingCount = activeMissingList.size.toLong()
+            val activeMissingNames = activeMissingList.map { nameByPath[it] ?: File(it).name }
             val extMetaBefore = relToFile.values.associate { it.path to (it.length() to it.lastModified()) }
             val extEntries = ArrayList<WorkspaceFileEntry>(relToFile.size)
 
@@ -440,7 +523,12 @@ object FullMigrationEngine {
                 val info = runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
                 val manifest = buildJsonObject {
                     put("kind", KIND)
-                    put("formatVersion", 1)
+                    put("formatVersion", 2)
+                    put("features", buildJsonArray {
+                        add(JsonPrimitive("workspace"))
+                        add(JsonPrimitive("preferences"))
+                        add(JsonPrimitive("external_attachments"))
+                    })
                     put("roomDbVersion", DALYOKO_DATABASE_VERSION)
                     put("versionName", info?.versionName ?: "8.6.2")
                     put("createdAt", System.currentTimeMillis())
@@ -457,7 +545,8 @@ object FullMigrationEngine {
                             })
                         }
                     })
-                    put("externalMissingCount", missingPaths.size.toLong())
+                    put("missingExternalPaths", buildJsonArray { for (mp in unpackedRawSet.sorted()) add(JsonPrimitive(mp)) })
+                    put("externalMissingCount", activeMissingCount)
                 }.toString().toByteArray(Charsets.UTF_8)
                 WorkspaceBackupEngine.writeBytesEntry(zos, MANIFEST, manifest, quota, simulateQuotaBytes)
             }
@@ -465,12 +554,13 @@ object FullMigrationEngine {
             val verified = verifyFullMigrationInternal(tmpFile, db)
             if (!verified.ok) throw IOException("完整迁移包导出后回读校验失败：${verified.reason}")
             WorkspaceBackupEngine.replaceTargetPreservingOld(tmpFile, targetFile, renameOp)
-            val missNote = if (missingPaths.isNotEmpty()) "；注意：${missingPaths.size} 处附件引用在源端已无本地文件未能打包（如 ${missingPaths.take(2).joinToString { File(it).name }}），恢复后将如实提示缺失" else ""
+            val missNote = if (activeMissingCount > 0L) "；注意：${activeMissingCount} 处有效附件原文件缺失未能打包（如 ${activeMissingNames.take(3).joinToString("、")}），恢复后可能无法打开，请保留源设备数据" else ""
             FullMigrationResult(
                 true,
                 "完整迁移包已生成并通过回读完整性校验（${tables.size} 张表、${wsEntries.size} 个工作区文件、${extEntries.size} 个外部附件原文件，不含任何 API Key）$missNote",
                 tables.size, tableCounts.values.sum(), wsEntries.size, databaseAndWorkspaceRestored = false,
-                externalFileCount = extEntries.size, externalMissingCount = missingPaths.size.toLong(),
+                externalFileCount = extEntries.size, externalMissingCount = activeMissingCount,
+                missingExternalNames = activeMissingNames,
             )
         } catch (ce: CancellationException) {
             tmpFile.delete()
@@ -490,9 +580,17 @@ object FullMigrationEngine {
     private fun verifyFullMigrationInternal(file: File, db: AppDatabase): FullMigrationResult = try {
         val parsed = parseAndValidateBundle(file, db)
         val totalRows = parsed.tablesJson.values.sumOf { it.size.toLong() }
+        val verifyReason = buildString {
+            append("完整迁移包校验通过")
+            when {
+                parsed.legacyFormatWarning != null -> append("（警告：${parsed.legacyFormatWarning}）")
+                parsed.externalMissingCount > 0L -> append("（警告：源端有 ${parsed.externalMissingCount} 处有效附件原文件缺失未能打包，恢复后可能无法打开。）")
+            }
+        }
         FullMigrationResult(
-            true, "完整迁移包校验通过", parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
+            true, verifyReason, parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
             externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+            missingExternalNames = parsed.missingExternalNames, legacyFormatWarning = parsed.legacyFormatWarning,
         )
     } catch (e: Exception) {
         FullMigrationResult(false, "完整迁移包校验未通过：${e.message ?: "格式错误"}")
@@ -837,19 +935,18 @@ object FullMigrationEngine {
                 return@withContext FullMigrationResult(
                     false,
                     "部分成功：数据库（${parsed.tablesJson.size} 张表、$totalRows 行）与 ${parsed.workspaceEntries.size} 个工作区文件已完整导入并保留，但白名单偏好写入失败（${e.message ?: "I/O 错误"}）。请使用「仅重试写入白名单偏好」功能重试，重试不会重复导入数据库或工作区文件。" +
-                        "外部附件原文件已一并导入 ${parsed.externalEntries.size} 个并更新本地路径引用。" +
-                        (if (parsed.externalMissingCount > 0L) "注意：源端导出时已有 ${parsed.externalMissingCount} 处附件引用对应本地文件缺失未能打包，相关记录保留但原文件仍缺失。" else ""),
+                        "外部附件原文件已一并导入 ${parsed.externalEntries.size} 个并更新本地路径引用。" + migrationMissingNoteForResult(parsed),
                     parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
                     status = FullMigrationStatus.PARTIAL_PREFERENCES_FAILED,
                     databaseAndWorkspaceRestored = true,
                     failedPreferenceKeys = parsed.preferences.keys.toList(),
                     externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+                    missingExternalNames = parsed.missingExternalNames, legacyFormatWarning = parsed.legacyFormatWarning,
                 )
             }
         }
         val prefNote = if (applyPreferences) "白名单非敏感偏好已写入并回读一致；" else "本次按演练模式未写入偏好；"
-        val extNote = "外部附件原文件已一并迁移 ${parsed.externalEntries.size} 个并更新本地路径引用至本机新目录。" +
-            (if (parsed.externalMissingCount > 0L) "注意：源端导出时已有 ${parsed.externalMissingCount} 处附件引用对应本地文件缺失未能打包，相关数据库记录已保留但原文件在新环境仍缺失。" else "")
+        val extNote = (if (parsed.isLegacyFormat) "" else "外部附件原文件已一并迁移 ${parsed.externalEntries.size} 个并更新本地路径引用至本机新目录。") + migrationMissingNoteForResult(parsed)
         FullMigrationResult(
             true,
             "完整迁移已恢复到全新环境（${parsed.tablesJson.size} 张表、$totalRows 行、${parsed.workspaceEntries.size} 个工作区文件）；${prefNote}非终态运行/队列/调度已全部置为待确认，绝不会自动重跑；API Key 未迁移，请重新输入。" + extNote,
@@ -857,6 +954,7 @@ object FullMigrationEngine {
             status = FullMigrationStatus.COMPLETE,
             databaseAndWorkspaceRestored = true,
             externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+            missingExternalNames = parsed.missingExternalNames, legacyFormatWarning = parsed.legacyFormatWarning,
         )
     }
 
@@ -969,17 +1067,58 @@ object FullMigrationEngine {
         }
     }
 
-    private fun collectRowLocalPaths(table: String, row: JsonObject, into: MutableSet<String>) {
+    private fun scanRowLocalPaths(
+        table: String,
+        row: JsonObject,
+        allOut: MutableSet<String>,
+        activeOut: MutableSet<String>,
+        names: MutableMap<String, String>,
+    ) {
         fun str(key: String): String? = (row[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        fun scanArr(raw: String?, isActive: Boolean) {
+            if (raw.isNullOrBlank()) return
+            val arr = runCatching { Json.parseToJsonElement(raw).jsonArray }.getOrNull() ?: return
+            for (el in arr) {
+                val o = el as? JsonObject ?: continue
+                val prim = o["localPath"] as? JsonPrimitive ?: continue
+                if (prim.isString && prim.content.isNotBlank() && prim.content != "null") {
+                    val p = prim.content
+                    allOut.add(p)
+                    if (isActive) activeOut.add(p)
+                    val fn = (o["fileName"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+                    if (fn != null) names.putIfAbsent(p, fn)
+                }
+            }
+        }
         when (table) {
             "attachments" -> {
                 val p = str("localPath")
-                if (!p.isNullOrBlank() && p != "null") into.add(p)
+                if (!p.isNullOrBlank() && p != "null") {
+                    allOut.add(p)
+                    activeOut.add(p)
+                    val fn = str("fileName")
+                    if (!fn.isNullOrBlank()) names.putIfAbsent(p, fn)
+                }
             }
-            "send_snapshots" -> extractLocalPathsFromJsonArray(str("attachmentManifestJson"), into)
-            "scheduled_tasks" -> extractLocalPathsFromJsonArray(str("attachmentRefsJson"), into)
-            "persistent_drafts" -> extractLocalPathsFromJsonArray(str("stagedJson"), into)
+            "send_snapshots" -> {
+                val status = str("status").orEmpty()
+                val isActive = status != "CONSUMED" && status != "CANCELLED"
+                scanArr(str("attachmentManifestJson"), isActive)
+            }
+            "scheduled_tasks" -> scanArr(str("attachmentRefsJson"), true)
+            "persistent_drafts" -> scanArr(str("stagedJson"), true)
         }
+    }
+
+    private fun migrationMissingNoteForResult(parsed: ParsedBundle): String {
+        if (parsed.legacyFormatWarning != null) {
+            val names = if (parsed.missingExternalNames.isNotEmpty()) "（如 ${parsed.missingExternalNames.take(5).joinToString("、")}）" else ""
+            return " 警告：${parsed.legacyFormatWarning}$names"
+        }
+        return if (parsed.externalMissingCount > 0L) {
+            val names = if (parsed.missingExternalNames.isNotEmpty()) "（如 ${parsed.missingExternalNames.take(3).joinToString("、")}）" else ""
+            "注意：有 ${parsed.externalMissingCount} 处有效附件原文件缺失未能打包$names，相关记录保留但原文件在新环境缺失，请保留原设备数据。"
+        } else ""
     }
 
     private fun remapJsonArrayLocalPaths(raw: String, pathMap: Map<String, String>): String {

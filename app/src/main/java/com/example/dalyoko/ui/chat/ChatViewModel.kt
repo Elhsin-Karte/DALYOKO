@@ -1770,22 +1770,23 @@ class ChatViewModel(
         jumpToSourceMessage(messageId, branchLeafId)
     }
 
-    private suspend fun cleanupUnreferencedScheduledBatch(batchId: String): Boolean {
-        val refsInTasks = runCatching {
-            container.database.query(
-                "SELECT COUNT(*) FROM scheduled_tasks WHERE attachmentRefsJson LIKE ?",
-                arrayOf("%$batchId%"),
-            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
-        }.getOrDefault(0L)
-        val refsInSnaps = runCatching {
-            container.database.query(
-                "SELECT COUNT(*) FROM send_snapshots WHERE attachmentManifestJson LIKE ?",
-                arrayOf("%$batchId%"),
-            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
-        }.getOrDefault(0L)
-        if (refsInTasks > 0L || refsInSnaps > 0L) return true
-        runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
-        return false
+    private suspend fun cleanupUnreferencedScheduledBatch(batchId: String): com.example.dalyoko.harness.BatchCleanupDecision {
+        val batchDir = File(File(container.context.filesDir, "scheduled-drafts"), batchId)
+        return com.example.dalyoko.harness.cleanupBatchOnlyIfUnreferenced(
+            batchDir,
+            countTaskRefs = {
+                container.database.query(
+                    "SELECT COUNT(*) FROM scheduled_tasks WHERE attachmentRefsJson LIKE ?",
+                    arrayOf("%$batchId%"),
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else throw IllegalStateException("引用计数查询无返回行") }
+            },
+            countSnapshotRefs = {
+                container.database.query(
+                    "SELECT COUNT(*) FROM send_snapshots WHERE attachmentManifestJson LIKE ?",
+                    arrayOf("%$batchId%"),
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else throw IllegalStateException("引用计数查询无返回行") }
+            },
+        )
     }
 
     fun enqueueCurrentDraftToPersistentSchedule() {
@@ -1878,13 +1879,16 @@ class ChatViewModel(
                 }
                 throw cancel
             } catch (e: Exception) {
-                val filesKeptBecauseReferenced = withContext(NonCancellable + Dispatchers.IO) {
+                val cleanupDecision = withContext(NonCancellable + Dispatchers.IO) {
                     cleanupUnreferencedScheduledBatch(batchId)
                 }
-                localError.value = if (filesKeptBecauseReferenced) {
-                    "任务已写入队列但后续步骤中断，任务与附件已保留在持久任务中心：${e.message?.take(120) ?: "请核对确认"}"
-                } else {
-                    "加入持久队列失败（草稿与附件已保留）：${e.message?.take(160) ?: "未知错误"}"
+                localError.value = when (cleanupDecision) {
+                    com.example.dalyoko.harness.BatchCleanupDecision.KEPT_REFERENCED ->
+                        "任务已写入队列但后续步骤中断，任务与附件已保留在持久任务中心：${e.message?.take(120) ?: "请核对确认"}"
+                    com.example.dalyoko.harness.BatchCleanupDecision.KEPT_UNKNOWN ->
+                        "加入持久队列中断且暂时无法确认附件引用状态，已保留附件文件未删除，请查看任务中心核对：${e.message?.take(120) ?: "未知错误"}"
+                    com.example.dalyoko.harness.BatchCleanupDecision.DELETED_UNREFERENCED ->
+                        "加入持久队列失败（草稿与附件已保留）：${e.message?.take(160) ?: "未知错误"}"
                 }
             }
         }

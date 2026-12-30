@@ -140,8 +140,14 @@ class HarnessRepository(private val database: AppDatabase) {
                     buildList { while (cur.moveToNext()) add(cur.getString(0)) }
                 }
             }.getOrDefault(emptyList())
+            val draftStagedBefore = runCatching {
+                database.query(
+                    "SELECT stagedJson FROM persistent_drafts WHERE conversationId IN (?, ?)",
+                    arrayOf(conversationId, "new:$conversationId"),
+                ).use { cur -> buildList { while (cur.moveToNext()) add(cur.getString(0)) } }
+            }.getOrDefault(emptyList())
             val paths = mutableSetOf<String>()
-            for (rawJson in snapManifestsBefore + taskRefsBefore) {
+            for (rawJson in snapManifestsBefore + taskRefsBefore + draftStagedBefore) {
                 runCatching {
                     val arr = org.json.JSONArray(rawJson)
                     for (i in 0 until arr.length()) {
@@ -193,22 +199,42 @@ class HarnessRepository(private val database: AppDatabase) {
             val roots = listOf("chat-files", "imports", "restored-attachments", "queued-drafts", "scheduled-drafts").mapNotNull { sub ->
                 runCatching { java.io.File(filesDir, sub).canonicalFile }.getOrNull()
             }
-            val remainingCanonical = attachmentDao.getAllLocalPaths().mapTo(HashSet()) { raw ->
-                runCatching { java.io.File(raw).canonicalPath }.getOrDefault(raw)
+            val referencedPaths = HashSet<String>()
+            val corruptJsonBlobs = ArrayList<String>()
+            fun addPathStr(p: String?) {
+                if (p.isNullOrBlank() || p == "null") return
+                referencedPaths.add(p)
+                referencedPaths.add(runCatching { java.io.File(p).canonicalPath }.getOrDefault(p))
             }
-            val remainingManifestBlob = buildString {
-                val cur1 = database.query("SELECT attachmentManifestJson FROM send_snapshots", emptyArray<Any?>())
-                cur1.use { c -> while (c.moveToNext()) append(c.getString(0)).append('\n') }
-                val cur2 = database.query("SELECT attachmentRefsJson FROM scheduled_tasks", emptyArray<Any?>())
-                cur2.use { c -> while (c.moveToNext()) append(c.getString(0)).append('\n') }
+            fun scanJsonColumn(sql: String) {
+                val cur = database.query(sql, emptyArray<Any?>())
+                cur.use { c ->
+                    while (c.moveToNext()) {
+                        val raw = c.getString(0) ?: continue
+                        val parsedOk = runCatching {
+                            val arr = org.json.JSONArray(raw)
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                if (obj.has("localPath") && !obj.isNull("localPath")) {
+                                    addPathStr(obj.optString("localPath", ""))
+                                }
+                            }
+                        }.isSuccess
+                        if (!parsedOk) corruptJsonBlobs.add(raw)
+                    }
+                }
             }
+            attachmentDao.getAllLocalPaths().forEach { addPathStr(it) }
+            scanJsonColumn("SELECT attachmentManifestJson FROM send_snapshots")
+            scanJsonColumn("SELECT attachmentRefsJson FROM scheduled_tasks")
+            scanJsonColumn("SELECT stagedJson FROM persistent_drafts")
             for (raw in candidatePaths) {
                 runCatching {
                     val f = java.io.File(raw).canonicalFile
                     val ownerRoot = roots.firstOrNull { r -> f.path.startsWith(r.path + java.io.File.separator) }
                         ?: return@runCatching
-                    if (f.canonicalPath in remainingCanonical) return@runCatching
-                    if (remainingManifestBlob.contains(f.path)) return@runCatching
+                    if (f.canonicalPath in referencedPaths || f.path in referencedPaths) return@runCatching
+                    if (corruptJsonBlobs.isNotEmpty() && corruptJsonBlobs.any { it.contains(f.path) }) return@runCatching
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@runCatching
                     f.delete()
                     // Non-recursive delete only removes now-empty per-batch/per-conversation subdirectories.
