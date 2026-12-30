@@ -1,5 +1,10 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 第四轮干净全量首轮捕获回归修复（N39 目标 filesDir 尚未创建边界）
+
+- **问题（全量回归实证）**：第四轮第一轮干净全量（代码提交 `b00d431c`）中 92 个测试类首轮 91 类一次通过，唯一未通过类 `V87WaveCGreenGuardsTest` 的 `externalResultFieldsAndPartialPreferenceFailureKeepActivatedWorkspaceAndAttachments` 在独立 `pm clear` 复跑仍失败：`FileNotFoundException: .../devB/files/.dalyoko-full-mig-pending.json.tmp: open failed: ENOENT`。根因是 Wave G 新增的 N39 迁移标记写入前未创建目标 `targetFilesDir`（全新模拟设备 `files/` 目录在磁盘上尚不存在时写标记即抛 `ENOENT`）；Wave G 定向测试因预先写入旧 `workspace/old.txt` 顺带创建了父目录而未覆盖该裸目录路径。
+- **修复**：`restoreFullMigrationToDefaultWorkspace` 在 `nonEmptyTablesForMigration` 空库校验通过之后、移动默认工作区之前创建 `canonFilesDir`（非空目标拒绝时磁盘仍零改动），并在 `writePendingMarker` 内兜底确保标记父目录存在。新增常驻 seam 测试 `n39FreshNonExistentTargetFilesDirCreatesParentsAndRestoresCleanly` 覆盖「目标 `filesDir` 完全不存在时完整恢复（含附件重映射）」与「同一裸目录在数据库提交前取消时原样传播 `CancellationException` 且不残留标记/新文件/备份目录」。Room v11 表/列/索引与 `AppDatabase.kt` 零改动。
+
 ## 8.6.2 外部第四轮可靠性审查 N36–N57 修复（Wave G：插话确认、迁移取消恢复与文档称呼）
 
 - **N53 未送达插话首写即 PAUSED**：`TaskCoordinator` 正常结束残留插话与 `finally` 剩余插话两处落队都直接在 `createQueuedSnapshot` 内传入 `initialStatus = SendSnapshotStatuses.PAUSED` 与 `pauseReasonOverride`（`createQueuedSnapshot` 内部同一事务同时写 `PAUSED` 快照与 `queued_sends` 行），去掉随后单独的 `markPaused`，消除 `QUEUED → PAUSED` 之间的自动调度窗口。去掉静默 `runCatching`：写入失败时记录 `STEER_PRESERVE_FAILED` 运行步骤并把未送达插话原文片段写入用户可见错误提示/步骤详情。数据库级触发器测试强制要求 INSERT 时 `status='PAUSED'`：旧代码插入 `QUEUED` 被触发器拒绝且异常被吞导致插话整行丢失（RED），修复后单事务落 PAUSED 与队列行且不自动发模型。

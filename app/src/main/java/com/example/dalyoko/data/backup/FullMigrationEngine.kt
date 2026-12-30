@@ -983,6 +983,9 @@ object FullMigrationEngine {
                     nonEmpty.joinToString { (t, n) -> "$t（$n 行）" } + "，已拒绝混入历史数据且目标未改动",
             )
         }
+        if (!canonFilesDir.isDirectory && !canonFilesDir.mkdirs() && !canonFilesDir.isDirectory) {
+            return@withContext FullMigrationResult(false, "无法创建目标 filesDir 目录，未开始恢复")
+        }
         var backupWs: File? = null
         var hadEmptyWs = false
         if (defaultWs.exists()) {
@@ -1090,6 +1093,7 @@ object FullMigrationEngine {
             put("wsShas", buildJsonObject { for ((k, v) in wsShas) put(k, JsonPrimitive(v)) })
         }
         val tmp = File(markerFile.parentFile, "${markerFile.name}.tmp")
+        markerFile.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
         tmp.writeText(obj.toString(), Charsets.UTF_8)
         if (!tmp.renameTo(markerFile)) {
             markerFile.writeText(obj.toString(), Charsets.UTF_8)

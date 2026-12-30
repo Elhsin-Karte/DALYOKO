@@ -173,4 +173,59 @@ class V87WaveGSeamGuardsTest {
         assertEquals("returnUnackedToFront 后 closeAndDrain 不得把同一条同时算两次", listOf("A", "B"), rest2)
         Unit
     }
+
+    @Test
+    fun n39FreshNonExistentTargetFilesDirCreatesParentsAndRestoresCleanly(): Unit = runBlocking {
+        val root = File(context.cacheDir, "n39-bare-${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+        val wsSrc = File(root, "ws-src").apply { mkdirs() }
+        File(wsSrc, "new.txt").writeText("NEW_WORKSPACE_DATA")
+        val attBytes = "BARE_DIR_ATTACHMENT".toByteArray()
+        val srcAtt = File(root, "src-files/chat-files/cb/att.pdf").apply { parentFile?.mkdirs(); writeBytes(attBytes) }
+        val srcDb = newDb()
+        srcDb.conversationDao().insert(ConversationEntity("cb", "会话", "m1", "deepseek-chat", 1L, 1L))
+        srcDb.messageDao().insert(MessageEntity("m1", "cb", null, MessageRoles.USER, "hi", createdAt = 1L))
+        srcDb.attachmentDao().insert(com.example.dalyoko.data.local.AttachmentEntity("attB", "cb", "m1", "fb", "att.pdf", "application/pdf", srcAtt.length(), srcAtt.absolutePath, createdAt = 1L))
+        val zip = File(root, "full.zip")
+        assertTrue(FullMigrationEngine.exportFullMigration(zip, srcDb, wsSrc, SettingsStore(context), context).ok)
+
+        // 1) Complete restore into a targetFilesDir that does not exist on disk at all
+        val bareFiles = File(root, "brand-new-device/files")
+        assertFalse("前置条件：目标 filesDir 尚未在磁盘创建", bareFiles.exists())
+        val dstDb = newDb()
+        val dstDb2 = newDb()
+        val cancelFiles = File(root, "brand-new-device-2/files")
+        assertFalse("前置条件：取消场景目标 filesDir 尚未创建", cancelFiles.exists())
+        try {
+            val r = FullMigrationEngine.restoreFullMigrationToDefaultWorkspace(zip, dstDb, bareFiles, SettingsStore(context), applyPreferences = true)
+            assertTrue("全新未创建的目标 filesDir 恢复必须成功：${r.reason}", r.ok)
+            assertTrue(r.databaseAndWorkspaceRestored)
+            assertEquals("NEW_WORKSPACE_DATA", File(bareFiles, "workspace/new.txt").readText())
+            val restoredAtt = dstDb.attachmentDao().getByConversation("cb").single()
+            assertNotNull(restoredAtt.localPath)
+            assertArrayEquals(attBytes, File(restoredAtt.localPath!!).readBytes())
+            assertTrue(File(restoredAtt.localPath!!).canonicalPath.startsWith(bareFiles.canonicalPath + File.separator))
+            assertFalse(File(bareFiles, ".dalyoko-full-mig-pending.json").exists())
+
+            // 2) Cancellation before DB commit on another bare non-existent targetFilesDir must not fail with ENOENT and must leave no marker/backup shell
+            FullMigrationEngine.beforeDbCommitHookForTest = { throw CancellationException("cancel before commit on bare dir") }
+            val err = try {
+                runCatching { FullMigrationEngine.restoreFullMigrationToDefaultWorkspace(zip, dstDb2, cancelFiles, SettingsStore(context), applyPreferences = false) }.exceptionOrNull()
+            } finally {
+                FullMigrationEngine.beforeDbCommitHookForTest = null
+            }
+            assertTrue("取消异常应原样传播而非 ENOENT，实际 $err", err is CancellationException)
+            assertFalse(File(cancelFiles, ".dalyoko-full-mig-pending.json").exists())
+            assertFalse("原本不存在的工作区取消后不应留下新文件 new.txt", File(cancelFiles, "workspace/new.txt").exists())
+            assertTrue(cancelFiles.listFiles().orEmpty().none { it.name.startsWith("workspace-pre-migration-backup-") })
+            assertEquals(0L, countRows(dstDb2, "conversations"))
+            Unit
+        } finally {
+            FullMigrationEngine.beforeDbCommitHookForTest = null
+            srcDb.close()
+            dstDb.close()
+            dstDb2.close()
+            root.deleteRecursively()
+        }
+        Unit
+    }
 }
