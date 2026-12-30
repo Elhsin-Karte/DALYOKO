@@ -1,256 +1,216 @@
-# DALYOKO（DALЁKO）—— Android 端个人 AI Agent 工作台
+# DALYOKO（DALЁKO）—— Android 本地优先的个人 AI Agent 工作台
 
-DALYOKO 是一款运行在 Android 手机上的原生 AI Agent 应用，使用 **Kotlin + Jetpack Compose + Room** 构建。它把多服务商大模型对话、非破坏性多分支消息树、DeepSeek 历史档案导入续聊、工作区文件工具、工具权限审批、人民币预算与费用账本、A/B 分支试做、可编辑上下文和聊天记录备份放在同一个本地应用里，**不依赖电脑常开**。
+DALYOKO 是一款运行在 Android 手机上的原生应用，使用 **Kotlin + Jetpack Compose + Room** 构建。它把多服务商大模型对话、非破坏性多分支消息树、DeepSeek 历史档案导入与结构修复、工作区文件工具与三档权限审批、人民币预算与费用账本、A/B 分支试做、可编辑上下文与当前对话记忆管理、应用级可靠持久队列与任务中心、三层数据保护与密码加密备份放在同一个本地应用里，**不依赖电脑常开**。
 
 - GitHub 仓库：<https://github.com/Elhsin-Karte/DALYOKO>
-- 评阅对应版本：分支 `main`。课程评阅具体对应的 Git commit SHA 以 Canvas PDF 主文档标注为准（README 位于提交内部，无法自引用自身 commit 哈希）。
-- 包名与数据库：正式包名 `com.example.dalyoko`（`versionName "1.0"`，`versionCode 1`），隔离测试包名 `com.example.dalyoko.validation`；本地数据库 **Room v11**。
-- 许可证：项目自身代码采用 [MIT License](LICENSE)；第三方组件遵循各自许可证（见文末「引用与复用的外部资源」）。
+- 评阅对应版本：分支 `main`。课程评阅具体对应的最终 Git commit SHA 以 Canvas PDF 主文档封面标注为准（README 位于仓库内部，无法在自身内容里自引用自身 commit 哈希）。本 README 对应代码版本为 **8.6.2**。
+- 包名、版本与数据库：正式包名 `com.example.dalyoko`（**versionName `"8.6.2"`，versionCode `80620`**），隔离测试包名 `com.example.dalyoko.validation`；本地数据库 **Room v11**（v1–v10 非破坏迁移至 v11）；`minSdk = 26`、`targetSdk = 37`、`compileSdk = 37`。
+- 许可证：项目自身代码采用 [MIT License](LICENSE)；第三方组件遵循各自许可证（见第七节）。隐私与数据迁移边界详见 [PRIVACY.md](PRIVACY.md)，版本变更记录见 [CHANGELOG.md](CHANGELOG.md)，后续计划见 [ROADMAP.md](ROADMAP.md)，参与开发见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- CI 状态说明（如实披露）：仓库提供完整 GitHub Actions 工作流模板 [`ci/android-ci.yml`](ci/android-ci.yml) 与启用说明 [`ci/README.md`](ci/README.md)。因当前推送凭据缺少 GitHub 要求的 `workflow` scope，该文件放在 `ci/` 目录而未激活到 `.github/workflows/`，故本 README **不展示、也不声称 GitHub Actions 已通过徽章**；本地与模拟器上的实际测试结果见第五节。
 
-> **关于离线演示与验证边界（请先读）**：本项目的「离线演示模式」是**本地脚本化的合成回复与合成工具数据**，用于在没有 API Key、不联网的情况下体验流式渲染、分支树、工具卡、试做与预算界面，**不是手机端离线大模型推理，也不代表真实模型的回答质量**。本文所有截图均为本机合成演示数据截图；自动化测试使用假模型 Provider、合成 ZIP 与本地回环 HTTP 服务器，**不调用真实付费 API**，也不使用任何真实私人聊天记录或密钥。
+> **关于离线演示与验证边界（请先读）**：本项目的「离线演示模式」是**本地脚本化的合成回复与合成工具数据**，用于在没有 API Key、不联网的情况下体验流式渲染、分支树、工具卡、试做与预算界面，**不是手机端离线大模型推理，也不代表真实模型的回答质量**。本文所有截图均为本机合成演示数据截图；自动化测试使用离线假 `ModelProvider`、MockWebServer（JVM）、本地回环 `127.0.0.1` `ServerSocket` HTTP 服务器与合成 ZIP，**不调用真实付费 API**，也不使用任何真实私人聊天记录或密钥。长上下文 7 状态 400 题与 8 维 600 题评测结果均为**离线合成题库与确定性规则读者验证**，不等同于真实付费模型记忆质量（见 5.5、5.6 节）。
 
 ---
 
 ## 一、项目背景与目标
 
-### 1. 面向谁、解决什么问题
+### 1. 面向谁、解决什么问题（同时回答第一次接触项目的用户七问）
 
-本项目面向需要在手机上长期处理个人聊天记录与学习/工作资料、同时在意 **API 花费**、**文件安全** 与 **数据可迁移性** 的用户（例如把多年 DeepSeek 对话导出后继续追问、整理化学/理工学习笔记与项目文档的学生和个人开发者）。
+**产品一句话定位**：DALYOKO 是一款本地优先的个人 AI 工作台，让用户长期保存、管理、分支和延续自己的 AI 对话与项目文件，并自主选择模型服务商。
 
-现有使用方式存在几个具体痛点：
+- **能干什么**：在手机上导入 DeepSeek 聊天导出 ZIP 继续多分支追问；让 AI 在工作区读写文件（有权限审批与写前快照可回滚）；用 A/B 试做比较两个分支方案并按段采用；查看和修正「模型这次会用到哪些记忆」；把聊天、工作区成果乃至整库数据导出备份并在换机时恢复。
+- **面向谁、为什么用**：面向在手机上长期处理 AI 对话、学习/实验资料与项目文档，同时在意 **API 花费**、**文件安全** 与 **数据可迁移性** 的使用者（例如把多年 AI 对话导出后在手机上续聊、整理理工/化学实验报告的用户）。现有网页端/云端客户端的痛点：长历史只能在电脑上翻阅、改写提问容易覆盖原分支；Agent 改文件过程黑盒难撤销；PDF/Word 上传后只有 `file_id` 导致本地预算估算偏低、先外发后发现超支；导出备份缺结构校验或不含工作区成果，换手机时「聊天回来了但实验报告 Word 丢了」。
+- **怎么安装、花不花钱**：按第三节构建安装 APK（正式包 `com.example.dalyoko`）。应用本身开源免费（MIT）；使用真实模型时采用 **BYOK（用户自填 API Key，按服务商账单自付模型调用费）**，且有人民币预算上限与严格预算保护；**不填 Key 的离线演示模式完全免费且零模型网络请求**。
+- **数据放在哪里、怎么导入旧聊天**：消息、分支、固定事实、账本保存在手机本地 Room（SQLite）数据库；附件与工作区文件保存在应用私有存储；API Key 经 Android Keystore 加密单独存放，绝不导出进备份。导入旧聊天：首页/抽屉「导入对话」选择 DeepSeek 官方导出 v3 ZIP（仓库自带合成示例 `examples/sample-deepseek-export.zip` 可直接试）。
 
-1. **历史档案难以续聊与分叉**：从网页端导出的长聊天记录只能在电脑上翻阅；在手机上继续讨论时，一旦重新提问或改写问题就容易覆盖原有脉络。
-2. **Agent 工具黑盒与副作用风险**：让模型读写文件、执行命令时，用户难以确认它会改哪些文件、改错了能不能撤销。
-3. **Token 与费用失控**：长上下文重复发送很贵；尤其是 PDF/Word 等附件上传到服务商后，模型请求里只有一个很短的 `file_id`，本地按字符估算严重偏低，预算检查若放在上传之后就会「先花钱/先外发，后发现超支」。
-4. **数据锁定与隐私顾虑**：聊天与附件分散在云端，导出备份缺少完整性校验；把 API Key 交给第三方客户端又担心泄露。
+现有使用方式的具体痛点与对应设计：
 
-### 2. 已完成的核心功能与完成判据
+1. **历史档案难续聊与分叉**：多分支非破坏消息树 + 检查点与「当前对话记忆」中心让用户看到并修正模型记忆。
+2. **Agent 工具黑盒与副作用风险**：三档权限 + 统一 `ExecutionPolicy` + 写前快照与哈希 CAS 回滚 + A/B 隔离试做按段采用。
+3. **Token 与费用失控**：严格预算在 `commit` 与附件上传前 Fail-Fast 拦截；两阶段预留—结算账本对断流/未知结果保留待核对而非伪装 ¥0。
+4. **数据锁定与灾难恢复缺口**：三层备份（聊天 `.dalyoko`/加密 `.dalyoko.enc`、工作区 `.dalyoko-ws.zip`、换机完整迁移 `.dalyoko-full.zip`）+ 严格引用/SHA-256 校验与「恢复后绝不自动重跑任务」。
+
+### 2. 已完成的核心功能与完成判据（版本 8.6.2，Room v11）
+
+包含早期基础能力以及 V8.3.2、V8.4、V8.5、V8.6 与 8.6.1–8.6.2 长期保护加固的全部落地实现（全部为真实逻辑代码，无占位桩）：
 
 | 模块 | 已实现功能 | 如何判断已完成 / 可检验入口 |
 | :--- | :--- | :--- |
-| 多模型接入 | 内置 DeepSeek 官方接口，支持自定义 OpenAI 兼容与 Anthropic Messages API 服务商配置；按 profile 独立 Key 存储（Android Keystore 加密） | 设置页添加/切换服务商；自定义地址强制 HTTPS；MockWebServer 测试校验请求头、模型字段与方言 |
-| 多分支消息树 | 编辑提问、重新生成、从历史节点续聊均新建分支而不覆盖旧节点；分支切换、叶分支列表、分支对比 | 分支树与对比页实时显示分叉点与差异；`BranchCompare` 单测与 UI 测试 |
-| DeepSeek 档案导入 | 支持官方导出 v3 ZIP（`manifest.json` + `chat_sessions/*.json`），预览索引、搜索、选择性导入、重复策略、缺失附件补全 | 导入页选择 ZIP → 预览 → 勾选 → 导入；仓库自带 `examples/sample-deepseek-export.zip` 可直接演示 |
-| 工作区与权限 | 「聊天 / 计划 / 执行」三档权限；文件读写与局部编辑、只读检索工具；写前快照与冲突安全回滚；工具审批卡 | 普通聊天零工具下发；未授权写入被拦截；写文件生成快照且回滚前核对当前哈希 |
-| 人民币预算与费用账本 | 发送前 Token 估算、每日/单任务预算与请求次数上限、预留—结算—待核对账本、缓存分类计价、严格预算模式 | 设置 → 「预算与费用账本（人民币）」；账本按次记录，**删除对话不会重置费用账本**；本轮新增严格预算附件上传前拦截（见第五节专项验收） |
-| A/B 分支试做 | 从同一节点创建 A/B 试做分支，共享总预算、独立文件沙盒、行级差异、整文件或按段采用、采用撤销、结果卡 | 试做页创建并执行 A/B → 对比差异 → 勾选部分段采用 → 撤销后原件逐字节恢复 |
-| 可编辑上下文 | 固定事实（硬约束）、消息引用、最近轮次保留、按需附件、工具组与权限取交集、分段摘要缓存与原文溯源 | 聊天上下文面板调整参数后显示 Token 预估、缓存复用段数与来源消息 |
-| 备份与恢复 | `.dalyoko` 聊天记录完整备份：单事务一致性快照、逐条目 SHA-256、导出落盘后回读核验、恢复前完整性校验、独立副本/合并两种恢复模式 | 设置 → 「聊天记录完整备份与恢复（.dalyoko）」；篡改或孤立附件备份在恢复前被拒绝 |
+| 多模型与服务商 | 内置 DeepSeek，自定义 OpenAI 兼容 / Anthropic Messages HTTPS 服务商；Key 按 profile 隔离加密；模型切换在请求体生效；动态服务商密钥提示（不写死 DeepSeek）与 `hasRealApiKey` 区分 | 设置页添加/切换服务商；MockWebServer 与回环 HTTP 校验请求头/模型字段；Compose 测试验证非 DeepSeek profile 提示显示对应服务商 label |
+| 多分支消息树 | 编辑提问、重新生成、历史节点续聊均新建分支不覆盖旧节点；分支切换、叶列表、分支对比；重试绑定最近失败 run 的用户消息 | 分支树/对比页实时显示分叉与差异；`BranchCompare` 与存储测试 |
+| DeepSeek 档案导入与结构修复 | 导出 v3 ZIP 预览/搜索/选择性导入/SKIP/COPY/REPAIR；共享 `analyzeSessionStructure` 检查重复消息 ID、缺父、自引用/父链环、非法当前叶、未知角色/片段；按会话选副本/修复到根/跳过；未知角色归档为 `SYSTEM` 保留 `SOURCE_ROLE` 片段且不进模型 | 缺父/环默认披露 `issues` 不阻断；重复 ID 拒绝 REPLACE；坏 JSON 保留「无法解析」与 `failed=1`；`DeepSeekExportImporterTest` 与 `V86DeepSeekImportRepairInstrumentedTest` 全过 |
+| 工作区、权限与文件回滚 | 聊天/计划/执行三档权限；文件读写编辑与只读检索；写前快照与哈希 CAS 回滚；统一 `ExecutionPolicy` 权限上限与运行间权限取交集 | `ExecutionPolicyInstrumentedTest`、`FileRollbackInstrumentedTest`、`V8BossAcceptanceInstrumentedTest` |
+| 人民币预算与发送安全 | 只读完整投影预算预估；日/任务预算与请求次数上限；预留—结算—待核对账本、缓存分项、人工对账、USD 汇率；严格预算附件上传前拦截；高风险发送复核卡（短文本直发）；`[BUDGET:CODE]` 分类；损坏价格保护；**结果未知重试前重复计费确认弹窗与账本术语映射** | `StrictAttachmentBudgetInstrumentedTest` 5 场景 + `V84SendSafetyAndBudgetInstrumentedTest` 全过 |
+| A/B 分支试做 | 冻结运行环境写入原子基线；首条消息同会话 `parentId` + 独立谱系表 + 来源前缀注入；路径锁内哈希 CAS 采用/撤销（第三方改动不覆盖转 `RESULT_REVIEW`）；按段采用与撤销；删除会话清全表但保留账本 | `V85ReliabilityAndBackupInstrumentedTest` A02/A08/A09 全过 |
+| 可编辑上下文与检查点 | 固定事实（跨压缩保留进根）、消息引用、最近轮次、按需附件（真正进模型 `contentBlocks` 与预算；列表超 8 个可展开并显示来源）；普通与可编辑压缩统一写元数据并继承工具范围/附件/摘要来源；只读「查看原文」与显式「从这里继续」分离；摘要全来源列表 | D01 百附件选 #93/#97 端到端测试、D02 工具集合精确断言、D04/D08 UI 测试、`CheckpointScopeTest` 全过 |
+| 当前对话记忆管理中心（8.6.1 新增） | 聊天菜单与可编辑上下文均可进入「当前对话记忆」：显示累计消息/字数与本次上下文构成（有效/已失效固定事实、摘要条目、有效引用、勾选附件与 Token 估算）；「查看实际发送内容」只读投影逐条预览；固定事实逐条展示来源/时间/分支/原文状态并支持**编辑持久化、标记失效/恢复（持久化于 DataStore 且同时从普通压缩与可编辑压缩/预览中排除）、只读查看原文不改续聊位置** | Compose UI 测试验证编辑后 DB 更新、标记失效后 DataStore 持久化与压缩/预览文本排除、查看原文后 `currentLeafId` 不变、只读投影无上传 |
+| 队列与截断/插话可靠性 | 应用级 `ChatQueueDrainer`（VM 销毁后仍推进）；FIFO 入队锁；提交落库后才释放队列行；提交前失败原位 `PAUSED`；孤儿 `ADMITTED` 恢复不重发；插话残留存 `PAUSED` 队列；`TRUNCATED` 保留正文显式预估确认续跑；草稿键隔离迁移 | `V85ReliabilityAndBackupInstrumentedTest` 与 JVM 插话/截断测试、`V85PersistentCenterAndTruncationUiInstrumentedTest` 全过 |
+| 持久任务中心 | 持久任务绑定完整发送快照与环境守卫；全任务搜索/筛选/排序/详情/确认/停止/重绑/删除；会话内卡片仅列本会话任务 | 持久任务中心 Compose 测试全过 |
+| 三层数据保护与加密（8.6.1 完善） | **第一层** `.dalyoko` / 密码加密 `.dalyoko.enc`（PBKDF2+AES-GCM、密码 ≥8 位与遗失警告、目标回读校验与健康卡）+ **选择性会话勾选导出**；**第二层**工作区文件备份 `.dalyoko-ws.zip`（旧备份 `.bak` 保护替换、配额失败不毁旧文件、SHA-256 清单回读、zip-slip 防护、仅恢复到空目录）；**第三层**换机完整迁移 `.dalyoko-full.zip`（全部用户表+工作区+白名单偏好，绝不含 API Key，空目标限制，事务内 FK 检查，恢复后非终态运行/队列/任务全部转中断/暂停/待确认**绝不自动重跑**，附临时空库演练按钮）；8.6.2 加固：清单表集合与逐表行数严格核对、全表空库判定（兼容默认工作区行，账本残留即拒）、偏好失败部分成功与「仅重试偏好」、回滚只删未改自建文件保留外部并发文件；**「数据与备份」概览状态卡** | 新增工作区/完整迁移/配额/篡改/零自动重跑测试；`.dalyoko` 全部既有备份测试（`DalyokoBackupInstrumentedTest`、`V84BackupIntegrityInstrumentedTest` 等）全过 |
+| 隐私模式与可观测 | **主动隐私模式 `FLAG_SECURE`**（设置开关默认关，实时禁止截屏与最近任务缩略图）；版本构建信息；停止摘要；可逆性徽标；脱敏诊断报告预览（去 Key/正文/私人路径） | 仪器测试用真实 `MainActivity` 窗口验证 `attributes.flags` 随开关设置/清除 `FLAG_SECURE`；`V832DiagnosticApprovalAndSettingsUiInstrumentedTest` 通过 |
 
-备份范围边界（如实说明）：`.dalyoko` 备份包含选定或全部会话的完整消息树（含所有分支）、可读取的本地附件字节、固定事实、手动引用与检查点元数据，**绝不导出 API Key**；它不包含整个工作区文件、完整费用账本与调度记录，不等同于整机全量应用迁移。若附件只有远程标识或本地缺失，会如实标记 `PARTIAL`（部分附件未打包）并列出缺失清单。
+备份范围边界速查（详见 [`docs/backup.md`](docs/backup.md)）：
+- 第一层聊天备份不含工作区非聊天文件、完整账本与全部偏好；状态卡会明确显示未纳入聊天备份的工作区文件数与大小。
+- 第三层完整迁移包含全表与工作区，但要求**目标全新空库空目录且数据库版本相同（Room v11）**，跨版本换版本请用第一层聊天备份；失效 pin 的本机标记不随备份迁移（恢复后 pin 默认有效）。
 
 ### 3. 最小可用流程（端到端主链路）
 
-> 导入 DeepSeek ZIP → 本地恢复多分支消息树并展示在对话页 → 用户输入新消息并选择服务商/模型/权限 → 组装上下文与预算预留 → 流式请求模型（离线演示则走本地合成 Provider）→ 流式落库回复 → 支持继续分叉、工具调用审批、文件快照与回滚、账本结算和完整备份。
+> 导入 DeepSeek ZIP（可选结构修复）→ Room v11 多分支消息树 → 输入新消息（或查看/编辑当前对话记忆）→ `TurnPlan` 投影（按需勾选附件 + 有效固定事实 + 来源前缀）→ 冻结发送快照与预算池 → 高风险复核（若命中）→ 严格预算预检查（前置拦截点）→ `commit` 落库 → 附件上传/复用 → 模型流式请求（或本地演示 Provider）→ 权限/工具循环与写前快照 → 账本结算 → 新分支落库 → 分叉对比、A/B 试做或三层备份导出。
 
 ---
 
 ## 二、课程知识与核心设计
 
-下面列出的数据结构、算法与复杂度均对应当前仓库真实源码，并给出选型理由与取舍。
-
 ### 2.1 有向树（消息分支树）与哈希索引路径重建
 
-- **数据模型**：Room 表 `messages` 中每条消息含 `id`（主键）与 `parentId`（父消息 ID），构成一棵非破坏的有向树（森林中的多棵树对应导入的多个会话；同一会话内为单根多分支树）。`conversations.currentLeafId` 只是「当前浏览/续聊指针」，指向任意叶或中间节点，**移动它不删除任何历史节点**。
-- **路径重建**（[`HarnessRepository.reconstructPath`](app/src/main/java/com/example/dalyoko/data/local/HarnessRepository.kt) 与 [`BranchCompare.reconstructBranchPath`](app/src/main/java/com/example/dalyoko/data/local/BranchCompare.kt)）：
-  1. 先用 `HashMap` / `associateBy` 把消息列表建成 `id → Message` 索引；
-  2. 从叶节点沿 `parentId` 向上回溯，用 `HashSet` 记录已访问节点防止父链损坏成环导致死循环；
-  3. 最后 `asReversed()` 得到「根 → 叶」顺序。
-  - **时间/空间**：设会话消息数为 $N$、目标分支深度为 $L$，建索引 $O(N)$，回溯 $O(L)$，合计 **$O(N + L)$ 时间、$O(N + L)$ 空间**；若索引已在外层建好，单次回溯仅 **$O(L)$**。
-  - **选型理由**：树结构天然表达「一个问题长出多个答案分支」。编辑重试只是在原父节点下追加新子节点，旧分支依然完整可达，彻底避免线性聊天「覆盖后找不回」的问题。
-- **叶分支枚举**（`listLeafSummaries`）：利用 `HashSet` 收集所有有活跃子节点的 `parentId` 集合，再对每个节点做一次 `id !in parentIdsWithActiveChild` 判断筛出叶节点（排除 `TOOL` 与 `STREAMING` 中间态）。
-  - **取舍分析**：用 $O(N)$ 额外哈希空间把「找出所有叶子」从朴素两重循环的 $O(N^2)$ 降到 **$O(N)$ 时间**。如实指出当前一个可优化点：随后为每个叶生成摘要时各自调用了一次 `reconstructBranchPath`（每次内部重建 `HashMap`），$K$ 个叶时总开销为 $O(K \cdot N)$；后续若共享一次外层 `byId` 索引可降为 $O(K \cdot L)$。分支极多（数千分支）的场景下这项优化有实际意义。
+- **数据模型**：`messages` 以 `id` 为主键、`parentId` 指向父节点，同一会话内构成非破坏多分支有向树；`currentLeafId` 是浏览/续聊指针，移动它不删除历史。跨会话来源用独立谱系表表达，避免破坏同会话父指针不变量。
+- **路径重建**（`reconstructPath`）：先用 `HashMap` 建 `id → Message` 索引（$O(N)$），从叶沿 `parentId` 向上回溯并用 `HashSet` 记录访问节点防父链成环死循环，最后逆序得到根→叶序列。总时间 **$O(N + L)$**、空间 **$O(N + L)$**（共享索引时单次回溯 **$O(L)$**）。
+- **叶分支枚举**：`HashSet` 收集有子节点的 `parentId` 集合后一次扫描筛选，把找叶子从朴素两重循环 $O(N^2)$ 降为 **$O(N)$**（空间换时间）。8.6.2 起 `listLeafSummaries` 与 `compareBranches` 共享同一次 `buildBranchIndex` 只读索引（$K$ 为叶数、$L_i$ 为各条路径长）：建表仅 $O(N)$ 一次，逐叶路径回溯共 $O(\sum L_i)$（星形树每路径 $L_i=2$ 即为 $O(K)$），加排序 $O(K \log K)$，总时间 **$O(N + \sum L_i + K \log K)$**，消除了逐叶重建哈希表的 $O(K \cdot N)$ 开销（5,000 叶星形树输入列表迭代建表次数实测 == 1）。
 
-### 2.2 最近公共前缀（LCA）与行级 LCS 动态规划 Diff
+### 2.2 最近公共前缀与行级 LCS 动态规划 Diff
 
-分支对比与 A/B 试做文件差异使用 **最长公共子序列（LCS）** 思想，代码位于 [`BranchCompare.kt`](app/src/main/java/com/example/dalyoko/data/local/BranchCompare.kt) 的 `diffTextLines` / `compareBranches` 与 [`TrialSegments.kt`](app/src/main/java/com/example/dalyoko/harness/trial/TrialSegments.kt)。
+代码位于 [`BranchCompare.kt`](app/src/main/java/com/example/dalyoko/data/local/BranchCompare.kt) 与 [`TrialSegments.kt`](app/src/main/java/com/example/dalyoko/harness/trial/TrialSegments.kt)。
 
-1. **分叉点定位**：两条根→叶路径按前缀逐位比较消息 ID，得到共同前缀长度 `common` 与 `lcaMessageId`（共同前缀最后一个节点）。时间 **$O(\min(L_1, L_2))$**。
-2. **公共前后缀裁剪**：行级 diff 先剥离完全相同的行前缀和后缀，只对真正分歧的中段 `midA`、`midB`（长度 $n'$、$m'$）建 DP 表。对多数「只改几行」的文本，裁剪后 $n', m'$ 很小，大幅减少计算量。
-3. **LCS 状态转移与正确性依据**：
-   - 定义 $dp[i][j]$ 为后缀 `midA[i:]` 与 `midB[j:]` 的最长公共子序列长度；
-   - 当 `midA[i] == midB[j]` 时 $dp[i][j] = dp[i+1][j+1] + 1$，否则 $dp[i][j] = \max(dp[i+1][j], dp[i][j+1])$；
-   - 自底向上填表（`i` 从 `lastIndex` 到 `0` 倒序、`j` 同理）保证依赖项已计算，随后从 `(0,0)` 按同样条件贪心回溯输出 `SAME / LEFT_ONLY / RIGHT_ONLY`。这满足最优子结构：首字符相等时必然存在一条包含该匹配的最长公共子序列，否则最优解必在「跳过 A 当前行」或「跳过 B 当前行」二者之一。
-4. **复杂度与时空/鲁棒性取舍**：
-   - 时间复杂度 **$O(n' \cdot m')$**。空间上 `diffTextLines` 使用扁平 `IntArray(rows * cols)`，**$O(n' \cdot m')$ 空间**（比二维 `Array<Array<Int>>` 少一层对象开销，缓存更友好）。
-   - **防御性上限**：当 $n' \times m' > 200{,}000$（`MAX_LCS_CELLS`）时，不再建 DP 表，退化为把分歧中段整体标为 `LEFT_ONLY` 再标 `RIGHT_ONLY`。这是一个**有意的工程取舍**：牺牲极端大段文本的「最小行级 diff」，换取严格有界的内存（约 0.8 MB 整数数组）与确定的快速响应，避免在手机上因用户粘贴数万行文本导致 OOM 或界面卡死。
-   - **按段采用中的逆序回放（`TrialSegments`）**：试做把 LCS 回溯得到的 `'S'/'D'/'I'` 操作流合并为连续变更段 `ChangeSegment`（用 `baseStartLine` 等字段记录基准行区间），中段阈值放宽到 `400,000` 格，超出时走回退分段。回放应用 `applyAllSegments` 时按 `baseStartLine` **从大到小降序**应用各段插入/删除——因为修改靠后的行不会改变靠前段落的行号，从本质上消除了补丁应用中的「行号偏移（offset shift）」问题，保证「基准 + 全部变更段」字节级可逆回放（有穷举/随机性质测试验证）。
+1. **分叉定位**：比较两条根→叶路径公共前缀得 `lcaMessageId`，时间 **$O(\min(L_1, L_2))$**。
+2. **公共前后缀裁剪**：先剥离完全相同的前/后缀行，只对分歧中段 $n'$、$m'$ 建扁平 `IntArray` DP 表。
+3. **LCS 转移与最优子结构**：行相等取 $dp[i+1][j+1]+1$，否则取 $\max(dp[i+1][j], dp[i][j+1])$，自底向上填表再正向回溯。时间 **$O(n'\cdot m')$**、空间 **$O(n'\cdot m')$**。
+4. **空侧免 DP 与单次顺序回放（8.6.2 优化）**：试做 `computeSegments` 在分歧中段任一侧为空（纯插入/纯删除）时直接构建单段，**完全不分配 LCS DP 表**（10 万行删至空不再建 100,001 行数组）；非空双侧仍超 `400,000` 格回退单段标注（分支对比 `diffTextLines` 超 `200,000` 格回退整段标注）。v2 精确行数组段在 `applyAllSegments` 中先核对原基准行切片匹配、再按 `baseStartLine` 升序一次顺序拼接，消除同位置反复 `removeAt` 的 $O(N^2)$ 元素搬移，同时保证行号零偏移与字节级撤销；无 `oldLines` 的历史旧段保留原兼容回放分支。
 
-### 2.3 文本分词、关键词索引与内容寻址摘要缓存
+### 2.3 关键词索引、内容寻址缓存与图同构重标号
 
-- **本地关键词提取**（`ContextSegments.extractKeywords`）：用正则匹配连续中文词段（2 字以上）与英文/数字标识符；对中文词段再滑窗生成二字组（bigram，例如 4 字词生成前若干 bigram 权重）写入 `LinkedHashMap<String, Int>` 计数。设文本长度为 $T$、不同 token 数为 $U$，统计时间 **$O(T)$**（哈希均摊 $O(1)$），排序取前 24 个关键词时间 **$O(U \log U)$**、空间 **$O(U)$**。
-- **分段摘要缓存键**（`segmentSummaryCacheKey`）：缓存键同时绑定摘要策略版本号（`CURRENT_SUMMARY_POLICY_VERSION`）、是否离线演示模式、模型服务商 profile、模型 ID 以及分段内容键，分段正文与附件/固定事实内容用 **SHA-256（`MessageDigest`）** 计算摘要指纹（`contentVersionOf`）。这样一旦原文被编辑、模型切换或摘要提示策略升级，缓存键随之改变，**不会误命中过期摘要**（哈希内容寻址思想）。
+- **关键词提取**：中文词段 bigram + 英文数字标识符写入 `LinkedHashMap` 计数，统计 **$O(T)$**、排序取前 24 个 **$O(U \log U)$**。
+- **SHA-256 内容寻址摘要缓存**：缓存键绑定策略版本、演示标志、模型 profile 与分段内容哈希，内容或模型一变即换键，避免陈旧摘要误命中。
+- **图同构重映射（独立副本）**：`convIdMap`/`msgIdMap`/`attIdMap` 等映射表统一重写表外键与嵌套 JSON 内引用，`INDEPENDENT_COPY` 下 `mapMsgRef` 不回退旧 ID（`DalyokoBackupEngine.kt:1093`），恢复前用 `HashMap msgId→convId` 在 $O(N)$ 内校验所有跨表引用归属。
 
-### 2.4 两阶段预算记账、并发互斥与 Fail-Fast 前置守卫
+### 2.4 两阶段预算状态机、Mutex 互斥与 Fail-Fast 前置守卫
 
-预算与费用核心在 [`BudgetGate.kt`](app/src/main/java/com/example/dalyoko/data/budget/BudgetGate.kt) 与 `DeepSeekApi.kt`。
+- **预留—结算状态机**：HTTP 前事务写 `RESERVED` 冻结上界，收到完整 `usage` 转 `SETTLED` 释放差额；取消/断流/残缺或矛盾 `usage` 转 `PENDING_REVIEW` 继续占额度，不伪装 ¥0。
+- **TOCTOU 互斥与溢出保护**：`Mutex.withLock` 配合 `store.transaction` 数据库事务双重包裹「读占用—算余额—写预留」临界区（跨 `BudgetGate` 实例共享同一 Room 库时事务同样串行化）；`Long` 微元 + `BigDecimal` 与 `Math.addExact`/`longValueExact` 防回绕；取消收尾用 `NonCancellable` 防账本悬空。
+- **Fail-Fast**：严格预算附件预检查在 `commit` 与上传前执行（`TaskCoordinator.kt:279`、`DeepSeekApi.kt:329` 双保险），`InputEstimator.hasUnboundedInput` 识别 `file`/`image` 块；拦截时 HTTP 为 0、草稿与暂存附件恢复。对「已发出但结果未知」的失败 run，重试前检查账本 `RESERVED`/`PENDING_REVIEW` 并弹重复计费确认（`ChatViewModel.kt:399`）。
 
-- **预留—结算两阶段状态机**：每次模型 HTTP 请求前在 Room 事务里写入 `RESERVED`（已预留额度并冻结 `max_tokens` 上界），收到流式结束后按实际 `usage` 结算为 `SETTLED` 并释放多余预留；遇到取消、断流或缺失/矛盾 `usage` 时不把费用伪造成 0，而是转入 `PENDING_REVIEW`（待核对）继续占用额度保护预算，4xx 明确拒绝类请求才释放预留。每日预算与任务池预算都在预留前校验。
-- **并发互斥防超支（TOCTOU 防护）**：`BudgetGate` 用 Kotlin `Mutex.withLock` 把「读池已占用 + 读日已占用 + 计算可用额度 + 写预留行」包成临界区，避免两个并发协程同时看到「还剩 ¥1」各自花 ¥0.8 导致合计超支。账本写入与取消收尾（`NonCancellable` 中的预留状态清理/转待核对）保证协程被取消时账本状态不悬空。
-- **整数与金额溢出防护**：金额内部一律用 `Long` 微元（1 元 = 1,000,000 微元）和 `BigDecimal` 运算，追加预算与费用相乘使用 `Math.addExact` / `longValueExact()`；溢出抛 `ArithmeticException` 时按安全方向转为 `PENDING_REVIEW` 或拒绝追加，绝不回绕成负数导致「越花余额越多」。残缺的 token 字段（缺输入或缺输出、`NaN`/负数/非数字）解析返回 `null` 进入待核对，绝不把缓存损坏当作 0。
-- **本轮核心修复：Fail-Fast 前置守卫（把无副作用的检查放在有副作用的操作之前）**：
-  - **原设计缺陷**：`TaskCoordinator` 原先把附件落库提交 `commit()` 和 `uploadDocument()` 放在最前，模型预算检查却在之后的 `withAttempt` 里；同时 `withAttempt` 有 `hasUnboundedInput` 参数却从未被调用方传入 `true`。结果严格预算模式下发送 PDF/Word 时，预算检查还没运行就已经把文件上传给服务商；而后续请求里只有 `file_id`，本地估算器只按十几个字符估算输入 Token。
-  - **修复后的执行顺序**：`严格预算检查与附件预算预检查（无网络副作用）` → `commit 消息与附件落库` → `上传文档 / 复用 remoteFileId` → `模型请求预算预留（再次校验 hasUnboundedInput）` → `模型 HTTP 请求`。前置守卫一旦拦截，数据库不插入新用户消息、`drafts` 暂存文件不删除、网络请求数为 **0**，`ChatViewModel` 通过预提交失败补偿表 `uncommittedSends` 把草稿文本和暂存附件列表完整恢复回输入框。
+### 2.5 图结构环检测、状态机、CAS 与事务性备份一致性
 
-### 2.5 其他数据结构应用一览
-
-| 场景 | 数据结构 / 算法 | 作用与复杂度要点 |
+| 场景 | 数据结构 / 算法 | 复杂度与取舍要点 |
 | :--- | :--- | :--- |
-| 导入父子链重建（`DeepSeekExportImporter`） | `HashMap<Long, String>` 源消息 ID → 新消息 ID 映射 + `LinkedHashMap` 保持插入顺序 | 把导出 JSON 的数字 `id`/`parent_id` 映射到 Room 全局唯一字符串 ID，映射 $O(1)$ 均摊查询，整会话导入线性 $O(n)$ |
-| 单条工具调用配对（`withStrictToolPairing`） | `ArrayList<String>` 待配对 `tool_call_id` 队列 + 配对修复 | 进程在工具批次中途被杀后，为缺失的 `tool_call` 补 `tool` 错误结果占位（内存中修复，不写假历史），保证模型 API 的调用配对约束 |
-| 工具并发与队列串行 | `ConcurrentHashMap`、`synchronized(jobs)`、`Mutex` | 同一会话同一时刻只运行一个任务协程；工具审批、流式插话收件箱（`SteerInbox`）按状态机消费 |
-| 备份与恢复一致性 | 单 Room 事务快照 + 逐条目流式 SHA-256 + `HashMap` 旧→新 ID 重映射 | 备份前校验父链/附件归属/叶指针无悬空引用；独立副本恢复相当于对消息树做**图同构重标号**，全部父子指针按映射表 $O(N)$ 重写 |
+| 导入父链检查（D05） | `HashMap` 父边表 + 迭代三色标记 DFS | $O(V)$（父边 $E \le V$）检测缺父/自引用/环，迭代实现不爆调用栈；修复模式断边置根并留 `IMPORT_REPAIR_NOTE` |
+| 队列链式推进（C01） | 有序队列表 + 状态机（`QUEUED`→`ADMITTED`→`CONSUMED`/`PAUSED`） | 提交落库后才出队并直接推进下一条，循环清理陈旧终态队首，避免 Flow 去重漏发射卡死 |
+| 文件 CAS（A08） | 路径互斥锁内重算 SHA-256 与期望哈希比较 | 哈希读 $O(\text{fileSize})$，冲突时不覆盖第三方修改，保证可审计恢复 |
+| 工作区备份原子替换（8.6.1） | 流式 SHA-256 + `.partial` 暂存回读校验 + `.bak` 旧文件保护替换 | 新备份未通过回读校验前旧文件绝不删除；恢复暂存目录全部哈希匹配后一次 rename，失败清理暂存 |
+| 完整迁移事务与外键拓扑（8.6.1） | `HashMap` 外键依赖图 Kahn 拓扑排序 + 单事务 `defer_foreign_keys` + `PRAGMA foreign_key_check` | 建图与排序 $O(T + E)$（$T$ 表数）；先工作区后事务导库、失败回滚只删未被外部改动的自建文件并保留外部并发文件，提交前强制重置非终态任务防自动重跑 |
 
 ### 2.6 模块架构与「成熟库 vs 自研工作」边界
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│ UI 层（Jetpack Compose + Material3）                         │
-│ ChatScreen / SettingsScreen / ImportScreen / TrialStudioScreen│
-└──────────────────────────┬──────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│ UI 层（Jetpack Compose + Material3）                             │
+│ ChatScreen / ImportScreen / TrialStudioScreen / SettingsScreen  │
+│ ContextEditorSheet / MemoryCenterDialog / PersistentTasksCenter │
+└──────────────────────────┬─────────────────────────────────────┘
                            │ StateFlow / Compose State
-┌──────────────────────────▼──────────────────────────────────┐
-│ 状态与协调层                                                 │
-│ ChatViewModel / TaskCoordinator / SendSnapshotManager        │
-│ ExecutionPolicy / PersistentTaskScheduler                    │
-└──────────────┬───────────────────────────┬──────────────────┘
+┌──────────────────────────▼─────────────────────────────────────┐
+│ 状态与协调层                                                    │
+│ ChatViewModel / TaskCoordinator / SendSnapshotManager           │
+│ ChatQueueDrainer / PersistentTaskScheduler / ExecutionPolicy    │
+│ SendReviewPolicy / TrialManager                                 │
+└──────────────┬───────────────────────────┬─────────────────────┘
                │                           │
 ┌──────────────▼─────────────────┐ ┌───────▼────────────────────┐
 │ 业务核心（纯 Kotlin 为主）       │ │ 持久化（Room / SQLite）     │
-│ AgentEngine 工具循环            │ │ 消息树/附件/预算账本/快照   │
-│ TurnPlan 上下文投影             │ │ 发送快照/试做/验收/草稿     │
+│ AgentEngine 工具循环与截断/插话 │ │ 消息树/附件/预算账本/快照   │
+│ TurnPlan 上下文投影与按需附件   │ │ 试做谱系/检查点/草稿/任务   │
 │ BudgetGate 预算门控与预留结算   │ │ 非破坏迁移 v1…v10 → v11     │
-│ ContextCompactor/Segments 压缩  │ └────────────────────────────┘
-│ TrialManager 试做与 LCS 分段    │
-│ DalyokoBackupEngine 备份校验    │
+│ 三层备份引擎（Chat/WS/Full）    │ │ 备份元数据/试做组与分支表   │
+│ DeepSeekExportImporter 检查修复│ └────────────────────────────┘
 └──────────────┬─────────────────┘
-               │ HTTP / SSE
-┌──────────────▼──────────────────────────────────────────────┐
-│ 外部模型 API（DeepSeek / OpenAI 兼容 / Anthropic）            │
-│ 或本地离线演示 Provider（DemoChatModelProvider，不联网）       │
-└─────────────────────────────────────────────────────────────┘
+               │ HTTPS / SSE（测试为 127.0.0.1 回环或 MockWebServer）
+┌──────────────▼─────────────────────────────────────────────────┐
+│ 外部模型 API（DeepSeek / OpenAI 兼容 / Anthropic）               │
+│ 或本地离线演示 Provider（DemoChatModelProvider，不联网）         │
+└────────────────────────────────────────────────────────────────┘
 ```
-
-按课程要求说明成熟库与自研部分的边界（[`app/build.gradle.kts`](app/build.gradle.kts) 声明依赖）：
 
 | 类型 | 组件 | 承担的工作 |
 | :--- | :--- | :--- |
-| 成熟框架/库 | Jetpack Compose BOM + Material3 + Activity Compose | 声明式 UI、列表与状态驱动重绘、Material 组件与主题 |
-| 成熟框架/库 | AndroidX Room + KSP | SQLite 表映射、编译期 SQL 校验、`withTransaction` 事务、Flow 查询流、非破坏迁移执行 |
-| 成熟库 | OkHttp 4 | HTTPS 连接池、流式 SSE 请求与取消（`call.cancel()`）、`POST /files` multipart 上传 |
-| 成熟库 | kotlinx.serialization JSON | DTO 序列化/反序列化、流式 chunk 与工具参数 JSON 解析 |
-| 成熟资源 | KaTeX 0.16.22（内置静态资源） | 在 WebView 中离线渲染 LaTeX 数学公式（不联网拉取字体/脚本） |
-| 成熟框架 | JUnit4 + AndroidX Test + Compose UI Test + AndroidX Test Runner | JVM 单元测试、设备仪器测试、数据库迁移测试框架 |
-| **本项目自研核心** | `harness/` 与 `data/` 下自研 Kotlin 代码 | 非破坏消息树与分支比较/LCS 分段、自研 `AgentEngine` 工具循环与三档权限策略（未引入 LangChain 等现成 Agent 框架）、预算预留结算与严格预算门控、上下文分段/缓存/固定事实、A/B 试做沙盒与采用撤销、`.dalyoko` 备份一致性引擎、DeepSeek v3 导入器、纯 Kotlin DOCX/Markdown 编解码与 PDF 导出排版、离线演示 Provider |
+| 成熟框架/库 | Jetpack Compose BOM + Material3 + Activity Compose | 声明式 UI、状态驱动重绘与 Material 组件 |
+| 成熟框架/库 | AndroidX Room + KSP | SQLite 映射、编译期 SQL 校验、`withTransaction` 事务与 Flow 流 |
+| 成熟库 | DataStore Preferences | 非敏感偏好与本地开关持久化 |
+| 成熟库 | OkHttp 4 | HTTPS 连接池、SSE 流与取消、`POST /files` multipart 上传 |
+| 成熟库 | kotlinx.serialization JSON | DTO、SSE chunk、工具参数与离线评测 JSON 编解码 |
+| 系统安全能力 | Android Keystore AES-GCM、JCA `PBKDF2WithHmacSHA256` / `Cipher`、`FLAG_SECURE` | Key 加密、备份加解密与窗口防截屏（本仓库实现格式封装与验证） |
+| 成熟资源 | KaTeX 0.16.22（内置静态资源） | WebView 内离线渲染 LaTeX 公式 |
+| 测试框架 | JUnit4 + AndroidX Test + Compose UI Test + MockWebServer（仅 JVM test） | JVM 单测、数据库迁移测试、隔离仪器测试与 UI 测试 |
+| **本项目自研核心** | `harness/` 与 `data/` 下 Kotlin 代码 | 非破坏消息树与 LCS diff、自研 Agent 工具循环与三档权限、预算预留结算与严格门控、上下文分段/缓存/检查点附件与固定事实管理、A/B 试做与 CAS 采用撤销、可靠队列状态机、三层备份与加密引擎、导入结构检查修复、纯 Kotlin DOCX/Markdown/PDF 引擎、离线演示 Provider 与离线评测框架 |
 
 ---
 
 ## 三、安装与运行
 
-### 3.1 环境要求
+### 3.1 环境要求与配置
 
-- **JDK**：JDK 25（Android Studio 自带 JBR 即可；本机实测 `D:\Program Files\Android\jbr` 为 **OpenJDK 25.0.3**，系统 PATH 的 OpenJDK 23.0.2 同样可运行构建）。
-- **Android SDK**：`compileSdk = 37`、`targetSdk = 37`（安装 **Android SDK Platform 37** 与对应 Build-Tools；本机 SDK 目录为 `D:\Android\Sdk`）。`minSdk = 26`（Android 8.0 及以上手机/模拟器可运行）。
-- **构建工具**：项目自带 Gradle Wrapper（Gradle 9.6.0）、AGP 9.4.0、Kotlin 2.2.10、KSP 2.3.6。首次构建需联网下载 Gradle 发行版与 Maven 依赖（已缓存依赖后可用 `--offline` 离线构建）。
-- **设备**：真机（USB 调试）或 Android 模拟器（本机仪器测试在 **Pixel 7 API 36、Android 16、x86_64、2 GB RAM / 2 核模拟器** 上执行）。**无需 root**。
+- **JDK**：JDK 25（Android Studio 自带 JBR；本机实测 OpenJDK 25.0.3）。
+- **Android SDK**：Platform 37（`compileSdk = 37`、`targetSdk = 37`）与对应 Build-Tools；`minSdk = 26`（Android 8.0+）。无需 root。
+- **构建工具**：Gradle Wrapper 9.6.0、AGP 9.4.0、Kotlin 2.2.10、KSP 2.3.6。首次构建需联网下载依赖（缓存后可 `--offline`）。
+- **零新增第三方 Gradle 依赖**：从 V8.4 到 8.6.1 的全部加固未改动 `dependencies` 块。
+- 在根目录新建 `local.properties`（已 gitignore）：写入 `sdk.dir=D:/Android/Sdk`（macOS/Linux 例 `sdk.dir=/Users/你的用户名/Library/Android/sdk`）。Windows 请把项目放在短路径（如 `D:\projects\dalyoko`）避免 260 字符路径上限报错。
 
-### 3.2 配置 SDK 路径（不要提交 `local.properties`）
-
-在项目根目录新建 `local.properties`（已列入 `.gitignore`），写入本机 Android SDK 路径，例如：
-
-```properties
-# Windows 推荐直接写正斜杠（零转义歧义），也可以用 D:\\Android\\Sdk 双反斜杠写法
-sdk.dir=D:/Android/Sdk
-```
-
-> Windows 提示：把项目放在路径较短的目录（如 `D:\projects\dalyoko`）再构建。若目录嵌套过深导致完整文件路径超过 Windows 260 字符上限，AGP 可能在 `compileDebugJavaWithJavac` 阶段报 `java.io.IOException: Invalid file path`。
-
-macOS / Linux 示例：`sdk.dir=/Users/你的用户名/Library/Android/sdk`。
-
-### 3.3 构建、测试与 Lint 命令
-
-Windows PowerShell（若使用 Android Studio JBR 25）：
+### 3.2 构建、测试与 Lint 命令
 
 ```powershell
 $env:JAVA_HOME = 'D:\Program Files\Android\jbr'
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
-# 1. 构建正式 debug APK（包名 com.example.dalyoko，versionName "1.0"）
+# 正式 debug APK（com.example.dalyoko，versionName "8.6.2"，versionCode 80620）
 .\gradlew.bat :app:assembleDebug
-
-# 2. JVM 单元测试（纯桌面 JVM，无需模拟器）
 .\gradlew.bat :app:testDebugUnitTest
-
-# 3. Lint 静态检查
 .\gradlew.bat :app:lintDebug
+.\gradlew.bat :app:assembleRelease
 
-# 4. 隔离包仪器测试（包名 com.example.dalyoko.validation，绝不覆盖手机上的正式应用数据）
-.\gradlew.bat :app:connectedDebugAndroidTest -PisolatedTest=true
+# 隔离测试包（com.example.dalyoko.validation，与正式包共存）
+.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest -PisolatedTest=true
 ```
 
-Linux / macOS 对应把 `.\gradlew.bat` 换成 `./gradlew`（如已 `./gradlew` 权限不足先 `chmod +x gradlew`）。
+Linux / macOS 把 `.\gradlew.bat` 换成 `./gradlew`（必要时先 `chmod +x gradlew`）。
 
-构建产物位置：`app/build/outputs/apk/debug/app-debug.apk`。安装正式包请明确执行 `adb install -r app/build/outputs/apk/debug/app-debug.apk`（注意：**已升级过 Room v11 数据库的设备不能直接降级覆盖装回 Room v10 或更早的旧 APK**，Android Room 默认拒绝降级版本号；如需评测请用模拟器或新用户数据环境，不要卸载覆盖你存有重要数据的正式应用）。
+- **Release 签名与覆盖升级**：未设置 `DALYOKO_RELEASE_STORE_FILE` 等 4 个环境变量时 Release 回退使用本机 `debug` 证书签名（便于本地验证与沿用既有同签名安装包覆盖升级）；设置齐全时使用指定正式证书。**不要在不一致签名之间直接覆盖安装，更不要为绕过签名冲突卸载存有重要数据的旧应用**。详见 [`docs/release.md`](docs/release.md)。
+- **安装提醒**：Room v11 数据库不能降级覆盖装回 Room v10 或更早 APK；评阅建议用模拟器或隔离包（`-PisolatedTest=true`）。覆盖安装测试已用 `adb install -r`（不卸载）实测通过（见第五节）。
 
-### 3.4 最小使用示例 A：完全离线、免 API Key（评阅老师 3 分钟可跑完）
+### 3.3 最小使用示例 A：完全离线、免 API Key（3 分钟）
 
-1. 安装并启动 App。在首页/抽屉或设置中开启 **「离线演示模式（免 API Key）」**（或首页欢迎页按钮「开启离线演示模式」）。此时服务商模型请求全部走本地脚本化 Provider，**不发任何网络请求**。
-2. 点击首页 **「生成演示档案」**：自动创建 **3 组**带多分支、思考过程与工具调用记录的演示会话，并进入第一个会话。
-3. 体验功能：
-   - 在聊天页点 **「分支对比」**：查看不同分支的公共前缀消息数与行级差异；
-   - 点击顶部 **「分支 N」**：切换不同分支叶节点；
-   - 从抽屉进入 **分支试做**、**任务记录**、**设置 → 聊天记录完整备份与恢复（.dalyoko）**：在演示会话上导出一份 `.dalyoko` 备份，再作为「独立副本导入」恢复，验证消息树一致。
-4. 清除演示数据：再次进入演示相关入口清理演示档案（只删带演示标记的会话，不动用户自己的会话）。
+1. 启动 App，开启 **「离线演示模式（免 API Key）」**（模型回复由本地脚本化 Provider 生成，不发模型网络请求）。
+2. 点击首页 **「生成演示档案」**：自动创建 3 个带多分支、思考与工具调用记录的合成会话（开启演示后首屏该入口仍然显示）。
+3. 在聊天页点 **「分支对比」** 看公共前缀与红绿 diff；点 **「分支」** 切换叶节点；右上角更多菜单点 **「当前对话记忆」** 体验固定事实编辑/失效与实际发送投影预览；从抽屉进入 **分支试做**、**持久任务中心**、**备份与恢复** 体验 A/B 试做与三层备份。
 
-### 3.5 最小使用示例 B：导入仓库自带 DeepSeek 示例 ZIP
+### 3.4 最小使用示例 B：导入自带 DeepSeek 示例 ZIP
 
-仓库提供了**完全人工编写的合成导出包**（不含任何真实个人数据）：
+仓库提供**人工编写的合成导出包**：[`examples/sample-deepseek-export.zip`](examples/sample-deepseek-export.zip)（可用 `python examples/build_sample_zip.py` 重新打包，源 JSON 在 `examples/sample_export/`）。预期结果由仪器测试直接断言：
 
-- 直接可导入的压缩包：[`examples/sample-deepseek-export.zip`](examples/sample-deepseek-export.zip)（也可下载仓库后自行用 `python examples/build_sample_zip.py` 重新打包）。
-- 可读 JSON 源文件：[`examples/sample_export/`](examples/sample_export)（`manifest.json` 中 `export_format_version = 3`，两个会话文件位于 `chat_sessions/`）。
+1. App 内点 **「导入对话」→「选择导出包」** 选中该 zip → 预览显示 **2 个可导入会话**：`合成示例：理想稀溶液与拉乌尔定律`（6 消息，1 处分叉）与 `合成示例：期末复习计划`（4 消息，线性）。
+2. 点 **「全选」→「导入 2 个」** → 预期 **「导入完成」**（2 会话、10 消息、0 附件；重复导入默认 SKIP）。
+3. 打开拉乌尔定律会话：当前路径（源 `current_message_id = 104`）为 **4 条消息**，末条回复以「不能。溶质也有挥发性时…」开头；有 **2 个叶分支末端**；「分支对比」公共前缀 **2 条消息**。开启离线演示后可直接在导入历史上继续提问。
 
-操作步骤：
+### 3.5 配置真实 API Key（可选）、严格预算与三层备份入口
 
-1. 把 `examples/sample-deepseek-export.zip` 传到手机（模拟器可直接拖拽到模拟器窗口或在设备文件选择器 Download 目录中选中）。
-2. 在 App 首页或抽屉点 **「导入对话」** → **「选择导出包」**，选中该 `.zip`。
-3. 预期预览：显示 **2 个可导入会话**：
-   - `合成示例：理想稀溶液与拉乌尔定律`（6 条消息，含 1 处分叉）
-   - `合成示例：期末复习计划`（4 条消息，线性）
-4. 点 **「全选」**（或逐个勾选），底部按钮变为 **「导入 2 个」** → 点击导入 → 显示 **「导入完成」**（导入 2 个会话、10 条消息、0 个附件；同一包重复导入默认按跳过策略不重复建会话，界面有重复策略说明）。
-5. 点结果旁的 **「打开」** 进入 `合成示例：理想稀溶液与拉乌尔定律`：
-   - 预期当前路径（`current_message_id = 104`）为 **4 条消息**，末条回复以「不能。溶质也有挥发性时…」开头；
-   - 顶部叶分支入口显示该会话有 **2 个叶分支末端**（另一条分支为消息 `105→106` 的摩尔分数计算回答）；
-   - 在「分支对比」中比较两条分支：公共前缀为 **2 条消息**（源消息 `101` 与 `102`），分叉后左右各 2 条消息；
-   - 若已开启离线演示模式，可直接在这条导入历史后输入新问题并发送，体验「在导入的 DeepSeek 历史分支上继续聊天」且零网络扣费。
+- **API Key**：设置页由用户本人输入，Android Keystore AES-GCM 加密保存，不写日志或备份；未保存 Key 且非演示时发送被本地拦截并提示对应服务商名称。真实服务商兼容性矩阵现状见 [`docs/provider-compatibility.md`](docs/provider-compatibility.md)。
+- **预算与费用账本**：可设置每日/单任务预算与请求次数、切换「严格预算模式」。严格模式下无可靠上界的附件在上传前暂停并保留草稿；普通模式放行并给费用风险提示。结果未知重试会提示可能重复计费。
+- **三层备份**：「设置 → 数据备份与排障 → 聊天记录完整备份与恢复」对话框顶部显示当前数据量与未备份风险概览及三个快捷按钮，下面分三区：①聊天备份（会话勾选 + 密码加密 `.dalyoko.enc`）②工作区文件备份（`.dalyoko-ws.zip`）③换机完整迁移（`.dalyoko-full.zip`，含「临时空库恢复演练」安全验证按钮）。隐私 `FLAG_SECURE` 开关也在设置页。开启离线演示后，聊天页顶部状态栏会明确显示 **「离线演示模式 · 本地合成回复不联网」** 标识回复来源（非真实大模型输出）；备份/迁移失败提示会说明已完成或已保留的部分（如「数据库与 N 个工作区文件已完整导入，但白名单偏好写入失败」或回滚后保留了哪些外部文件路径）并给出下一步操作（「仅重试写入白名单偏好」「在临时空库演练完整迁移恢复」、查看未打包缺失附件清单或导出脱敏诊断报告）。
 
-### 3.6 配置真实模型 API Key（可选，评阅时不强制）
-
-- 进入 **「设置」→ API / 服务商设置**：内置 DeepSeek 或在「添加服务商」里配置 OpenAI 兼容 / Anthropic 的 HTTPS `baseUrl`。
-- **API Key 由用户本人在 App 输入框输入**，通过 Android Keystore 的 AES-GCM 密钥加密后存于私有 SharedPreferences；Key **不会写入源码、Git、日志或 `.dalyoko` 备份**，也不会在不同服务商 profile 之间串发。
-- 未保存 Key 时点击发送会被本地拦截并提示去设置 Key，**不会发出匿名模型请求**。
-- **费用保护开关**：设置页找到 **「预算与费用账本（人民币）」**，可修改「每日预算上限（元）」「单任务默认预算（元）」「单任务最大请求次数」后点「保存预算参数」，或直接拨动 **「严格预算模式」** 开关（开关立即生效）。
-  - 普通模式：文本和附件均可发送；带文档/图片时任务步骤与提示会提醒「服务端解析后的实际 Token 与费用可能超出本地预估」。
-  - **严格预算模式**：要求模型配置了价格规则，且**无法可靠估算 Token 上界的文档/图片/远程 `file_id` 输入会在上传前和模型请求前被暂停**，并弹出「严格预算保护：已在上传前暂停」说明（草稿和附件保留）；纯文本在预算充足、价格已配时正常发送。
-
-### 3.7 仓库目录结构
+### 3.6 仓库目录与文档结构
 
 ```text
 DALYOKO/
-├── app/
-│   ├── build.gradle.kts                 # AGP/Kotlin/Compose 配置与依赖声明
-│   └── src/
-│       ├── main/                        # 应用源码（ui/、harness/、data/）与内置 KaTeX 资源
-│       ├── test/                        # JVM 单元测试（算法、预算、导入、文档编解码等）
-│       └── androidTest/                 # 仪器测试（Room、迁移、TaskCoordinator 全链路、Compose UI）
+├── app/                          # build.gradle.kts 与 src/main、src/test、src/androidTest
 ├── docs/
-│   └── screenshots/                     # README 引用的功能截图（均为本机合成演示数据）
-├── examples/
-│   ├── sample_export/                   # 合成 DeepSeek v3 导出 JSON 源文件（可直接查看）
-│   ├── sample-deepseek-export.zip       # 可直接在 App 导入的示例 ZIP
-│   └── build_sample_zip.py              # 仅用 Python 标准库重新打包示例 ZIP 的脚本
-├── gradle/wrapper/                      # Gradle Wrapper
-├── LICENSE                              # MIT License
-├── build.gradle.kts / settings.gradle.kts / gradle.properties
+│   ├── screenshots/              # 5 张真实运行截图（合成演示数据）
+│   ├── architecture.md           # 模块架构与不变量
+│   ├── backup.md                 # 三层备份范围、恢复规则与回滚安全
+│   ├── testing.md                # 测试分层、逐类 pm clear 隔离方法与指标口径
+│   ├── provider-compatibility.md # 服务商能力矩阵（区分代码/回环/真实 API 验证）
+│   ├── release.md                # 版本、签名与发布规范（含覆盖升级铁律）
+│   └── reports/                  # 实测验收摘要报告
+├── examples/                     # 合成 DeepSeek 导出 JSON、ZIP 与打包脚本
+├── ci/                           # android-ci.yml 工作流模板与启用说明
+├── CHANGELOG.md / ROADMAP.md / PRIVACY.md / CONTRIBUTING.md
+├── LICENSE                       # MIT License
 └── README.md
 ```
 
@@ -258,165 +218,253 @@ DALYOKO/
 
 ## 四、功能展示
 
-以下截图均来自本机模拟器运行本项目的实际界面，内容全部为**合成演示数据**（图内可见「演示」「合成走查」等标识），不含 API Key 或私人聊天。
+以下 5 张截图均来自本机模拟器运行本项目的实际界面，画面全部为**合成演示数据**（不含 API Key 或私人聊天）。8.6.1 新增的记忆中心对话框、三层备份分区与隐私开关已有对应 Compose UI 测试覆盖，可在源码运行后直接打开查看。
 
-### 4.1 多分支聊天与工具调用展示
+### 4.1 多分支聊天与工具调用
 
 ![多分支聊天与工具调用](docs/screenshots/01-branch-chat-tools.png)
 
-- 展示内容：会话标题「演示 · 多氮 N₄ 构型与分支推导」、顶部模型下拉、「分支 3」切换入口与「分支对比」入口；助手回复中的思考过程折叠卡、工具调用参数与本地合成工具结果卡；底部输入区与「聊天 / 思考模式」切换。
-- 示例输入（演示会话中的用户提问）：关于 N₄ 构型与 DFT 泛函/基组查询的问题。
-- 预期输出形态：流式思考过程 + 工具调用卡（JSON 参数与结构化结果）+ 正文回答；用户可基于任一历史节点重新提问长出第 2、第 3 个分支而不覆盖前文。
+- 顶部模型下拉、「分支」切换与「分支对比」入口；思考折叠卡与工具调用参数/结果卡；右上角更多菜单可进入「当前对话记忆」「可编辑上下文」等。
 
 ### 4.2 分支对比与行级差异（LCA 前缀 + LCS）
 
 ![分支对比与行级差异](docs/screenshots/02-branch-diff-lcs.png)
 
-- 展示内容：选择两个叶分支后展示消息数、用户轮次、字符数、Token 统计；标出「共同前缀 3 条消息，之后开始分叉」以及仅左/仅右消息数；下方用红色（仅左分支）与绿色（仅右分支）标出行级 diff。
-- 对应算法：`compareBranches` 先求共同前缀定位 `lcaMessageId`，再对分叉文本做带 `200,000` 格上限守卫的 LCS 行级 diff（见 2.2 节）。
+- 显示消息/轮次/字符/Token 统计、「共同前缀 3 条消息后分叉」与红绿行级 diff（超 20 万格回退保护）。
 
 ### 4.3 人民币预算与逐次费用账本
 
 ![人民币费用账本](docs/screenshots/03-budget-ledger.png)
 
-- 展示内容：任务卡片上聚合显示「已结算 ¥0.0228 · 已预留 ¥0.0060」「待核对 ¥0.0150 · 剩余预算 ¥0.9563 / ¥1.00」；展开账本后按主模型、子任务、兼容重试、手动摘要、自动预热、打断重采样逐次列出模型、父子尝试关系（`父` attempt ID）与状态（已结算/待核对/已预留/未定价）。
-- 示例输入：合成走查任务（受控模拟多类尝试结果）。
-- 预期输出：价格已知的按缓存/输入/输出分项精确结算；缺用量或无法定价的不会伪装成 ¥0 已结算，而是进入「待核对」或「未定价」，预留额度继续受保护，支持人工核对与导出不含会话正文的 CSV。
+- 任务聚合显示已结算/已预留/待核对与剩余预算；账本逐项列父子 attempt ID 与状态；新增术语对照与结果未知重试确认保护，删除会话不清账本。
 
 ### 4.4 可编辑上下文与固定事实
 
 ![可编辑上下文](docs/screenshots/04-editable-context.png)
 
-- 展示内容：发送预览（当前分支条数、本机分段数、选中摘要段数、缓存复用段数、Token 估算对比）、「固定事实 / 硬约束」逐条添加与原文溯源、「最近 N 轮原文保留」、「按需附件」（仅勾选的附件 ID 进入上下文）与「工具组（与权限档位取交集）」。
-- 设计价值：把「压缩对话」从一次性的黑盒摘要变成用户可查看、可固定关键约束、可追溯原文的上下文编辑过程；分段摘要带内容哈希缓存，复用时不产生额外模型调用。
+- 发送预览 Token 对比、固定事实添加与溯源、最近轮次保留、按需附件与工具组。8.6.x 已让勾选附件真实进入后续模型请求与预算，普通压缩也继承工具范围元数据，并在顶部新增「当前对话记忆」入口可编辑/失效固定事实与查看真实发送投影。
 
 ### 4.5 A/B 分支试做：行级差异、按段采用与撤销
 
 ![A/B 分支试做差异与按段采用](docs/screenshots/05-trial-diff-adopt.png)
 
-- 展示内容：A/B 试做组的「文件差异与采用」页，展示 `plan.md` 在 A、B 分支的逐行红绿差异（红 `-` 删除、绿 `+` 新增），下方把差异合并为可选段（`段0`、`段1`、`段2`…）供用户勾选，支持「合入分支 A」「合入分支 B」「采用到真实工作区」，底部保留「采用记录（支持撤销并逐字节恢复）」。
-- 设计价值：试做先只在隔离沙盒里改文件，**不直接动用户原件**；采用前重验原件版本是否被外部改动，撤销时逐字节恢复写前快照。
+- `plan.md` 在 A/B 分支的行级差异、可勾选段（`段0`、`段1`…）与采用记录撤销；采用前在路径锁内重验哈希 CAS，第三方改动不覆盖。
 
 ---
 
-## 五、测试与结果
+## 五、测试与结果（数字全部取自真实测试产物）
 
-### 5.1 测试方法与测试分层
+### 5.1 验证分层与真实性边界
 
-1. **JVM 单元测试（`app/src/test/`）**：JUnit4 + `MockWebServer` + 内存 `InMemoryBudgetStore` / 纯 Kotlin 对象。覆盖 Token/价格/缓存计算、账本预留结算与人工对账、防溢出与残缺 usage 判定、消息树与分支 diff、LCS 分段回放性质测试、导入 DTO 解析、文档编解码往返等。
-2. **隔离包仪器测试（`app/src/androidTest/`）**：使用 `-PisolatedTest=true` 将包名改为 `com.example.dalyoko.validation`，在模拟器上用 **Room 内存数据库、Android 迁移测试框架（`MigrationTestHelper`）、真实 `TaskCoordinator` / `ChatViewModel` / `AgentEngine` / `DeepSeekExportImporter`** 测试完整流程。
-   - 外部 HTTP 一律使用 `MockWebServer`（JVM）或测试内基于 `127.0.0.1` `ServerSocket` 的本地回环 HTTP 服务器（仪器测试，零新增 Gradle 依赖），通过**服务端实际收到的请求计数**断言「严格预算下 HTTP 请求数为 0」，比只看 UI 文案可靠得多。
-   - Compose UI 测试使用 `createComposeRule()` 验证弹窗按钮与界面状态；遵循先销毁组合内容再关闭数据库的顺序避免异步 Flow 重查已关闭库。
-3. **离线演示 Provider**：在 UI 走查中作为无网络输入源；不把它当作真实模型能力证明。
+1. **JVM 单元测试**：纯桌面 JVM（JUnit4 + MockWebServer + 纯 Kotlin 对象）。运行前删除旧 XML 防残留，以 XML `tests/failures/errors` 与 Gradle exit code 双重核对。
+2. **隔离包仪器测试**：`-PisolatedTest=true` 生成 `.validation` 包，在 Android 模拟器上以真实 Room、真实 `TaskCoordinator`/`ChatViewModel`/`AgentEngine`/导入与备份引擎运行；HTTP 全部由 `127.0.0.1` 回环服务器承接，用服务端实际收到的请求计数、multipart SHA-256 与请求体断言。
+3. **全量逐类隔离方法（重要改进）**：历史发现单个进程崩溃（如 ART 图形回收看门狗超时）会留下磁盘 DataStore 状态污染后续类；因此本次最终全量采用**每类运行前 `pm clear com.example.dalyoko.validation`（仅隔离包，绝不清正式包）+ 独立 `am instrument` 进程**执行，原始日志逐类保存；首轮失败类在新 `pm clear` 下再复跑一次，**首轮与复跑统计分别如实报告**。
 
-### 5.2 本轮 P0 专项：严格预算附件上传前拦截（TDD 先红后绿）
+### 5.2 严格预算附件上传前拦截（A01）TDD 先红后绿
 
-**问题复现与根因**：开启严格预算模式后发送 PDF/Word，原流程先执行 `commit()` 和 `uploadDocument()` 上传附件，再进入模型请求的 `BudgetGate.withAttempt`；且 `withAttempt` 的 `hasUnboundedInput` 参数从未被 `DeepSeekApi`/`AnthropicApi` 传入（默认 `false`），`InputEstimator` 又把 `file_id` 当短文本估 token。结果预算检查形同虚设，文件已经外发。
+- **修复前 RED 实跑记录**：`UsageIntegrityTest.strictModeStopsBeforeDocumentUpload` 报 `expected:<0> but was:<1>`（模拟服务器收到 1 次 `/files` 上传）；`strictModeStopsRemoteFileAndImageBeforeModelCall` 报 `expected NO_UPPER_BOUND_STRICT but was UNPRICED_STRICT`；`StrictAttachmentBudgetJvmTest` 3 项新增用例在预检查未实现时断言失败。
+- **修复**：`TaskCoordinator` 在 `commit` 与上传前预检查（`TaskCoordinator.kt:279`），`uploadDocument` 发 HTTP 前再预检查（`DeepSeekApi.kt:329`），`hasUnboundedInput` 接入 `withAttempt`，`uncommittedSends` 恢复草稿与暂存附件，专属弹窗说明暂停原因。
+- **5 条验收本次全过**：
 
-**修复前 RED 证据（已保存本地日志）**：在生产代码写桩/未修复状态下先跑测试，得到 **5 个目标 JVM 测试全部在业务断言失败（0 编译错误、0 非断言异常）**：
-- `UsageIntegrityTest.strictModeStopsBeforeDocumentUpload`：`AssertionError: expected:<0> but was:<1>`——严格模式下模拟服务器收到了 **1 次** `/files` 文档上传请求（与审查反馈完全一致的复现结果）；
-- `UsageIntegrityTest.strictModeStopsRemoteFileAndImageBeforeModelCall`：`ComparisonFailure: expected NO_UPPER_BOUND_STRICT but was UNPRICED_STRICT`——`hasUnboundedInput` 没传进去，先撞到了未定价分支；
-- 新增 `StrictAttachmentBudgetJvmTest` 的 3 个测试因预检查尚未实现而断言失败。
-
-**修复内容摘要**（[`BudgetGate.kt`](app/src/main/java/com/example/dalyoko/data/budget/BudgetGate.kt)、[`BudgetModels.kt`](app/src/main/java/com/example/dalyoko/data/budget/BudgetModels.kt)、[`DeepSeekApi.kt`](app/src/main/java/com/example/dalyoko/data/DeepSeekApi.kt)、[`AnthropicApi.kt`](app/src/main/java/com/example/dalyoko/data/AnthropicApi.kt)、[`TaskCoordinator.kt`](app/src/main/java/com/example/dalyoko/harness/TaskCoordinator.kt)）：
-- `InputEstimator.hasUnboundedInput` 识别 `file`（`file_id`）、`image_url`、`image`、`document` 块并传入模型 `withAttempt`；`DeepSeekApi.uploadDocument` 自身在发 HTTP 前先调预算门控预检查。
-- `BudgetGate.precheckUnboundedAttachments`：严格模式直接抛 `NO_UPPER_BOUND_STRICT`（不写账本行、发预算拦截事件供弹窗展示）；普通模式先检查日/池/请求次数是否已耗尽（已耗尽则同样 0 上传拦截），未耗尽则放行并通过独立的 `attachmentCostWarnings` 非阻塞流提示费用风险（不触发「预算不足中断」弹窗）。
-- `TaskCoordinator` 在 `commit()` 和 `toRequestMessages(upload)` **之前**做预检查，并把上传放进带正确预算池键的 `AttemptContextElement` 上下文；普通模式带附件时在 `commit` 后写入持久化「附件费用风险提示」步骤；拦截前失败由 `uncommittedSends` 机制恢复草稿与暂存附件（暂存磁盘文件未被 `commit` 删除）。
-- `BudgetChoiceDialog` 对 `NO_UPPER_BOUND_STRICT` 显示专属「严格预算保护：已在上传前暂停」说明，隐藏对当前附件无用的「缩减范围」和「本次追加预算」按钮，只留「关闭」。
-
-**用户给定的 5 条验收标准逐条实测结果**（全部通过，测试方法可点击跳转源码）：
-
-| 验收场景 | 预期结果 | 对应测试方法与实测结果 |
+| 验收场景 | 预期 | 实测（`StrictAttachmentBudgetInstrumentedTest`） |
 | :--- | :--- | :--- |
-| 严格模式发送无法估算的文档 | HTTP 请求数为 0 | [`StrictAttachmentBudgetInstrumentedTest.strictModeBlocksNewDocumentBeforeUploadAndRestoresDraftAndAttachments`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt) + JVM `UsageIntegrityTest.strictModeStopsBeforeDocumentUpload`：全链路 `ChatViewModel → TaskCoordinator` 拦截，**本地 HTTP 服务器收到请求数 = 0**（修复前为 1），模型 Provider 调用次数 = 0，`commit` 未执行，账单无新增行；修复后通过 |
-| 严格模式复用未知用量的远程附件 | 暂停模型调用 | [`strictModeBlocksHistoricalRemoteFileReuseBeforeAnyModelCall`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt) + JVM `strictModeStopsRemoteFileAndImageBeforeModelCall`：预置 `remoteFileId` 且已在 `RemoteFileScopeRegistry` 登记可复用的附件，严格模式下模型调用 **0 次**、HTTP **0 次**，抛 `NO_UPPER_BOUND_STRICT`；修复后通过 |
-| 严格模式发送纯文本 | 预算充足时正常发送 | [`strictModeAllowsPlainTextWhenPriceAndBudgetSufficient`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt)：严格模式 + 已配价格规则 + 充足预算下发纯文本，本地服务器收到 **1 次** `/chat/completions`（0 次 `/files`），SSE 回复落库、任务结果 `COMPLETED`；通过 |
-| 普通模式发送附件 | 正常发送并提示费用风险 | [`normalModeUploadsDocumentSendsAndShowsAttachmentCostRiskWarning`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt) + JVM 普通上传测试：本地服务器恰好收到 **1 次 `/files` 上传 + 1 次 `/chat/completions` 模型请求**，模型请求体包含上传返回的 `file_id`，附件行回写 `remoteFileId`；任务步骤含「附件费用风险提示（…可能超出本地预估…）」且 `attachmentCostWarnings` 发出、**不弹**预算中断框；通过 |
-| 预算检查失败 | 草稿、附件均不丢失 | [`strictModeBlocksNewDocumentBeforeUploadAndRestoresDraftAndAttachments`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt)（严格预算失败）与 [`budgetFailureInNormalModePreservesDraftStagedAttachmentsAndDiskFile`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetInstrumentedTest.kt)（普通模式日预算耗尽失败）：两者均验证**输入框草稿文字逐字恢复、暂存附件列表恢复、磁盘暂存文件仍存在且未删、无半截用户消息落库**、提示信息含暂停原因；通过 |
+| 严格模式发送无法估算文档 | HTTP 请求数 = 0 | 本地 HTTP 收到 0 次（修复前 1 次）、模型 0 次、未 `commit`、无新增账单；通过 |
+| 严格模式复用未知远程附件 | 暂停模型调用 | 模型 0 次、HTTP 0 次，抛 `NO_UPPER_BOUND_STRICT`；通过 |
+| 严格模式发送纯文本 | 正常发送 | 1 次 `/chat/completions`（0 次 `/files`），SSE 落库 `COMPLETED`；通过 |
+| 普通模式发送附件 | 发送并提示风险 | 1 次 `/files` + 1 次 `/chat/completions`，步骤含风险提示、不弹预算中断框；通过 |
+| 预算检查失败 | 草稿附件不丢 | 草稿逐字恢复、暂存列表恢复、磁盘文件未删、无半截用户消息；通过 |
 
-同时补充了弹窗与示例验收测试（[`StrictAttachmentBudgetUiAndExampleInstrumentedTest.kt`](app/src/androidTest/java/com/example/dalyoko/harness/StrictAttachmentBudgetUiAndExampleInstrumentedTest.kt)）：
-- `strictUnboundedDialogShowsSpecificGuidanceWithoutMisleadingShrinkOrTopUp`：验证专属弹窗文案、无误导按钮、「关闭」回调正常；
-- `readmeExampleZipImportsTwoConversationsAndBranchesCleanly`：直接读取打包进测试 APK 的 `sample-deepseek-export.zip`（与 [`examples/sample-deepseek-export.zip`](examples/sample-deepseek-export.zip) 由同一脚本字节级同步生成），用真实 `DeepSeekExportImporter` 导入内存库，断言 **2 会话、10 条消息、0 失败、拉乌尔定律会话 2 个叶分支、当前分支 4 条、跨分支父子 `parentId` 精确对应源消息 102/101**。保证 README 写的示例预期结果就是测试跑出来的结果。
+### 5.3 干净树全量验收（`git archive` 全新目录 + `--no-build-cache`）
 
-### 5.3 干净全量验证结果（在待提交代码树上实跑）
+- 在代码提交 `b4514f45dda3c5404905c918c9ad90291c3c8f2e` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`7b98461caf9fe62832b4343ae6a586a8639b80ed`**，与最终 README 提交的 `app/` tree 完全一致（最终提交仅改 README 与文档）。验证在短路径全新目录完成后已安全清理临时目录，**未安装任何正式包**。
 
-本轮提交前，先临时移除了本地未完成的后续开发脚手架（未纳入本次提交），确保下表数字与推送到 GitHub 的代码树**一一对应**。构建参数：JDK（JBR）25、Gradle 9.6.0 `--offline`、`-Xmx2560m --max-workers=2`；设备测试在 Pixel 7 API 36（Android 16，x86_64，2 GB RAM / 2 核）模拟器上运行，正式包 `com.example.dalyoko` 从未被覆盖安装。
+- **干净树构建结果（`git archive` 导出代码提交 `b4514f45dda3c5404905c918c9ad90291c3c8f2e` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖老大要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
+- **JVM 单元测试（干净树 XML 统计）**：共 **304** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 57 个）。
+- **Android Lint（干净树）**：**0 Error** / 37 Warning / 3 Hint。
+- **验证后清理与证据副本**：`D:\tmp` 临时干净目录已用扩展路径前缀安全删除；干净树 JUnit XML 与 Lint XML 副本已复制保存到本地验收证据目录（`clean-jvm-xml-862/`、`clean-lint-results-debug-862.xml`、`clean-archive-862-build.log`）。
 
-- **JVM 单元测试全量**（`:app:testDebugUnitTest`，清理旧 XML 后全新执行）：
-  **266 项测试，覆盖 48 个测试类，0 失败、0 错误、2 项条件跳过**（2 项跳过为项目既有的需显式开启外部条件测试，非失败），耗时 38.3 s。
-- **静态检查 Lint**（`:app:lintDebug`）：
-  **0 Error（Fatal 0）、40 Warning、1 Hint**——与上一轮既有基线完全一致，本轮改动零新增 Lint 警告，既有 40 个警告主要为依赖版本提示与项目既有提示项。
-- **隔离包仪器测试全量**（每个测试类独立通过 `adb shell am instrument` 运行，逐类记录原始输出并交叉核对启动数与通过/跳过/失败数）：
+### 5.4 隔离包仪器测试全量（每类 `pm clear` + 独立进程）
 
-  **55 个测试类、279 个测试方法全部执行并通过（279/279），0 失败、0 错误、0 跳过**。每个测试类用一次独立的 `am instrument` 进程运行（隔离性更好，且全部源码中 279 个 `@Test` 方法均已逐一对应核对无遗漏），测试期间已停止 Gradle 守护进程以保证模拟器内存充足，全部 55 类累计耗时 **342.9 s（约 5.7 分钟）**。其中包含本轮新增的 7 个仪器测试方法，以及既有百万字级全链路合成演练 `V84MillionCharStressDrillInstrumentedTest`（1,100,000 字正文跨编辑、压缩、备份恢复与自检，本轮再次通过，单测内部计时约 9.0 s）。
-- **数据库迁移专项**：`DatabaseMigrationTest` **10/10** + `MigrationMatrixInstrumentedTest` **5/5**，合计 **15/15 通过、0 失败**（覆盖从 v1–v10 各版本数据库起点非破坏升级至 Room v11、哈希回填与重复启动幂等）。
-- **新目录可复现校验（已实跑通过）**：按作业「按 README 在新的目录中安装和运行过」要求，提交后用 `git archive HEAD` 把纯净提交树导出到全新短路径目录 `D:\tmp\dalyoko-fresh`（不含任何本机未提交文件与 `local.properties`），仅写入 `sdk.dir=D:/Android/Sdk` 后离线执行 `gradlew.bat :app:assembleDebug :app:testDebugUnitTest`：**一次成功（exit 0，耗时 32.7 s）**，产出的正式 debug APK 经 `aapt dump badging` 核验包名为 `com.example.dalyoko`（`versionName "1.0"`，大小 24,421,715 字节，仅做编译验证未安装到任何设备），全新目录 JVM 单测同样为 **266 项通过（0 失败、0 错误、2 项条件跳过）**。
+- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **75 个测试类**，源码 `@Test` 声明注解总数 **347**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **347**，最终通过类内 `OK` 计数合计 **347**。
+- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **75/75** 个测试类；首轮累计执行 347 项，通过 347 项。
+- **首轮与复跑说明**：全部测试类均在首轮一次通过（首轮失败类数 = 0，未触发复跑）。
+- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.02 0.83 0.80 1/2313 4014）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
 
-### 5.4 代表性边界与异常用例（既有测试 + 本轮测试）
+- **专项集成与覆盖升级证据**：
+  - 覆盖安装升级数据保留（`adb install -r`，绝不卸载）：隔离包先在原安装上写入会话标记并断言成功（step1 `OK (1 test)`），随后 `adb install -r` 覆盖安装新构建隔离 APK（输出 `Success`，无卸载步骤），重装后同一会话 ID 与消息原文逐字仍在（step2 `OK (1 test)`）；三段原始输出日志已保存（该测试在 8.6.1 隔离构建上实测通过；8.6.2 同样只覆盖安装隔离包，不触碰正式包）。
+  - V8.6 三组新测试（D01/D02/D03/D04/D07 与 D04/D08/D01 UI 与 D05/D06 共 10 项）在 8.6.1 代码上再次回归通过；8.6.1 新增测试覆盖三层备份、记忆中心编辑/失效/只读投影/只读 peek、非 DeepSeek 动态提示、`FLAG_SECURE` 窗口标志与迁移不自动重跑。
+
+### 5.5 负载、低存储/中断、覆盖升级与操作性能实测
+
+- **合成源字节数**：1,163,919,360 字节（1110 MiB，3 个固定种子高随机二进制文件；测试前 `/data` 可用 9,076,514,816 字节 ≥ 7 GiB 门槛，测试操作后清理前可用 5,587,787,776 字节）。
+- **备份 ZIP 字节数与压缩率**：1,164,278,330 字节，压缩比（ZIP 字节 / 源字节）= **1.000308**（接近 1.0，证明是高随机不可压缩字节真实流式打包，而非高重复文本压缩假象）。
+- **各阶段耗时（模拟器实测）**：源文件流式生成与入库 **8,775 ms**；`.dalyoko` 流式导出 **76,356 ms**；逐块 SHA-256 校验 `verifyBackup` **17,737 ms**；`INDEPENDENT_COPY` 独立副本恢复（含附件字节回写与 Room 插入）**47,557 ms**。
+- **字节一致性**：恢复后全部附件流式 SHA-256 与源文件逐一相等（`allRestoredSha256Match = true`）。
+- **内存占用**：进程 `/proc/self/status` VmHWM 测试前 298,540 KB、测试后 298,540 KB（进程历史峰值约 291.5 MiB，测试期间未突破既有峰值；流式 64 KB 缓冲未把 1.1 GiB 字节读入 Java 堆）；`finally` 清理后磁盘空间恢复。
+
+**低存储、中断与旧备份保护实测（全部通过）**：
+- 预置有效旧备份后模拟配额不足覆盖导出：`exportBackup` 返回失败/抛异常，**旧备份文件 SHA-256 完全不变**且复检 `verifyBackup` 仍通过；工作区备份同样验证配额失败不毁旧目标且无 `.partial` 残留（`WorkspaceBackupEngine` `.partial` + `.bak` 机制）。
+- 完整迁移包篡改 `workspace/` 文件字节或伪造 `roomDbVersion=10`：恢复前校验直接拒绝，目标空库 0 会话被写入；目标非空库拒绝恢复且原行数不变。
+- 进程重启启动恢复：预置 `RUNNING` 状态 run 后启动新 `AppContainer` 触发 `recovered`，`RUNNING` 被标记中断且未自动重跑；完整迁移恢复后接真实 `ChatQueueDrainer` 与假模型运行 2.5 秒，模型调用数为 **0**。
+
+**用户操作性能与启动实测（2 GB RAM、x86_64 模拟器，非多台 ARM64 真机均值；PSS 含原生与图形内存）**：
+
+| 指标 | 评审参考目标 | 本轮实测值（模拟器离线） | 是否达到参考目标 |
+| --- | --- | --- | --- |
+| 冷启动到首屏（`am force-stop` 后 `am start -W` TotalTime） | ≤ 2,000 ms | 3 次 `COLD` 样本 [7954, 8146, 7200] ms，均值 **7766.67 ms** | **未达标**（x86_64 2 GB 模拟器含进程冷启动与容器初始化开销，如实列出） |
+| 温启动（退到后台返回后重新 `am start` 新建 Activity，`LaunchState: WARM`） | ≤ 500 ms | 5 次 `WARM` 样本 [5960, 6140, 6985, 5077, 4823] ms，均值 **5797.0 ms**；仅把已有任务拉回前台的样本系统不报有效 TotalTime（其 `WaitTime` 样本 [2] ms 另存 JSON） | **未达标**（同上环境限制，不虚报） |
+| 百万字级消息树路径重建（内存 2500 条消息 / 1,391,390 字符，首次冷 `reconstructPath`） | 交互流畅 | 首次冷重建 **1.6854 ms**（仅内存树算法，不含 Room 磁盘读取） | 内存算法层毫秒级（不代表整页首屏总耗时） |
+| 叶分支交替切换（在 `bm2499` / `bm1200` 两叶间交替做 100 次内存 `reconstructPath`） | 交互无明显卡顿 | 100 次平均 **0.9937 ms/次** | 内存算法层毫秒级 |
+| 5,000 条消息本地搜索（Room DAO 关键词查询，跑 5 次） | 快速返回 | 最小 1 ms / 中位 **3 ms** / 最大 4 ms | 本机模拟器 Room 查询毫秒级 |
+| 上述连续 100 次叶切换前后的内存变化 | 无明显持续内存增长 | Java 堆 5.71→5.68 MiB；进程 PSS 206,961→199,427 KB（差值 **-7,534 KB**） | 短时 100 次观测未见增长（不能替代长期真机泄漏测试） |
+
+- 性能结论如实说明：本地 Room 关键词搜索、树路径重建与分支切换在模拟器内存数据上耗时为毫秒级且 100 次切换未出现持续内存增长；但**模拟器冷/热启动时间明显高于评审建议的 ≤2s / ≤500ms 参考目标（未达标）**，主要受 x86 模拟器首次进程启动、容器初始化与冷页加载开销影响；是否能在目标真机达到参考目标必须真机实测，本 README 不把目标值当实测结果。
+
+### 5.6 离线长上下文基准结果（两组，均为框架/策略验证而非真实模型跑分）
+
+**A. 7 状态 400 题多状态评测**（复用真实 `prepareBenchmarkContext` 的 1/5/10 轮压缩循环；确定性迭代摘要器不接触题目；检索读者不读取标准答案；`BACKUP_RESTORE` 另经 Room SQLite 真实写入读回验证与 RAW 准确率一致）：
+
+| 评测状态 | 400 题准确率 | 较 RAW 降幅（百分点） | 来源定位准确率 | 分支隔离错题数* | 固定约束保留率 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 原始对话（`RAW`） | 1.0000（400/400） | 0.00 | 1.0000 | 0 | 1.0000 |
+| 第一次压缩后（`COMPACT_1`） | 0.7175（287/400） | 28.25 | 1.0000 | 20 | 1.0000 |
+| 第五次压缩后（`COMPACT_5`） | 0.6300（252/400） | 37.00 | 1.0000 | 27 | 1.0000 |
+| 第十次压缩后（`COMPACT_10`） | 0.5375（215/400） | 46.25 | 1.0000 | 32 | 1.0000 |
+| 切换模型后（`MODEL_SWITCH`） | 1.0000（400/400） | 0.00 | 1.0000 | 0 | 1.0000 |
+| 切换分支后（`BRANCH_SWITCH`） | 1.0000（400/400） | 0.00 | 1.0000 | 0 | 1.0000 |
+| 备份恢复后（`BACKUP_RESTORE`） | 1.0000（400/400） | 0.00 | 1.0000 | 0 | 1.0000 |
+
+\* 既有字段 `crossBranchContaminationCount` 在 `runBenchmarkEvaluation` 中的定义是 `BRANCH_ISOLATION` 未答对题数（含未命中，不等于全部为平行分支值混入）；`leaky-bad-model` 测试已验证框架能识别真实禁忌值泄露（测出 50 次与来源定位 0%）。
+
+**B. 8 维 600 题 × 4 档规模 × 5 策略对照实验（8.6.1 新增）**：
+- 8 维题量严格为：基本事实 200、修改事实 50、否定 50、时间顺序 50、跨章节因果 50、分支独有 100、易混淆实体 50、精确引用 50（合计 600），键位按互质步长交错分布，消息条数随字符规模变化，测试 **1 万 / 10 万 / 50 万 / 110 万** 四档规模 × 2 个 seed 重复取均值。
+- 读者固定为「上下文同键最后出现记录优先」规则检索器（模拟常见的近因偏向），从不读标准答案；5 个策略真实组装上下文文本，`branchLeakage` 明确定义为**回答含平行分支禁用值的比例**，`factRecall` 为非缺失回答率，`factAccuracy` 为全题真实判分正确率，费用列因离线无付费调用统一记 `N/A`。
+- 关键实测均值摘录（完整 40 次运行数据已保存 JSON）：
+
+| 字符规模 | 上下文策略 | 事实召回 | 事实准确率 | 修订正确率 | 分支泄露率（值混入） | 引用准确率 | 固定约束保留率 |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 10,000（1 万） | 仅保留最近消息（`RECENT_ONLY`） | 0.2000 | 0.2000 | 0.2200 | 0.0000 | 0.2000 | 0.0000 |
+| 10,000（1 万） | 单次全局摘要＋尾部原文（`GLOBAL_SUMMARY`） | 0.9367 | 0.8683 | 0.9400 | 0.4100 | 0.9400 | 0.0000 |
+| 10,000（1 万） | 分段摘要合并＋尾部原文（`SEGMENT_SUMMARY`） | 0.8983 | 0.8483 | 0.9200 | 0.3000 | 0.9000 | 0.0000 |
+| 10,000（1 万） | 分段摘要＋固定事实块（`SEGMENT_PLUS_PINS`） | 0.8983 | 0.8483 | 0.9200 | 0.3000 | 0.9000 | 1.0000 |
+| 10,000（1 万） | DALYOKO 完整上下文策略（`FULL_CONTEXT_POLICY`） | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 |
+| 1,100,000（110 万） | 仅保留最近消息（`RECENT_ONLY`） | 0.0033 | 0.0033 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| 1,100,000（110 万） | 单次全局摘要＋尾部原文（`GLOBAL_SUMMARY`） | 0.9183 | 0.8500 | 0.9200 | 0.4100 | 0.9200 | 0.0000 |
+| 1,100,000（110 万） | 分段摘要合并＋尾部原文（`SEGMENT_SUMMARY`） | 1.0000 | 0.9767 | 1.0000 | 0.1400 | 1.0000 | 0.0000 |
+| 1,100,000（110 万） | 分段摘要＋固定事实块（`SEGMENT_PLUS_PINS`） | 1.0000 | 0.9767 | 1.0000 | 0.1400 | 1.0000 | 1.0000 |
+| 1,100,000（110 万） | DALYOKO 完整上下文策略（`FULL_CONTEXT_POLICY`） | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 1.0000 |
+
+- **对照实验发现的有趣取舍（真实跑出来而非预设）**：在 1 万字符小规模，单次全局摘要准确率与分段摘要接近；在 **110 万字符大规模**，「仅保留最近消息」准确率跌至约 0.33%（长尾历史几乎全丢），单次全局摘要受固定输出预算与近因截断限制约为 85%，而分段摘要召回达 100%（约 97.7% 准确率）——但**分段摘要若不做分支隔离，仍保留约 14% 的平行分支混入**；加入固定事实块能把固定约束保留率提到 100%，却同样不解决分支隔离；只有「分支作用域过滤 + 分段 + 固定事实 + 引用保留」的完整策略在这组离线规则读者下同时做到 0 分支泄露、引用 100% 与固定约束 100%。所有策略真实 JSON 备份回环前后准确率差均为 **0**。这验证了实验框架能区分策略机制的优劣；**这些分数仍是离线规则摘要与规则读者的结果，不能外推为真实大模型记忆分数**。
+
+### 5.7 代表性边界与异常用例
 
 | 边界 / 异常输入 | 系统行为 | 验证位置 |
 | :--- | :--- | :--- |
-| 严格模式模型未配置价格 | 抛 `UNPRICED_STRICT` 在 HTTP 前拦截（若输入无界则优先抛 `NO_UPPER_BOUND_STRICT`） | `BudgetGateHttpTest` / `UsageIntegrityTest` |
-| 模型返回缺失一侧 token、负数、非数字或相互矛盾的 `usage` | `UsageParser` 拒绝解析返回 `null`，账本进入 `PENDING_REVIEW` 且预留不释放，绝不按 ¥0 结算 | `UsageIntegrityTest` |
-| Anthropic 流式缺 `message_start`/`message_delta` usage 或首包 output 非最终值 | 不虚构免费回复，保留 `PENDING_REVIEW`；缓存命中/创建输入计入 `prompt_tokens` 一次且不重复计费 | `UsageIntegrityTest`（本轮合入审查修复） |
-| 追加预算输入 `Long.MAX_VALUE` 或天文数字 | `Math.addExact` / `BigDecimal.longValueExact` 溢出抛错被拦截，原预算池额度不变 | `UsageIntegrityTest.tooLargeTopUpDoesNotCorruptPool` |
-| 极端 token 数结算溢出 `ArithmeticException` | 回复正文正常返回给用户，账本转 `PENDING_REVIEW` 继续占用预算保护 | `UsageIntegrityTest.extremeUsageDoesNotLoseTheReply` |
-| 父链成环或指针损坏 | `reconstructPath` / `reconstructBranchPath` 用 `HashSet visited` 检测环并安全终止 | `HarnessRepository` / `BranchCompare` 测试 |
-| LCS 中段超过 20 万格（分支对比）或 40 万格（试做分段） | 走回退标注/回退分段，保证内存与耗时上界，不卡死手机 | `diffTextLines` / `TrialSegments` 测试 |
-| 删除含费用的会话 | 费用账本记录不随会话删除而清空（防止通过删对话「重置预算」） | `UsageLedgerSection` 与预算账本测试 |
-| 未打包附件的 `PARTIAL` 备份或篡改/孤儿附件备份 | 备份明确标 `PARTIAL` 并列缺失清单；篡改 SHA-256 或引用一致性校验失败时恢复在写入前被拒绝 | `DalyokoBackupEngine` 与备份恢复仪器测试 |
+| 严格模式未配价格或无界附件 | `UNPRICED_STRICT` / `NO_UPPER_BOUND_STRICT` 在 HTTP 前拦截 | 严格预算 JVM 与仪器测试 |
+| `usage` 残缺、负数或溢出 | `PENDING_REVIEW` 保留占用；`addExact` 防回绕；损坏价格快照保持待核对 | `UsageIntegrityTest` / B09 测试 |
+| 父链成环、自引用或跨会话父指针 | 路径重建防环；导入断环修复留警告片段；启动事务断开跨会话 `parentId` | 存储/D05/A02 测试 |
+| 队列进程在 `ADMITTED` 后重启 | 已提交标 `CONSUMED` 清理；未提交恢复 `PAUSED` 不自动重发 | C04 测试 |
+| 第三方同时改试做文件 | 路径锁内哈希 CAS 不符不覆盖，转 `RESULT_REVIEW` | A08 测试 |
+| 同 ID 内容冲突的备份合并 | 保留双方新分支节点、相同跳过、列冲突详情；绝不静默覆盖 | G01 测试 |
+| 新备份空间不足或中断 | `.partial` 清理 + `.bak` 恢复，最后一份已验证旧备份哈希不变 | 8.6.1 配额测试 |
+| 换机恢复带运行中/队列中任务 | 仅空目标可恢复，非终态全部转中断/暂停/待确认，绝不自动重跑 | 8.6.1 迁移零自动运行测试 |
+| 构造 zip-slip 路径工作区包 | 路径包含性拒绝，目标外不产生文件 | 8.6.1 工作区安全测试 |
+| 完整迁移清单漏表或两表行数凑总数 | 表集合不全/逐表行数不符在写入前拒绝并点名表名；正常空库包全 0 声明可恢复 | 8.6.2 `V861MigrationRedReproInstrumentedTest` |
+| 完整迁移偏好写入失败 | 返回 `PARTIAL_PREFERENCES_FAILED`（库与文件已导入），可点「仅重试偏好」且不动表行数；取消异常向上传播 | 8.6.2 `V861ReviewFixesExtendedInstrumentedTest` |
+| 迁移回滚期间外部新增/修改文件 | 只删 SHA-256 未变的本次自建文件，外部文件原样保留并如实列出 | 8.6.2 注入式回滚测试 |
+| 用户文件以 `.partial-` 开头 | 正常收录进第二层与第三层备份并逐字节恢复（只排除本次导出自身临时文件） | 8.6.2 JVM/仪器测试 |
+| 旧备份 `.bak` 回滚改名失败 | 返回独立 `REPLACED_ROLLBACK_FAILED` 状态并给出 `.bak` 完整路径，不谎称已恢复 | `WorkspaceBackupEngineReviewJvmTest` |
+| 试做文件 >4 MiB（如 8 MiB 二进制） | 试做与快照单文件上限 4 MiB，超限明确跳过/拒绝采用，基线 SHA-256 不变；≤4 MiB 撤销前像写磁盘 `before.bin` | `V861PendingBudgetAndBinaryInstrumentedTest` |
 
 ---
 
-## 六、局限与改进
+### 5.8 第三轮代码质量审查（2026-12-29）N1–N6 与历史待验证项复测闭环
 
-我们不把「测试全过」等同于「产品在所有真实场景已完美」。以下是当前真实已知局限与计划改进方向：
+本轮审查基于 V8.6.1（`dced5e3`）静态阅读源码提出 N1–N6 与若干迁移边界/历史待验证项。项目先在未改业务代码上跑出真实 RED（JVM RED XML 与仪器 RED 原始日志均留档），再修复转绿。**关于「完整迁移在故障测试通过前应标为实验功能」**：故障注入测试覆盖漏表/凑行数包被拒、篡改哈希拒绝、跨版本拒绝、配额不足保旧备份、偏好写失败部分成功与重试、并发回滚外部文件保留、恢复后零自动运行；本 README 由脚本在全量套件所有测试类（含上述全部迁移故障测试类）通过后自动生成，生成时故障测试已通过。首次真实换机仍建议先用内置「在临时空库演练完整迁移恢复（不影响当前库）」按钮做一次预演。
 
-1. **真实付费 API 一致性未由自动化实测**：所有模型请求验证均基于 MockWebServer / 本地回环 HTTP 与假 Provider 模拟 OpenAI/Anthropic/DeepSeek 响应格式。真实服务商的流式分片节奏、真实 `file_id` 文档解析 token 量、真实账单扣费与缓存命中率尚未由自动化代理调用真实付费 API 验证（避免未经授权产生费用）。
-2. **物理 ARM64 手机长期运行未由自动化验证**：本轮与既往全量测试主要在 x86_64 模拟器上完成。真机后台被杀恢复、厂商省电策略对定时调度/长流式连接的影响、ARM64 专属原生库表现仍需真机长测。
-3. **严格预算对「图片/文档无界输入」采取保守拦截策略**：严格模式目前把远程 `file_id` 和图片统一视为无法可靠预估上界（宁可拦下让用户确认也不冒险外发），因此严格模式下不能带图片/文档直发——这是有意的安全取舍。后续若服务商提供文档预解析 token 计费接口或可信图片 token 公式，可改为「估算上界 + 超额截断输出」的精细模式。
-4. **多次压缩后的长期语义记忆尚未证明**：已有百万字级合成演练验证了**分片输入覆盖完整、消息树与附件存储/恢复无丢失、预算与并发状态不崩**；但「经过 5 次、10 次模型摘要压缩后关键旧事实修订是否仍准确记住」需要专门的长上下文评测题库与真实模型评估，目前尚未完成有效质量证明。
-5. **分支对比 LCS 超阈值退化**：超过 20 万 DP 格时 `diffTextLines` 不再输出最小行级 diff（直接左右整段标注），超长文本的视觉 diff 可读性会下降；后续可换用 Myers O(ND) 差分算法在保持线性内存的同时获得更细的编辑脚本。
-6. **部分跨模块一致性与发送安全项仍待打磨**（代码审查已定位，非本轮修复范围，如实披露）：
-   - 普通短发送默认自动准入直发，尚未对所有高风险场景（带附件、长上下文、切换服务商、跨分支引用）强制弹出完整发送前复核卡；
-   - 试做会话的跨会话来源父节点关系与备份「父节点须属于同一会话」校验存在规则冲突风险，需引入独立来源字段并做非破坏迁移；
-   - 持久任务与 A/B 试做部分执行路径的环境冻结（服务商端点、演示状态、预算池、权限版本）仍需统一到完整发送快照；
-   - 队列连续多条消息的锚点推进、离开聊天页后普通队列自动续发的应用级托管、输出达到 `max_tokens` 截断时的「已截断」状态提示仍可加强。
-7. **备份覆盖范围**：`.dalyoko` 是「聊天记录完整备份」，还不是整个 AI 工作台（工作区文件、技能、费用账本、任务调度、全部偏好）的整机迁移包；加密备份与备份健康卡片属于后续规划，当前版本未提供密码加密导出，用户应自行妥善保管 `.dalyoko` 文件（正文中粘贴过的密钥不会被自动抹除）。
-8. **应用构建版本号**：为保持课程提交源码与既有包兼容，当前 `app/build.gradle.kts` 的 `versionCode = 1`、`versionName = "1.0"`，正式版本管理采用 Git commit 与里程碑说明；GitHub 上已有的 Release `v8.3-room11` 是较早 V8.3 里程碑的留档安装包，**不包含**此后修复（含本轮严格预算修复与账本加固）。评阅或自用最新修复请按第三节从 `main` 源码构建。
+| 编号 | 审查问题（未改代码复现结果） | 8.6.2 修复 | 验证证据（全绿） |
+| --- | --- | --- | --- |
+| N1 (P1) | 清单 `tables` 改为 `{}` 返回「完整迁移包校验通过」（仪器 RED 日志实证）；两表行数一增一减总数不变无法区分 | 清单表集合必须与全部用户表完全相等；逐表声明行数为非负整数且等于实际行数；`tables/` 与 `workspace/` zip 条目集合与清单完全相等（多余未声明文件也拒）；`workspaceFiles` 必填；主键非空不重复 | `V861MigrationRedReproInstrumentedTest`（RED→OK 3）、空源库包全 0 行声明导出/校验/恢复通过 |
+| N2 (P1) | 偏好恢复被 `runCatching` 包裹且不看结果、吞取消异常 | 三态 `FullMigrationStatus`；偏好写失败或回读不一致返回 `PARTIAL_PREFERENCES_FAILED`（库与文件已导入保留）；新增 `retryFullMigrationPreferences` 与 UI「仅重试写入白名单偏好」按钮；取消异常向上传播；白名单值格式入包校验 | `V861ReviewFixesExtendedInstrumentedTest.n2PreferenceFailure...`（OK 5 之一），重试后值与源一致且表行数不变 |
+| N3 (P1) | `collectFiles` 排除任意 `.partial-` 路径成分，`.partial-notes/a.txt` 与 `.partial-draft` 被静默跳过（RED `expected:<3> but was:<1>`） | 只排除目标文件与本次临时文件本身；用户 `.partial-` 前缀文件全部收录 | 第二层与第三层双引擎 3 文件逐字节恢复测试全过 |
+| N4 (P2) | `bak.renameTo(target)` 返回值未检查，失败也报「已恢复原备份」 | 三次改名全部检查返回值并支持 `renameOp` 注入；区分 `STAGE_OLD_FAILED` / `REPLACED_ROLLBACK_RESTORED` / `REPLACED_ROLLBACK_FAILED`；回滚失败给出 `.bak` 完整可恢复路径且旧副本哈希仍可验证 | `WorkspaceBackupEngineReviewJvmTest` 三组改名序列测试 + 外层导出包装测试 |
+| N5 (P2) | `listLeafSummaries` 每个叶调用重建 `HashMap` 的路径函数 | `buildBranchIndex` 只建一次只读索引，`reconstructBranchPathIndexed` 为每条路径单独维护 `visited` 集合；`compareBranches` 共享索引 | 5,000 叶星形树行为计数测试断言输入列表迭代建表次数 **== 1**，顺序/摘要/`isCurrent` 逐项一致；深链与成环节点测试通过 |
+| N6 (P2) | 10 万行删至空仍建 100,001 行 DP 数组；回放同位置反复 `removeAt` 搬移后半段 | 纯插入/纯删除直接构建单段不调用 LCS DP；v2 段按原坐标升序一次顺序拼接（旧无行数组段保留原兼容路径） | 10 万行全删/删前 5 万/空串插 10 万逐字节正确；`TrialSegmentPropertyTest` 穷举 + 5,000 随机用例全过 |
+
+**N6 同机 JVM 实测前后对比（如实记录，不预设加速倍数）**：
+
+| 场景 | 分段计算耗时（前 → 后） | 整文件回放耗时 `applyAll`（前 → 后） | 正确性与输出规模 |
+| --- | --- | --- | --- |
+| 10 万行全部删除 | 40.307 → 42.939 ms | 501.102 → 16.234 ms | 1 段；逐字节回环与按段应用到基准均通过 |
+| 删除前 5 万行 | 15.152 → 25.723 ms | 350.134 → 10.669 ms | 1 段；逐字节回环与按段应用到基准均通过 |
+| 空串插入 10 万行 | 13.383 → 7.568 ms | 8.988 → 8.22 ms | 1 段；逐字节回环与按段应用到基准均通过 |
+
+修复后混合多段规模实测（1 万 / 5 万 / 10 万行）：10k 行 compute 2.221 ms / applyAll 1.116 ms（峰值堆池使用 18.475 MB）、50k 行 compute 7.52 ms / applyAll 4.762 ms（峰值堆池使用 32.037 MB）、100k 行 compute 24.269 ms / applyAll 10.62 ms（峰值堆池使用 51.941 MB）（完整原始 JSON 保存于本地 `n6-segment-perf-before-fix.json` 与 `n6-segment-perf-after-fix.json`）。
+
+**其他迁移 P1 边界修复实测**：
+- **并发回滚不误删外部文件**：在工作区发布之后、数据库提交之前模拟外部写入 `unrelated.txt`、新增 `extra/keep.txt` 并修改迁移后的 `ok.txt`，再注入数据库失败——数据库事务回滚 0 行，未被外部改动的本次恢复文件（如 `sub/b.txt`）被清理，而外部新增/修改文件全部原样保留并在 `preservedFilesDuringRollback` 与提示中列出（绝不再整目录清空）。
+- **空库判定覆盖账本等非默认数据**：只查 6 张表改为查**全部用户表**，仅放行系统预置默认工作区行（`id=default, name=默认工作区`；恢复事务内先移除该默认行再写入包内 `workspaces` 行，两个真实 `AppDatabase.build` 库间迁移无主键冲突）。目标库只残留 1 行历史账本（`usage_ledger_entries`）或用户自建工作区时均在写文件前拒绝并点名表名，原数据不动。
+- **导出快照一致性**：数据库表在短事务内逐行流式写入每表临时 JSON 暂存文件（不把所有表 JSON 对象同时堆在内存），写 zip 前后核对工作区文件集合与长度/修改时间未变、写偏好转盘前核对白名单偏好未变；导出期间外部改文件或改偏好的故障注入测试均中止并保留旧目标包字节不变、无临时残留。
+- **大表流式暂存回环**：5,000 条约 9 MB 消息正文导出→回读校验→空库恢复行数一致通过。
+
+**审查「尚待验证的行为」逐项实测结论**：
+- **重复文本与行边界（02–06、16）**：`A\nx\nA\n` 末个 A 改 B、`cat\nconcatenate` 仅改首行、`a\n\nb` 删空行、文件头插一行等 6 组在 JVM 上整文件与 `applySegmentsToTarget` 回环及反向撤销全部逐字节相等；`TrialSegmentPropertyTest` 小字母表穷举与 5,000 随机对全部通过（行级列表切片比较，从不做子串替换；歧义多候选位置拒绝写入）。**该项在当前代码上实测通过，非虚构 bug**。
+- **文件撤销与预览（09、14、15）**：`bug09` 采用前持久化 PREPARED 记录、`ReliableFileUndoInstrumentedTest` 7 项（快照超限/DB 失败拒绝写、写前外改 CAS 拒绝、链式 preHash 冲突回滚等）全部通过；新增 3 MiB（>CursorWindow 2 MiB 且 <4 MiB 上限）二进制采用后撤销前像走磁盘 `before.bin` SHA-256 回读备份逐字节恢复；超过 4 MiB 快照上限的 8 MiB 文件明确跳过/拒绝采用并保留基线 SHA-256 不变（设计保护上限，绝不做无快照兜底盲写）。`FF FE 41 00` 非法 UTF-8/NUL 按段合入拒绝且原件不变，整文件二进制采用与撤销逐字节一致。
+- **验收状态（11–13、19、22）**：仓库原有 `V81AcceptanceAndSearchIntegrationTest` 中 `bug11`（外部条件保存保留关键词/最小字数/失败计数区分）、`bug12`（缺关键词 PDF 不自动判通过、哈希绑定确认）、`bug13`（验收 JSON 损坏不降级并阻断重试提示）、`bug19`（重试熔断）、`bug22`（并发条件更新不被覆盖）在本轮回归中 **10/10 全部通过**。
+- **检索与分页（17、18、21）**：`bug17`（检索扫描至 256 KiB 不被截在 64 KiB，覆盖 70 KiB 处关键词）、`bug18`（超长单行摘要居中匹配处并报告列号）、`bug21`（范围读取区分 EOF 与请求末端）全部通过；`filesGrepPaginatesWithinByteBudgetAndSkipsBinaryFiles` 分页游标通过。App 内**没有**带跨文件页码记忆的「上一页/下一页」UI 分页器，文件读取工具是按调用显式传偏移的无状态接口，因此不存在切换文件后残留旧页码的状态。
+- **V8.1 补缺、分支与预算**：`V82FaultInjectionInstrumentedTest`（bug23 演示环境约束阻断、bug24 重试绑定原分支上下文等）12/12 通过，`V8BossAcceptanceInstrumentedTest` 12/12 通过；新增真实 Room 库跨 3 个 `BudgetGate` 实例同池余额 100 micros 并发各预留 80 micros 测试：**仅 1 个请求获准进入执行块，其余全部被预算异常拦截**，账本仅 1 条预留记录。
+
+---
+
+## 六、局限与改进方向
+
+不把「测试全过」等同于「产品已对所有真实环境完美」。当前真实局限与后续计划（完整见 [ROADMAP.md](ROADMAP.md)）：
+
+1. **真实付费模型 API 与真实模型记忆质量未由自动化实测**：未获授权且绝不读取用户私密 Key 代跑付费测试；真实流式分片、服务端文档解析 token 计费、缓存命中率、真实 5/10 次压缩后的记忆表现与 8 维对照实验均须由用户本人填 Key 并明确授权后重跑（框架已就绪）。
+2. **多台 ARM64 真机与系统环境测试未做**：当前全量在 x86_64 Android 16（2 GB RAM）模拟器完成；老低内存手机、国产 ROM、平板、真机锁屏 10 分钟、Wi-Fi 切移动网络、运营商弱网、系统 OTA 升级与数小时连续内存曲线均未实测。本次启动实测在模拟器上超出参考目标，尤其需要真机复测。
+3. **GitHub Actions 未在云端运行**：`ci/android-ci.yml` 完整模板因推送 token 缺 `workflow` scope 放在 `ci/` 目录（启用见 [`ci/README.md`](ci/README.md)）；云端运行证据尚不存在，故不展示通过徽章。
+4. **严格预算对无界附件保守拦截**：远程 `file_id` 与图片统一按无法可靠预估上界处理，严格模式下不能直接带图片/文档发送（普通模式可带提示发送）。
+5. **LCS 超阈值退化**：分歧段超 20 万 DP 格回退整段标注，超长文本 diff 可读性下降；后续可引入 Myers O(ND) 差分改善。
+6. **尚未实现的 V9 级产品功能（已排入 ROADMAP 未冒称完成）**：项目空间 Project 与跨项目隔离、分支命名/书签/章节目录（需 Room 非破坏新版本迁移）、自动定时云盘目录备份与版本轮换（自动保留策略）、BiometricPrompt 应用锁（已有手动 `FLAG_SECURE` 防截屏开关）、多维全局搜索筛选与本地向量检索、5 任务交互式新手教程，以及一级导航与大型 ViewModel 的全面拆分。
+7. **备份安全、试做体积上限与版本细节**：试做与文件快照有单文件 4 MiB 上限（超 4 MiB 文件不进入无保护试做采用，明确跳过/拒绝并保留原件）；第三层完整迁移偏好失败提供部分成功与重试，虽已通过故障注入测试，首次换机仍建议先用内置「临时空库演练」验证；未加密的 `.dalyoko` 与两个新包均为明文 ZIP（第一层可选 `.dalyoko.enc` 密码加密），工作区包/完整迁移包含用户文件与表数据需妥善保管；密码遗忘无法找回；固定事实失效标记仅存本机不随备份迁移；第三层完整迁移要求相同数据库版本（v11）且只恢复到空环境，跨版本请用第一层聊天备份。
+8. **历史公开 Release 旧包**：GitHub 旧 Release `v8.3-room11` 安装包是较早 V8.3 里程碑留档，**不含**其后的全部修复与新功能；本地交付的本轮 APK 才对应 `8.6.2` 源码（见 PDF 封面或交付说明的最终 commit SHA）。Canvas 截止时间请本人在校园网/北大 WebVPN 下登录 Canvas 核对。
 
 ---
 
 ## 七、来源与 AI 使用声明
 
-本项目在开发过程中**使用了 AI 工具与智能体协作**。按课程要求如实声明如下（个人姓名与院系信息按作业要求填写在 Canvas PDF 主文档中，公开仓库不重复公开个人姓名）：
+本项目在开发过程中**使用了 AI 工具与智能体协作**，按实际情况与作业格式如实声明（姓名与院系在 Canvas PDF 主文档封面填写）：
 
 ```text
-使用工具：Kimi（Moonshot AI，主要承担早期至中期的主体代码生成与功能迭代）、Qoder 智能体（Qoder IDE 内编程智能体，承担调试、测试编写与执行、架构加固、性能与文档整理，以及本轮严格预算修复和 README 编写）、ChatGPT（作为外部方案与代码审查助手，负责多轮开发任务书、架构约定与 Bug 审查清单）。
-参与环节：需求梳理与产品边界讨论、版本路线拆解、核心代码生成与多轮修改、测试用例与故障注入脚本编写、编译与仪器测试执行、代码审查与缺陷复现定位、项目文档整理。各智能体产出的代码均通过编译、JVM 单元测试与模拟器仪器测试后才合入提交。
-本人完成的设计、修改与判断：本人负责选题与真实需求定义（把自己的 DeepSeek 长聊天记录导入手机继续聊、控制每月 API 花费、处理化学/理工学习资料）、明确产品边界（只做手机端原生工具，不做角色陪伴/酒馆/桌宠，不做电脑端联动）、拍板关键取舍与不可逾越的安全底线（保留原包名 com.example.dalyoko 与非破坏数据库升级以保住已有数据；编辑重试必须保留旧分支；删除会话不得清空费用账本；严格预算下宁可拦截也不先上传附件；第三方测试只用隔离包名绝不覆盖正式数据）。本人根据在模拟器和真机上的实际试用反馈推动交互改进（如 LaTeX 公式显示与对齐、列表回弹、文件路径打开与「另存为」导出位置、减少每发一条消息都弹确认框改为自动准入等），阅读并核对核心模块（消息树、预算门控、LCS diff、任务协调器）的实现逻辑与测试结果，对本轮优先修复的严格预算附件外发问题拍板优先级、验收标准与 GitHub 仓库交付范围。
-验证方法及结果：本人通过自动化测试报告（JUnit4 XML、Gradle 测试结果、Lint 报告）、独立审查助手的本地模拟服务器复现、以及本人在模拟器/手机上的离线演示与导入走查来独立验证结果；要求重要修复必须「先复现失败（RED），修复后测试转绿（GREEN）」，并对照验收标准逐条核对（如严格预算下本地 HTTP 计数必须为 0、草稿与附件必须恢复）。本轮实测 JVM 全量 266 项通过（0 失败 0 错误，2 项条件跳过）、隔离仪器测试全部通过、迁移测试通过、Lint 0 Error（详见第五节）。
-代表性协作案例或记录位置（如有）：
-  1. 严格预算附件提前上传 P0 缺陷的协作闭环（对应本提交）：外部审查 AI 用本地模拟服务器复现「预期 0 次上传、实际 1 次」，指出 TaskCoordinator 上传早于预算门控与 hasUnboundedInput 未传参；本人决定将其列为最高优先级交给编程智能体实现，编程智能体先补测试跑出 RED（预期 0 实得 1、NO_UPPER_BOUND_STRICT 错成 UNPRICED_STRICT），再把预检查前移到 commit 与上传之前，并用 uncommittedSends 恢复草稿附件，最终 5 条验收标准全部通过。
-  2. 非破坏迁移与备份一致性演进（Git 历史可查）：早期备份在跨表引用与附件变更时出现过一致性问题，经过多轮讨论后本人明确「宁可校验失败拒绝恢复，也不静默丢消息或覆盖用户数据」，推动改为单事务快照 + 回读 SHA-256 + 恢复前引用校验，并支持独立副本恢复保留用户当前库。
-  3. 权限与撤销安全收敛（V5/V8 相关提交可查）：从早期「确认框写了提示但工具实际放行」等不一致问题出发，逐步收敛为一份 ExecutionPolicy 同时约束界面声明、工具下发与执行层硬拦截，并为文件写入加写前快照与回滚哈希比对。
-  （注：含账号与私有上下文的原始 AI 对话截图由本人去敏后附在 Canvas PDF 主文档中；本公开仓库不放聊天账号截图。具体版本演进对应的 commit 可通过本仓库 git log 查证。）
+使用工具：Qoder 智能体（Qoder IDE 内编程智能体，承担本轮加固与 V8.4–V8.6.1 主体代码生成、调试与测试执行）、Kimi（Moonshot AI，承担早期至中期主体代码生成与功能迭代）、ChatGPT（方案比较与代码审查辅助）。
+参与环节：需求梳理与方案比较、任务书与验收标准制定后的主体代码编写、单元测试与仪器测试编写与执行、缺陷复现与修复、代码审查辅助、README 与交付文档初稿整理。合入代码均经编译与自动化测试后提交。
+本人完成的设计、修改与判断：
+  1. 全部「指令施行 / 下达」内容：制定并下达各阶段开发指令与任务书——包括严格预算 P0 修复任务书及 5 条量化验收标准、清理 GitHub 内部任务书文档与按 assignmentP.md 写 README 指令、Milestone B 占位桩全部真实化指令、V8.4 发送安全与预算专项、V8.5 消息可靠性与数据完整性专项、V8.6 长对话与档案 D01–D08 专项、本轮按新外部评审尽量全做修改并在最后打包本地 Release APK 的指令、报告表述口径（删除个人需求动机句、不援引对话原话而改用代码行号/测试原始日志/commit SHA 作证、AI 声明写全部指令下达与一小部分代码）的指定；拍板范围与取舍（如本轮在选项中选定尽量全做含记忆中心与偏好迁移、APK 沿用原签名保覆盖升级且不公开发布 GitHub Release、README 兼容课程七节并产 PDF/DOCX/MD；否决放宽跨会话外键约束、否决靠加长 sleep 掩盖超时、拍板保留 CheckpointScopeTest 的 "[]" 零工具契约同时用专用哨兵表示不限制、拍板完整迁移仅恢复空库空目录且非终态任务强制转待确认绝不自动重跑、失效 pin 持久化放 DataStore 以保持 Room v11 不变）；下达工程安全硬约束（Room v11 非破坏、零新增 Gradle 依赖、正式包名与数据不动、只测隔离包不卸载正式应用、不调真实付费 API、不读不泄露密钥、不伪造截图与测试数、远端 commit 核验一致后冻结）；审阅每轮 AI 产出与失败堆栈，决定采纳、退回或改方案。
+  2. 一小部分代码：主体代码由 AI 生成，本人仅做了少量局部代码片段、参数值与测试断言的修改（例如局部期望字符串与版本号断言值、配额/超时参数值、测试夹具局部条件与阈值调整、个别常量与开关默认值、测试里把误写列表名改成正确变量等局部断言修正）。本人不声称大文件或核心模块为本人从零手敲；全部代码采纳前经本人审查 diff、运行编译与测试并核对原始日志与 XML。
+验证方法及结果：坚持「先复现失败（RED）再修复转绿（GREEN）」与干净 `git archive` 禁用构建缓存全量复验；本人通过 JUnit XML 计数、`am instrument` 原始日志（OK (N tests) / FAILURES!!! / Process crashed）、本地回环 HTTP 服务端收到的请求数与 multipart 文件 SHA-256、Lint XML、覆盖安装前后跨进程读取断言及 GitHub REST 远端 ref SHA 独立核验，不凭 AI 自述采信。本次干净树与全量隔离实测汇总见第五节（本节全部统计值均由脚本直接读取干净树 XML、Lint XML、逐类仪器 `summary.json` 与负载/性能/基准 JSON 自动填入，未手工誊写）。
+代表性协作案例或记录位置：
+  1. 严格预算附件提前上传 P0（commit 451983a 起）：本人下达 P0 与 5 条验收标准并否决「上传后再提示」；证据：BudgetGate.kt:50、TaskCoordinator.kt:279、DeepSeekApi.kt:329；StrictAttachmentBudgetInstrumentedTest 5 场景通过。
+  2. 试做同会话父指针与备份图同构（commit c9a9a3a，A02/D03 延续）：本人否决放宽外键，定「本地同会话 parentId + 独立谱系表 + 前缀注入」与 D03 禁旧 ID 回退；证据：TrialManager.kt:489、TrialOriginContext.kt:12–21、DalyokoBackupEngine.kt:1093；A02 全链路 E2E 与 D03 测试通过。
+  3. 队列提交确认与状态机推进（commit c9a9a3a，C01–C06）：本人要求用原始卡死状态定位而非加长 sleep；证据：ChatQueueDrainer.kt:83、:184；V85ReliabilityAndBackupInstrumentedTest 通过。
+  4. 第三轮审查复测取舍（8.6.2）：本人收到外部对 `dced5e3` 的 N1–N6 审查后指令「先修完整迁移，再冻结评阅版本」，拍板要求逐项先写真实失败测试（N1 漏表/凑行数与 N3 `.partial-` 文件遗漏拿到断言 RED，N5 建表次数行为计数拿到 RED），拍板完整迁移回滚只清理未被外部改动的自建文件而不整目录清空、偏好写入失败返回部分成功并提供只重试偏好通道且取消异常必须向上传播、失效 pin 保持 DataStore 方案不升 Room v11、试做维持 4 MiB 单文件快照安全上限并如实写入 README；证据：`V861MigrationRedReproInstrumentedTest` 与 `V861ReviewFixesExtendedInstrumentedTest` 全过，RED 原始日志留存于本地证据目录。
+  5. 早期数据保护与防自动重跑取舍（8.6.1 commit）：本人拍板独立三层备份格式（不动既有 .dalyoko G03 协议）、旧备份 .bak 保护替换、完整迁移只进空库且非终态任务强制中断/暂停/待确认、失效 pin 用 DataStore 而不升 Room 版本；证据：WorkspaceBackupEngine.kt:178/271、FullMigrationEngine.kt:473/573、ChatViewModel.kt:1196/:1464；V87FullMigrationAndSafetyInstrumentedTest 与 V861ThreeLayerAndPrivacyInstrumentedTest 全过。
+  （以上证据均为仓库真实源码位置、测试源码、原始测试输出与 Git 提交记录，可在仓库直接复核，不含聊天原话摘录。）
 引用与复用的外部资源：
-  - Android / Jetpack 官方组件（Activity Compose、Compose BOM / Material3、Navigation Compose、Room、Lifecycle / ViewModel、DataStore Preferences 等，Apache License 2.0）与 Android 系统框架 `JobScheduler`：https://developer.android.com/jetpack
+  - Android / Jetpack（Activity Compose、Compose BOM / Material3、Navigation Compose、Room、Lifecycle / ViewModel、DataStore Preferences 等，Apache License 2.0）与 Android 框架（Keystore、WindowManager 等）：https://developer.android.com/jetpack
   - Kotlin 与 kotlinx.serialization（Apache License 2.0）：https://github.com/Kotlin/kotlinx.serialization
   - OkHttp 4（Square，Apache License 2.0）：https://square.github.io/okhttp/
-  - KaTeX 0.16.22（MIT License，公式离线渲染静态资源已原样内置于 app/src/main/assets/katex/，其 LICENSE 与 provenance.json 一并保留）：https://github.com/KaTeX/KaTeX
-  - Gradle 与 Android Gradle Plugin（Apache License 2.0）：https://gradle.org/ 、https://developer.android.com/build
-  - API 协议文档参考（仅按公开协议格式构造请求与解析响应）：DeepSeek 开放平台文档 https://api-docs.deepseek.com/ 、Anthropic Messages API 文档 https://docs.anthropic.com/ 、OpenAI API 文档 https://platform.openai.com/docs
-  - 架构对比调研参考：DSH-GO（https://github.com/ccch1mneyyy/dsh-Go ，GPL 系列开源客户端）。本项目未复制或内嵌 DSH-GO 的 Flutter/Dart 源码，也未内嵌其内置的 DSH Node 运行时，仅在产品定位与导入格式支持上作过源码调研对比；核心 Agent 循环、消息树与预算/试做模块均为本仓库自研 Kotlin 实现。
-  - 课程作业要求参考：闫宏飞老师《课程大作业说明及评分标准》（assignmentP.md，2026 秋季），本 README 结构按其中「五、3. README 内容清单」组织。
-  - 除上述明确列出的开源库与协议参考外，项目业务源码未直接搬运其他完整项目代码；本项目原创代码按根目录 MIT License 开源（第三方组件仍遵循其各自许可证）。
+  - KaTeX 0.16.22（MIT License，静态资源内置于 app/src/main/assets/katex/ 并保留 LICENSE 与哈希清单）：https://github.com/KaTeX/KaTeX
+  - Gradle 与 Android Gradle Plugin（Apache License 2.0）：https://gradle.org/
+  - 公开 API 协议格式参考：DeepSeek 开放平台文档 https://api-docs.deepseek.com/ 、Anthropic Messages API 文档 https://docs.anthropic.com/ 、OpenAI API 文档 https://platform.openai.com/docs
+  - 架构调研参考：DSH-GO（https://github.com/ccch1mneyyy/dsh-Go ）。未复制或内嵌其 Flutter/Dart 源码与 Node 运行时；核心 Agent 循环、消息树、预算、试做、队列与备份模块均为本仓库 Kotlin 实现。
+  - 课程作业要求参考：闫宏飞老师《课程大作业说明及评分标准》（assignmentP.md，2026 秋季），本 README 按其「五、3. README 内容清单」七节组织。
+  - 本项目源码按根目录 MIT License 开源；第三方组件遵循各自许可证。
 ```
 
-### Canvas 提交材料对照提示（供提交者本人核对）
+---
 
-按作业说明 `assignmentP.md` 第五节，Canvas 需提交三样东西，本仓库对应关系如下：
+### Canvas 提交材料对照（供提交者本人核对）
 
-1. **PDF 主文档**：需包含姓名、院系、项目名称（DALYOKO）、GitHub 仓库链接（<https://github.com/Elhsin-Karte/DALYOKO>）、项目核心截图（可从 `docs/screenshots/` 选取或本人实拍）、README 主要内容、评阅对应的最终 **Git commit SHA**，以及 1–3 个体现本人判断与改进的 AI 协作案例截图（请从本人聊天记录中去敏截取）。
-2. **原始文档附件**：PDF 对应的 `.md`（或 `.docx`）源文件。
-3. **可评阅的项目版本**：确保评阅者能访问公开仓库 `Elhsin-Karte/DALYOKO`，且 README 中的安装步骤、示例 ZIP 与截图链接在该 commit 下均可直接打开使用。
+1. **PDF 主文档**：封面含姓名、院系、项目名 DALYOKO、GitHub 链接与最终评阅完整 commit SHA；内嵌 5 张真实截图、README 主要内容、AI 使用声明与真实代码/日志证据案例。
+2. **原始文档附件**：同排版源导出的 `.docx`（内嵌图片单文件不丢图）与 `.md` 源文件。
+3. **可评阅版本**：公开仓库 `Elhsin-Karte/DALYOKO` 分支 `main`；评阅 commit 以 PDF 封面标注的最终 SHA 为准，其 `app/` 代码树与上述干净构建验证代码树完全一致。
