@@ -22,7 +22,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
-enum class FullMigrationStatus { COMPLETE, PARTIAL_PREFERENCES_FAILED, FAILED }
+enum class FullMigrationStatus { COMPLETE, PARTIAL_PREFERENCES_FAILED, NEEDS_REPAIR, FAILED }
+
+enum class DbCommitProbe { COMMITTED, NOT_COMMITTED, UNKNOWN }
 
 data class FullMigrationResult(
     val ok: Boolean,
@@ -61,6 +63,10 @@ object FullMigrationEngine {
     internal var preferenceRestoreOverrideForTest: (suspend (SettingsStore, Map<String, String>) -> Unit)? = null
     internal var beforeDbCommitHookForTest: (suspend () -> Unit)? = null
     internal var afterSnapshotBeforeZipHookForTest: (suspend () -> Unit)? = null
+    internal var beforePendingMarkerWriteHookForTest: ((Boolean) -> Unit)? = null
+    internal var afterWorkspaceMovedHookForTest: (suspend () -> Unit)? = null
+    internal var afterPreparedMarkerHookForTest: (suspend () -> Unit)? = null
+    internal var renameWorkspaceForRecoveryForTest: ((File, File) -> Boolean)? = null
 
     private val WHITELIST_PREF_KEYS = setOf(
         "default_model", "permission_mode", "context_window_tokens", "prewarm_summary_enabled",
@@ -859,9 +865,9 @@ object FullMigrationEngine {
         val tablesForInsert = LinkedHashMap<String, JsonArray>()
         for ((t, arr) in parsed.tablesJson) tablesForInsert[t] = remapTableRowsForExternalFiles(t, arr, sourceToTargetPath)
 
+        val tables = parsed.tablesJson.keys.toList()
+        val ordered = fkOrderedTables(targetDb, tables)
         try {
-            val tables = parsed.tablesJson.keys.toList()
-            val ordered = fkOrderedTables(targetDb, tables)
             targetDb.withTransaction {
                 val sdb = targetDb.openHelper.writableDatabase
                 sdb.execSQL("PRAGMA defer_foreign_keys = ON")
@@ -909,7 +915,6 @@ object FullMigrationEngine {
                 }
                 beforeDbCommitHookForTest?.invoke()
             }
-            onDatabaseCommitted()
         } catch (ce: CancellationException) {
             extRollback()
             wsRollback()
@@ -930,6 +935,31 @@ object FullMigrationEngine {
         }
 
         val totalRows = parsed.tablesJson.values.sumOf { it.size.toLong() }
+        // Post-commit callback runs ONLY after withTransaction has succeeded. Never run file/DB rollback here:
+        // committed database rows must always keep their restored files.
+        try {
+            onDatabaseCommitted()
+        } catch (ce: CancellationException) {
+            return@withContext FullMigrationResult(
+                false,
+                "数据库事务已提交（${parsed.tablesJson.size} 张表、$totalRows 行），${parsed.workspaceEntries.size} 个工作区文件与 ${parsed.externalEntries.size} 个外部附件文件已完整导入并保留；提交后的迁移标记收尾写入被取消。数据可直接使用，请勿重复导入。",
+                parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
+                status = FullMigrationStatus.NEEDS_REPAIR,
+                databaseAndWorkspaceRestored = true,
+                externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+                missingExternalNames = parsed.missingExternalNames, legacyFormatWarning = parsed.legacyFormatWarning,
+            )
+        } catch (e: Exception) {
+            return@withContext FullMigrationResult(
+                false,
+                "部分成功（数据库已提交）：数据库（${parsed.tablesJson.size} 张表、$totalRows 行）与 ${parsed.workspaceEntries.size} 个工作区文件已完整导入并保留，${parsed.externalEntries.size} 个外部附件原文件已保留可正常打开；仅提交后的迁移收尾标记写入失败（${e.message ?: "I/O 错误"}）。请勿再次导入或清理数据，重启应用不会删除这些已提交文件。",
+                parsed.tablesJson.size, totalRows, parsed.workspaceEntries.size,
+                status = FullMigrationStatus.NEEDS_REPAIR,
+                databaseAndWorkspaceRestored = true,
+                externalFileCount = parsed.externalEntries.size, externalMissingCount = parsed.externalMissingCount,
+                missingExternalNames = parsed.missingExternalNames, legacyFormatWarning = parsed.legacyFormatWarning,
+            )
+        }
         if (applyPreferences) {
             try {
                 applyAndVerifyPreferences(settingsStore, parsed.preferences)
@@ -986,22 +1016,8 @@ object FullMigrationEngine {
         if (!canonFilesDir.isDirectory && !canonFilesDir.mkdirs() && !canonFilesDir.isDirectory) {
             return@withContext FullMigrationResult(false, "无法创建目标 filesDir 目录，未开始恢复")
         }
-        var backupWs: File? = null
-        var hadEmptyWs = false
-        if (defaultWs.exists()) {
-            if (defaultWs.listFiles().isNullOrEmpty()) {
-                if (!defaultWs.delete()) return@withContext FullMigrationResult(false, "无法清理空的目标默认工作区目录，未开始恢复")
-                hadEmptyWs = true
-            } else {
-                val bk = File(canonFilesDir, "workspace-pre-migration-backup-${UUID.randomUUID().toString().take(8)}")
-                if (!defaultWs.renameTo(bk)) {
-                    return@withContext FullMigrationResult(false, "无法将现有默认工作区安全移至备份目录（未覆盖任何现有文件），已取消恢复")
-                }
-                backupWs = bk
-            }
-        }
 
-        // Snapshot manifest workspace SHAs for safe crash-rollback (only delete files whose SHA still matches bundle)
+        // Read bundle metadata BEFORE moving any directory so the PREPARED marker is self-contained on disk.
         val wsShas = runCatching {
             ZipFile(file).use { zip ->
                 val root = Json.parseToJsonElement(WorkspaceBackupEngine.readZipEntryString(zip, MANIFEST)).jsonObject
@@ -1016,25 +1032,79 @@ object FullMigrationEngine {
                 map
             }
         }.getOrDefault(emptyMap())
+        val expectedPks = readExpectedPrimaryKeysFromBundle(file)
 
-        writePendingMarker(markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = false)
+        val hadDefaultWs = defaultWs.exists()
+        val hadEmptyWs = hadDefaultWs && defaultWs.listFiles().isNullOrEmpty()
+        val plannedBkName = "workspace-pre-migration-backup-${UUID.randomUUID().toString().take(8)}"
+        val plannedBkForMarker = if (hadDefaultWs && !hadEmptyWs) plannedBkName else null
+        val migrationId = UUID.randomUUID().toString()
         val dbCommittedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
 
+        // N59: Persist PREPARED marker BEFORE moving/deleting original workspace (closes move-then-marker crash window).
         try {
+            writePendingMarker(
+                markerFile, plannedBkForMarker, hadEmptyWs, wsShas, dbCommitted = false,
+                phase = "PREPARED", migrationId = migrationId, expectedPks = expectedPks,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            runCatching { File(canonFilesDir, "${PENDING_WS_MARKER}.tmp").delete() }
+            return@withContext FullMigrationResult(
+                false,
+                "无法写入迁移预检标记（${e.message ?: "I/O 错误"}），已取消恢复；原默认工作区与数据库均未改动。",
+            )
+        }
+
+        var backupWs: File? = null
+        try {
+            afterPreparedMarkerHookForTest?.invoke()
+            if (defaultWs.exists()) {
+                if (hadEmptyWs) {
+                    if (!defaultWs.delete()) throw IOException("无法清理空的目标默认工作区目录")
+                } else {
+                    val bk = File(canonFilesDir, plannedBkName)
+                    if (!defaultWs.renameTo(bk)) throw IOException("无法将现有默认工作区安全移至备份目录（未覆盖任何现有文件）")
+                    backupWs = bk
+                }
+            }
+            writePendingMarker(
+                markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = false,
+                phase = "WORKSPACE_MOVED", migrationId = migrationId, expectedPks = expectedPks,
+            )
+            afterWorkspaceMovedHookForTest?.invoke()
+
             val r = restoreFullMigration(
                 file, targetDb, defaultWs, settingsStore, applyPreferences,
                 targetExternalFilesDir = canonFilesDir,
                 onDatabaseCommitted = {
                     dbCommittedFlag.set(true)
-                    writePendingMarker(markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = true)
+                    writePendingMarker(
+                        markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = true,
+                        phase = "DATABASE_COMMITTED", migrationId = migrationId, expectedPks = expectedPks,
+                    )
                 },
             )
             if (!r.databaseAndWorkspaceRestored) {
-                withContext(NonCancellable) {
-                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
-                    markerFile.delete()
+                val p = settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks)
+                return@withContext when (p) {
+                    DbCommitProbe.COMMITTED -> r.copy(
+                        databaseAndWorkspaceRestored = true,
+                        reason = r.reason + "（已核实数据库事务实际已提交，工作区与文件均已保留，未执行回滚）",
+                        previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath,
+                    )
+                    DbCommitProbe.UNKNOWN -> r.copy(
+                        reason = r.reason + "（警告：数据库读取状态暂时未知，已原样保留现场、迁移标记与备份目录，未执行回滚或删除）",
+                        previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath,
+                    )
+                    DbCommitProbe.NOT_COMMITTED -> if (markerFile.exists()) {
+                        r.copy(
+                            reason = r.reason + "（工作区回滚未完全完成，已保留原工作区备份目录与迁移标记供重启自动重试）",
+                            previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath,
+                        )
+                    } else r
                 }
-                return@withContext r.copy(previousWorkspaceBackupPath = backupWs?.takeIf { it.exists() }?.absolutePath)
             }
             defaultWs.mkdirs()
             val bkPath = backupWs?.absolutePath
@@ -1052,31 +1122,37 @@ object FullMigrationEngine {
                 (if (bkPath != null) "原目标设备非空默认工作区已完整保留在备份目录（未混入新工作区）：$bkPath" else "")
             return@withContext r.copy(reason = r.reason + extra, previousWorkspaceBackupPath = bkPath)
         } catch (ce: CancellationException) {
-            withContext(NonCancellable) {
-                val committed = dbCommittedFlag.get() || runCatching { nonEmptyTablesForMigration(targetDb).isNotEmpty() }.getOrDefault(false)
-                if (!committed) {
-                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
-                    markerFile.delete()
-                } else {
-                    // DB already committed: NEVER revert workspace back to old (would cause DB/file mismatch); clear pending marker
-                    defaultWs.mkdirs()
-                    markerFile.delete()
-                }
-            }
+            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks) }
             throw ce
         } catch (e: Exception) {
-            withContext(NonCancellable) {
-                val committed = dbCommittedFlag.get() || runCatching { nonEmptyTablesForMigration(targetDb).isNotEmpty() }.getOrDefault(false)
-                if (!committed) {
-                    restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
-                    markerFile.delete()
-                } else {
-                    defaultWs.mkdirs()
-                    markerFile.delete()
-                }
-            }
+            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks) }
             throw e
         }
+    }
+
+    private suspend fun settleAfterOuterFailure(
+        defaultWs: File,
+        backupWs: File?,
+        hadEmptyWs: Boolean,
+        wsShas: Map<String, String>,
+        markerFile: File,
+        committedFlag: Boolean,
+        targetDb: AppDatabase,
+        expectedPks: Map<String, List<String>>,
+    ): DbCommitProbe = withContext(NonCancellable + Dispatchers.IO) {
+        val probe = if (committedFlag) DbCommitProbe.COMMITTED else probeMigrationCommitState(targetDb, expectedPks)
+        when (probe) {
+            DbCommitProbe.COMMITTED -> {
+                defaultWs.mkdirs()
+                markerFile.delete()
+            }
+            DbCommitProbe.UNKNOWN -> Unit
+            DbCommitProbe.NOT_COMMITTED -> {
+                val okRb = restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+                if (okRb) markerFile.delete()
+            }
+        }
+        probe
     }
 
     private fun writePendingMarker(
@@ -1085,12 +1161,24 @@ object FullMigrationEngine {
         hadEmptyWs: Boolean,
         wsShas: Map<String, String>,
         dbCommitted: Boolean,
+        phase: String = "PREPARED",
+        migrationId: String? = null,
+        expectedPks: Map<String, List<String>> = emptyMap(),
     ) {
+        beforePendingMarkerWriteHookForTest?.invoke(dbCommitted)
         val obj = buildJsonObject {
             put("backupName", backupName?.let { JsonPrimitive(it) } ?: JsonNull)
             put("hadEmptyWs", JsonPrimitive(hadEmptyWs))
             put("dbCommitted", JsonPrimitive(dbCommitted))
+            put("phase", JsonPrimitive(phase))
+            if (migrationId != null) put("migrationId", JsonPrimitive(migrationId))
             put("wsShas", buildJsonObject { for ((k, v) in wsShas) put(k, JsonPrimitive(v)) })
+            put(
+                "expectedPks",
+                buildJsonObject {
+                    for ((t, ids) in expectedPks) put(t, JsonArray(ids.map { JsonPrimitive(it) }))
+                },
+            )
         }
         val tmp = File(markerFile.parentFile, "${markerFile.name}.tmp")
         markerFile.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
@@ -1101,8 +1189,8 @@ object FullMigrationEngine {
         }
     }
 
-    /** Non-suspending file-only rollback of default workspace to pre-restore backup. Never deletes external concurrent files blindly when backup exists and DB uncommitted: only removes files unchanged from bundle. */
-    private fun restoreOldDefaultWorkspaceAfterRollback(defaultWs: File, backupWs: File?, hadEmptyWs: Boolean, wsShas: Map<String, String> = emptyMap()) {
+    /** Non-suspending file-only rollback. Returns true ONLY when the default workspace state is safely settled so caller may delete marker. */
+    private fun restoreOldDefaultWorkspaceAfterRollback(defaultWs: File, backupWs: File?, hadEmptyWs: Boolean, wsShas: Map<String, String> = emptyMap()): Boolean {
         if (defaultWs.isDirectory) {
             val rootCanon = runCatching { defaultWs.canonicalFile }.getOrNull()
             if (rootCanon != null && wsShas.isNotEmpty()) {
@@ -1122,17 +1210,18 @@ object FullMigrationEngine {
         if (bk != null && bk.isDirectory) {
             if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
             if (!defaultWs.exists()) {
-                bk.renameTo(defaultWs)
-            } else {
-                // defaultWs non-empty with externally written files: keep backup dir too and report path rather than overwrite
-                return
+                val ok = (renameWorkspaceForRecoveryForTest ?: { a: File, b: File -> a.renameTo(b) })(bk, defaultWs)
+                return ok && defaultWs.isDirectory
             }
-        } else if (hadEmptyWs && !defaultWs.exists()) {
-            defaultWs.mkdirs()
-        } else if (!hadEmptyWs && !defaultWs.exists()) {
-            // Original target had no default workspace directory: remove leftover empty shell if safe
-            if (defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) defaultWs.delete()
+            // defaultWs still non-empty with external files: keep backup and marker for retry rather than destroying data
+            return false
         }
+        if (hadEmptyWs && !defaultWs.exists()) {
+            defaultWs.mkdirs()
+        } else if (!hadEmptyWs && defaultWs.isDirectory && defaultWs.listFiles().isNullOrEmpty()) {
+            defaultWs.delete()
+        }
+        return true
     }
 
     private fun File.isSymbolicLinkPath(): Boolean = java.nio.file.Files.isSymbolicLink(toPath())
@@ -1140,20 +1229,106 @@ object FullMigrationEngine {
     internal fun hasCommittedRowsBeyondDefaultWorkspace(db: AppDatabase): Boolean =
         runCatching { nonEmptyTablesForMigration(db).isNotEmpty() }.getOrDefault(false)
 
+    private fun readExpectedPrimaryKeysFromBundle(file: File): Map<String, List<String>> {
+        val out = LinkedHashMap<String, List<String>>()
+        runCatching {
+            ZipFile(file).use { zip ->
+                for (t in listOf("conversations", "messages", "attachments")) {
+                    val entry = zip.getEntry(TABLES_PREFIX + "$t.json") ?: continue
+                    val arr = runCatching {
+                        Json.parseToJsonElement(WorkspaceBackupEngine.readZipEntryString(zip, entry.name, MAX_JSON_ENTRY)).jsonArray
+                    }.getOrNull() ?: continue
+                    val ids = arr.mapNotNull { (it as? JsonObject)?.get("id")?.let { el -> (el as? JsonPrimitive)?.contentOrNull } }
+                        .filter { it.isNotBlank() }.take(20)
+                    if (ids.isNotEmpty()) out[t] = ids
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseExpectedPksFromMarker(obj: JsonObject): Map<String, List<String>> {
+        val so = obj["expectedPks"] as? JsonObject ?: return emptyMap()
+        val out = LinkedHashMap<String, List<String>>()
+        for ((k, v) in so) {
+            val arr = v as? JsonArray ?: continue
+            out[k] = arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.take(50)
+        }
+        return out
+    }
+
+    internal fun probeMigrationCommitState(db: AppDatabase, expectedPks: Map<String, List<String>>): DbCommitProbe {
+        return try {
+            val safeTables = expectedPks.filterKeys { it.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) }
+                .mapValues { (_, ids) -> ids.filter { it.isNotBlank() }.distinct() }
+                .filterValues { it.isNotEmpty() }
+            if (safeTables.isNotEmpty()) {
+                var found = 0
+                var expected = 0
+                for ((t, ids) in safeTables) {
+                    expected += ids.size
+                    for (chunk in ids.chunked(200)) {
+                        val placeholders = chunk.joinToString(",") { "?" }
+                        db.openHelper.writableDatabase.query(
+                            "SELECT COUNT(*) FROM \"$t\" WHERE id IN ($placeholders)", chunk.toTypedArray(),
+                        ).use { c -> if (c.moveToFirst()) found += c.getInt(0) }
+                    }
+                }
+                when {
+                    expected > 0 && found == expected -> DbCommitProbe.COMMITTED
+                    found == 0 -> DbCommitProbe.NOT_COMMITTED
+                    else -> DbCommitProbe.UNKNOWN
+                }
+            } else {
+                if (nonEmptyTablesForMigration(db).isNotEmpty()) DbCommitProbe.COMMITTED else DbCommitProbe.NOT_COMMITTED
+            }
+        } catch (_: Exception) {
+            DbCommitProbe.UNKNOWN
+        }
+    }
+
     internal fun recoverInterruptedDefaultWorkspaceIfNeeded(filesDir: File, isDatabaseCommitted: () -> Boolean): Boolean {
+        return recoverInterruptedInternal(filesDir) {
+            try {
+                if (isDatabaseCommitted()) DbCommitProbe.COMMITTED else DbCommitProbe.NOT_COMMITTED
+            } catch (_: Exception) {
+                DbCommitProbe.UNKNOWN
+            }
+        }
+    }
+
+    internal fun recoverInterruptedDefaultWorkspaceWithProbe(
+        filesDir: File,
+        probeWithExpectedPks: (Map<String, List<String>>) -> DbCommitProbe,
+    ): Boolean = recoverInterruptedInternal(filesDir) { obj ->
+        try {
+            probeWithExpectedPks(parseExpectedPksFromMarker(obj))
+        } catch (_: Exception) {
+            DbCommitProbe.UNKNOWN
+        }
+    }
+
+    private fun recoverInterruptedInternal(filesDir: File, probeFn: (JsonObject) -> DbCommitProbe): Boolean {
         val canonFilesDir = filesDir.canonicalFile
         val markerFile = File(canonFilesDir, PENDING_WS_MARKER)
         if (!markerFile.isFile) return false
-        val obj = runCatching { Json.parseToJsonElement(markerFile.readText(Charsets.UTF_8)).jsonObject }.getOrNull()
-            ?: run { markerFile.delete(); return false }
+        val obj = try {
+            Json.parseToJsonElement(markerFile.readText(Charsets.UTF_8)).jsonObject
+        } catch (_: Exception) {
+            // MIG-04: corrupt marker is forensic evidence — never delete it or auto-clean workspace.
+            return false
+        }
         val markerDbCommitted = (obj["dbCommitted"] as? JsonPrimitive)?.let { runCatching { it.booleanOrNull }.getOrNull() } ?: false
-        val committed = markerDbCommitted || runCatching { isDatabaseCommitted() }.getOrDefault(false)
+        val probe = if (markerDbCommitted) DbCommitProbe.COMMITTED else probeFn(obj)
         val defaultWs = File(canonFilesDir, "workspace")
-        if (committed) {
-            // DB committed: never switch back to old workspace; keep default workspace and clean pending marker only
-            defaultWs.mkdirs()
-            markerFile.delete()
-            return true
+        when (probe) {
+            DbCommitProbe.COMMITTED -> {
+                defaultWs.mkdirs()
+                markerFile.delete()
+                return true
+            }
+            DbCommitProbe.UNKNOWN -> return false
+            DbCommitProbe.NOT_COMMITTED -> Unit
         }
         val backupName = (obj["backupName"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
         val hadEmptyWs = (obj["hadEmptyWs"] as? JsonPrimitive)?.let { runCatching { it.booleanOrNull }.getOrDefault(false) } ?: false
@@ -1166,9 +1341,18 @@ object FullMigrationEngine {
             }
             m
         } ?: emptyMap()
-        restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
-        markerFile.delete()
-        return true
+        // PREPARED-but-not-moved awareness: backup dir absent and no bundle file extracted -> original workspace untouched.
+        val bkExists = backupWs != null && backupWs.isDirectory
+        if (!bkExists && defaultWs.exists()) {
+            val hasAnyBundleFile = wsShas.keys.any { rel -> File(defaultWs, rel).isFile }
+            if (!hasAnyBundleFile) {
+                markerFile.delete()
+                return true
+            }
+        }
+        val okRb = restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+        if (okRb) markerFile.delete()
+        return okRb
     }
 
     private fun sha256Text(s: String): String =

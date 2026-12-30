@@ -1,5 +1,12 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 外部第五轮可靠性审查修复（Wave H：迁移完整性与故障恢复，N58 / N59）
+
+- **N58 数据库提交后异常绝不回滚文件**：`restoreFullMigration` 将 `targetDb.withTransaction` 与提交后回调 `onDatabaseCommitted()` 彻底拆开——`withTransaction` 内部失败（含提交前钩子 `beforeDbCommitHookForTest` 与取消）照旧回滚外部附件与未改工作区文件；而 `withTransaction` 成功返回后调用 `onDatabaseCommitted` 若抛异常（如写已提交标记磁盘满）或取消，一律返回 `FullMigrationStatus.NEEDS_REPAIR`（新增状态值）、`databaseAndWorkspaceRestored = true` 并保留全部数据库行、工作区文件与外部附件，文案明确提示「数据库已提交、数据完整保留、请勿重复导入」，绝不出现「数据库 0 行残留」误报。外层 `restoreFullMigrationToDefaultWorkspace` 的失败分支与取消/异常分支统一走 `settleAfterOuterFailure` 按提交探针决策，已提交时绝不把旧工作区切回覆盖新数据。
+- **N59 先写标记再移动目录与三态启动恢复**：调整顺序为「读取包元数据与工作区 SHA → 写 `PREPARED` 标记（含计划备份目录名、`migrationId`、`expectedPks` 主键样本）→ 移动/清理原默认工作区 → 更新 `WORKSPACE_MOVED` 标记 → 导入恢复」，首次写标记失败直接在移动前中止并保留原目录（tmp+rename 原子写）；启动恢复区分「`PREPARED` 但尚未移动」（无备份目录且无包内文件落位时不碰原目录，只清标记）与已移动现场。新增 `DbCommitProbe`（`COMMITTED` / `NOT_COMMITTED` / `UNKNOWN`）：通过包内 `conversations`/`messages`/`attachments` 主键精确计数判断事务是否提交，数据库查询异常归入 `UNKNOWN` 保留现场不删任何文件/标记/备份；`bk.renameTo(defaultWs)` 检查返回值，回滚未完成时保留标记与备份供下次启动重试；损坏 JSON 标记作为现场证据保留不自动删除。`AppContainer` 启动恢复改接 `recoverInterruptedDefaultWorkspaceWithProbe` + `probeMigrationCommitState`。
+- **Room v11 与依赖硬约束**：未加表/列/索引，`DbCommitProbe` 为纯 Kotlin 枚举，`migrationId`/`expectedPks` 存于文件系统 JSON 标记；新增故障注入钩子 `beforePendingMarkerWriteHookForTest`、`afterPreparedMarkerHookForTest`、`afterWorkspaceMovedHookForTest`、`renameWorkspaceForRecoveryForTest`（正式默认 null）。TDD：现有 API RED `V87WaveHExistingApiRedTest` 在未改生产代码上 5/5 业务断言失败（`phaseB-r5-wH-red2`，首轮 `r5-wH-red` 测试源漏 `suspend` 编译失败已留档），GREEN 覆盖 MIG-01～MIG-07 / T01～T06 场景与既有迁移回滚测试。
+
+
 ## 8.6.2 第四轮干净全量首轮捕获回归修复（N39 目标 filesDir 尚未创建边界）
 
 - **问题（全量回归实证）**：第四轮第一轮干净全量（代码提交 `b00d431c`）中 92 个测试类首轮 91 类一次通过，唯一未通过类 `V87WaveCGreenGuardsTest` 的 `externalResultFieldsAndPartialPreferenceFailureKeepActivatedWorkspaceAndAttachments` 在独立 `pm clear` 复跑仍失败：`FileNotFoundException: .../devB/files/.dalyoko-full-mig-pending.json.tmp: open failed: ENOENT`。根因是 Wave G 新增的 N39 迁移标记写入前未创建目标 `targetFilesDir`（全新模拟设备 `files/` 目录在磁盘上尚不存在时写标记即抛 `ENOENT`）；Wave G 定向测试因预先写入旧 `workspace/old.txt` 顺带创建了父目录而未覆盖该裸目录路径。

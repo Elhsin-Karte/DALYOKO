@@ -59,8 +59,8 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     val recovered = appScope.async {
         runCatching {
-            com.example.dalyoko.data.backup.FullMigrationEngine.recoverInterruptedDefaultWorkspaceIfNeeded(context.filesDir) {
-                com.example.dalyoko.data.backup.FullMigrationEngine.hasCommittedRowsBeyondDefaultWorkspace(database)
+            com.example.dalyoko.data.backup.FullMigrationEngine.recoverInterruptedDefaultWorkspaceWithProbe(context.filesDir) { expectedPks ->
+                com.example.dalyoko.data.backup.FullMigrationEngine.probeMigrationCommitState(database, expectedPks)
             }
         }
         database.withTransaction {
