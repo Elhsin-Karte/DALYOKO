@@ -53,6 +53,16 @@ class SteerInbox {
         }
     }
 
+    fun closeAndDrain(): List<String> {
+        synchronized(lock) {
+            closed = true
+            val out = items.toList()
+            items.clear()
+            signal.close()
+            return out
+        }
+    }
+
     fun close() {
         synchronized(lock) {
             closed = true

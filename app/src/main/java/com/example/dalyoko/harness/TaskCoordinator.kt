@@ -625,6 +625,31 @@ class TaskCoordinator(
                         }
                     }
                 }.onFailure { status = RunStatuses.INTERRUPTED }
+                val remainingUndeliveredSteers = runCatching { steerInbox.closeAndDrain() }.getOrDefault(emptyList())
+                if (remainingUndeliveredSteers.isNotEmpty()) {
+                    val steerText = remainingUndeliveredSteers.joinToString("\n\n").trim()
+                    if (steerText.isNotEmpty()) {
+                        runCatching {
+                            val curLeaf = db.conversationDao().get(id)?.currentLeafId
+                            val qSnap = container.sendSnapshotManager.createQueuedSnapshot(
+                                conversationId = id,
+                                draftText = steerText,
+                                draftAttachments = emptyList(),
+                                model = original.actualModel,
+                                thinking = original.thinking,
+                                permissionMode = original.permissionMode,
+                                profileId = original.providerProfileId,
+                                previousRunId = null,
+                                expectedLeaf = curLeaf,
+                            )
+                            container.sendSnapshotManager.markPaused(
+                                qSnap.id,
+                                "任务结束或中断后还有 ${remainingUndeliveredSteers.size} 条插话未能进入模型调用，已完整保留到队列并暂停（不自动扣费，确认后可手动发送）",
+                            )
+                            step(id, run, "STEER_QUEUED", "未完成的插话已转入待确认队列", "${remainingUndeliveredSteers.size} 条插话已持久化保留，未丢弃")
+                        }
+                    }
+                }
                 update(id) { it.copy(outcome = status, error = safeError ?: if (status == RunStatuses.INTERRUPTED) "保存状态失败" else null) }
                 if (saved && runCatching { db.runAcceptanceDao().getSpec(run) != null }.getOrDefault(false)) {
                     runCatching { container.runAcceptanceManager.verifyRun(run) }

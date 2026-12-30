@@ -288,12 +288,10 @@ class ChatQueueDrainer(
         for (snap in admitted) {
             val runId = findRunIdForSnapshot(snap.id)
             val runRow = runId?.let { db.agentRunDao().get(it) }
-            val legacyCommittedUser = runRow == null && runCatching {
-                db.messageDao().getByConversation(snap.conversationId).any {
-                    it.role == MessageRoles.USER && it.content == snap.draftText && it.createdAt >= snap.createdAt
-                }
+            val committedUserVerified = runRow != null && runCatching {
+                db.messageDao().get(runRow.userMessageId)?.let { it.role == MessageRoles.USER && it.conversationId == snap.conversationId } == true
             }.getOrDefault(false)
-            if (runRow != null || legacyCommittedUser) {
+            if (committedUserVerified) {
                 snapshotManager.markConsumed(snap.id)
                 snapshotManager.dequeueOnly(snap.id)
             } else {

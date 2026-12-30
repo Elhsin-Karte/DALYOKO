@@ -1770,6 +1770,24 @@ class ChatViewModel(
         jumpToSourceMessage(messageId, branchLeafId)
     }
 
+    private suspend fun cleanupUnreferencedScheduledBatch(batchId: String): Boolean {
+        val refsInTasks = runCatching {
+            container.database.query(
+                "SELECT COUNT(*) FROM scheduled_tasks WHERE attachmentRefsJson LIKE ?",
+                arrayOf("%$batchId%"),
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+        }.getOrDefault(0L)
+        val refsInSnaps = runCatching {
+            container.database.query(
+                "SELECT COUNT(*) FROM send_snapshots WHERE attachmentManifestJson LIKE ?",
+                arrayOf("%$batchId%"),
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+        }.getOrDefault(0L)
+        if (refsInTasks > 0L || refsInSnaps > 0L) return true
+        runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
+        return false
+    }
+
     fun enqueueCurrentDraftToPersistentSchedule() {
         val text = draft.value
         val files = staged.value
@@ -1817,28 +1835,30 @@ class ChatViewModel(
                         thinking = thinking.value, taskMode = modeEnum != AgentPermissionMode.CHAT,
                         permissionMode = modeEnum, providerProfileId = profileId,
                     )
-                    val snap = snapshotManager.createFromPlan(baseTurnPlan)
-                    val entity = container.persistentTaskScheduler.enqueue(
-                        conversationId = id, draftText = text,
-                        title = text.take(24).ifBlank { "附件任务" },
-                        attachmentRefsJson = refsJson,
-                        branchLeafId = chat?.currentLeafId,
-                        providerProfileId = profileId,
-                        model = modelForTask,
-                        permissionMode = modeStorageKey,
-                        snapshotId = snap.id,
-                        initialState = ScheduleStates.PENDING_CONFIRM,
-                    )
-                    val cfg = container.settingsStore.budgetConfigSnapshot()
-                    val nowMs = System.currentTimeMillis()
-                    container.database.budgetDao().insertPoolIgnore(
-                        com.example.dalyoko.data.local.BudgetPoolEntity(
-                            poolKey = "task:scheduled:${entity.id}",
-                            limitMicros = snap.budgetLimitMicros ?: cfg.limits.taskLimitMicros,
-                            maxRequests = cfg.limits.taskMaxRequests,
-                            createdAt = nowMs, updatedAt = nowMs,
-                        ),
-                    )
+                    container.database.withTransaction {
+                        val snap = snapshotManager.createFromPlan(baseTurnPlan)
+                        val entity = container.persistentTaskScheduler.enqueue(
+                            conversationId = id, draftText = text,
+                            title = text.take(24).ifBlank { "附件任务" },
+                            attachmentRefsJson = refsJson,
+                            branchLeafId = chat?.currentLeafId,
+                            providerProfileId = profileId,
+                            model = modelForTask,
+                            permissionMode = modeStorageKey,
+                            snapshotId = snap.id,
+                            initialState = ScheduleStates.PENDING_CONFIRM,
+                        )
+                        val cfg = container.settingsStore.budgetConfigSnapshot()
+                        val nowMs = System.currentTimeMillis()
+                        container.database.budgetDao().insertPoolIgnore(
+                            com.example.dalyoko.data.local.BudgetPoolEntity(
+                                poolKey = "task:scheduled:${entity.id}",
+                                limitMicros = snap.budgetLimitMicros ?: cfg.limits.taskLimitMicros,
+                                maxRequests = cfg.limits.taskMaxRequests,
+                                createdAt = nowMs, updatedAt = nowMs,
+                            ),
+                        )
+                    }
                 }
                 if (draft.value == text) draft.value = ""
                 if (staged.value == files) {
@@ -1854,14 +1874,18 @@ class ChatViewModel(
                 uiMessage.emit("已加入持久化调度队列（待确认）：离开聊天页与重启均保留，确认后才会执行扣费")
             } catch (cancel: CancellationException) {
                 withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
+                    cleanupUnreferencedScheduledBatch(batchId)
                 }
                 throw cancel
             } catch (e: Exception) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { File(File(container.context.filesDir, "scheduled-drafts"), batchId).deleteRecursively() }
+                val filesKeptBecauseReferenced = withContext(NonCancellable + Dispatchers.IO) {
+                    cleanupUnreferencedScheduledBatch(batchId)
                 }
-                localError.value = "加入持久队列失败（草稿与附件已保留）：${e.message?.take(160) ?: "未知错误"}"
+                localError.value = if (filesKeptBecauseReferenced) {
+                    "任务已写入队列但后续步骤中断，任务与附件已保留在持久任务中心：${e.message?.take(120) ?: "请核对确认"}"
+                } else {
+                    "加入持久队列失败（草稿与附件已保留）：${e.message?.take(160) ?: "未知错误"}"
+                }
             }
         }
     }

@@ -285,9 +285,9 @@ class SendSnapshotManager(private val container: AppContainer) {
         }
     }
 
-    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity): TurnPlan = withContext(Dispatchers.IO) {
+    suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null): TurnPlan = withContext(Dispatchers.IO) {
         container.recovered.await()
-        val chat = db.conversationDao().get(snap.conversationId)
+        val chat = db.conversationDao().get(snap.conversationId)?.let { c0 -> if (branchLeafOverride != null) c0.copy(currentLeafId = branchLeafOverride) else c0 }
         val allRows = db.messageDao().getByConversation(snap.conversationId)
         val allFiles = db.attachmentDao().getByConversation(snap.conversationId)
         val stamps = decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)

@@ -230,7 +230,7 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         }
     }
 
-    private suspend fun executeScheduledTask(task: com.example.dalyoko.data.local.ScheduledTaskEntity): com.example.dalyoko.harness.TaskRunOutcome {
+    internal suspend fun executeScheduledTask(task: com.example.dalyoko.data.local.ScheduledTaskEntity): com.example.dalyoko.harness.TaskRunOutcome {
         val cid = task.conversationId
         if (taskCoordinator.busy(cid)) {
             return com.example.dalyoko.harness.TaskRunOutcome(
@@ -307,6 +307,12 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
             )
         }
         val snapForExec = task.snapshotId?.let { sid -> database.sendSnapshotDao().get(sid) }
+        if (task.branchLeafId != null && snapForExec != null && snapForExec.expectedLeaf != null && snapForExec.expectedLeaf != task.branchLeafId) {
+            return com.example.dalyoko.harness.TaskRunOutcome(
+                com.example.dalyoko.harness.TaskRunOutcome.RESULT_UNKNOWN,
+                reason = "任务绑定分支与已确认快照分支不一致，未执行模型请求，请核对分支后重新绑定",
+            )
+        }
         if (task.snapshotId != null) {
             if (snapForExec == null || snapForExec.providerProfileId != task.providerProfileId || snapForExec.model != task.model) {
                 return com.example.dalyoko.harness.TaskRunOutcome(
@@ -395,25 +401,51 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     /** A05: explicit user-triggered rebind of a scheduled task's send snapshot to the CURRENT environment. */
     suspend fun rebindScheduledTaskSnapshot(taskId: String): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val task = database.scheduledTaskDao().get(taskId) ?: return@withContext false
-        val snapId = task.snapshotId ?: return@withContext false
+        val initialTask = database.scheduledTaskDao().get(taskId) ?: return@withContext false
+        val snapId = initialTask.snapshotId ?: return@withContext false
+        if (initialTask.state == com.example.dalyoko.data.local.ScheduleStates.RUNNING || initialTask.state == com.example.dalyoko.data.local.ScheduleStates.COMPLETED) return@withContext false
         val snap = database.sendSnapshotDao().get(snapId) ?: return@withContext false
-        val plan = sendSnapshotManager.buildPlanForSnapshot(snap)
-        val refreshed = sendSnapshotManager.updateFromPlan(snap.id, plan, clearPreviousRun = false)
-        val nowMs = System.currentTimeMillis()
-        database.scheduledTaskDao().upsert(
-            task.copy(
-                state = com.example.dalyoko.data.local.ScheduleStates.PENDING_CONFIRM,
-                reason = "已按当前环境重新绑定发送快照（端点/凭据版本/演示状态/权限版本/预算已刷新），请核对差异后确认执行",
-                updatedAt = nowMs,
-            ),
-        )
-        refreshed.budgetLimitMicros?.let { lim ->
-            database.budgetDao().insertPoolIgnore(
-                com.example.dalyoko.data.local.BudgetPoolEntity("task:scheduled:${task.id}", lim, settingsStore.budgetConfigSnapshot().limits.taskMaxRequests, nowMs, nowMs),
-            )
+        val targetLeaf = initialTask.branchLeafId ?: database.conversationDao().get(initialTask.conversationId)?.currentLeafId
+        val plan = try {
+            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return@withContext false
         }
-        true
+        val nowMs = System.currentTimeMillis()
+        try {
+            database.withTransaction {
+                val freshTask = database.scheduledTaskDao().get(taskId) ?: return@withTransaction false
+                if (freshTask.state != initialTask.state || freshTask.state == com.example.dalyoko.data.local.ScheduleStates.RUNNING || freshTask.state == com.example.dalyoko.data.local.ScheduleStates.COMPLETED) {
+                    return@withTransaction false
+                }
+                if (freshTask.snapshotId != snapId || persistentTaskScheduler.isActive(taskId)) return@withTransaction false
+                val refreshed = sendSnapshotManager.updateFromPlan(snap.id, plan, clearPreviousRun = false)
+                database.scheduledTaskDao().upsert(
+                    freshTask.copy(
+                        state = com.example.dalyoko.data.local.ScheduleStates.PENDING_CONFIRM,
+                        reason = "已按当前环境重新绑定发送快照（端点/凭据版本/演示状态/权限版本/预算已刷新），请核对差异后确认执行",
+                        branchLeafId = targetLeaf,
+                        updatedAt = nowMs,
+                    ),
+                )
+                val cfgLimits = settingsStore.budgetConfigSnapshot().limits
+                val lim = refreshed.budgetLimitMicros ?: cfgLimits.taskLimitMicros
+                val poolKey = "task:scheduled:${taskId}"
+                val updatedRows = database.budgetDao().updatePool(poolKey, lim, cfgLimits.taskMaxRequests, nowMs)
+                if (updatedRows == 0) {
+                    database.budgetDao().insertPoolIgnore(
+                        com.example.dalyoko.data.local.BudgetPoolEntity(poolKey, lim, cfgLimits.taskMaxRequests, nowMs, nowMs),
+                    )
+                }
+                true
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            false
+        }
     }
 
     suspend fun deleteScheduledTaskWithFiles(taskId: String) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

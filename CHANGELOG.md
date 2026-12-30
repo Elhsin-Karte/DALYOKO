@@ -1,5 +1,16 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 老大第三轮审查 N20–N35 与 R1 修复（Wave B）
+
+- **N25 重启孤儿 ADMITTED 恢复误吞相同消息**：移除按 `draftText` 相等与 `createdAt` 时间猜测已提交的旧兜底；改为凭精确 `RUN_ENV` 中的 `sendSnapshotId` 找到 `agent_runs` 行，并核对该 `userMessageId` 对应的用户消息真实存在于同一会话才标记 `CONSUMED` 并清理队列行，其余一律保留/补回队列行并置 `PAUSED` 等用户确认（绝不自动重发）。实测旧代码两条相同「继续」或「空正文不同附件」会把未提交 B 误判为 `CONSUMED` → 修复后 B 保持 `PAUSED` 且队列行保留、确有运行证据的 A 正常消费。
+- **N28 持久任务创建事务与附件清理守卫**：`enqueueCurrentDraftToPersistentSchedule` 将发送快照创建、`persistentTaskScheduler.enqueue` 任务行写入与任务预算池写入放入同一 `database.withTransaction`；失败/取消清理批次目录前查询 `scheduled_tasks` 与 `send_snapshots` 引用计数，仅删除无任何持久化引用的孤立批次，被引用时保留附件并在错误提示中如实说明任务与附件已保留。实测旧代码注入 `task:scheduled:%` 预算池写入 SQLite 触发器失败后残留任务行且附件目录被删 → 修复后 0 残留任务行、批次目录同步清理。
+- **N29 任务重新绑定预算真实刷新**：`rebindScheduledTaskSnapshot` 改用 `BudgetDao.updatePool` 更新已存在的预算池 `limitMicros`/`maxRequests`/`updatedAt`（不存在时再 `insertPoolIgnore` 兜底），不再因 `insertPoolIgnore` 忽略冲突而沿用旧上限；预算池历史已用账本占用保持不变。
+- **N30 任务重新绑定保持绑定分支**：`buildPlanForSnapshot` 支持 `branchLeafOverride`，重绑按任务 `branchLeafId`（为空时才取当前浏览叶）构造内存分支快照，`snap.expectedLeaf` 与 `task.branchLeafId` 一致；`executeScheduledTask` 在执行前校验任务绑定分支与快照 `expectedLeaf` 一致，不一致返回 `RESULT_UNKNOWN` 且不启动任何模型运行。
+- **N31 插话停止不丢失**：`SteerInbox` 新增原子 `closeAndDrain()`（置关闭标志并清空返回剩余条目）；`TaskCoordinator.execute` 的 `NonCancellable` `finally` 在收尾前原子排空收件箱中尚未进入模型调用的插话，复用既有 `STEER_QUEUED` 持久化为 `PAUSED` 快照并入队（不自动扣费/不自动重发，与 `result.leftoverSteers` 互不重叠）。
+- **R1 重绑并发状态回写保护**：重绑计划构建前置到事务外，进入 `database.withTransaction` 后重读任务行并校验状态未变化、非 `RUNNING`/`COMPLETED`、`snapshotId` 未变且调度器未激活，任一不满足直接返回 `false` 不做任何写入；快照更新、任务行更新与预算池刷新在同一事务内原子提交。实测旧代码 6/6 轮并发覆盖把 `RUNNING` 写回 `PENDING_CONFIRM` → 修复后 0 轮覆盖。
+- **Room v11 约束**：未新增表/列/索引，未改 `app/schemas` 或 `DALYOKO_DATABASE_VERSION`，零新增 Gradle 依赖。TDD 证据：新测试 `V87WaveBExecRedTest` 在未改生产代码上 7/7 业务断言失败（日志 `phaseB-wB-red4`），修复后 7/7 + `V87WaveBGreenGuardsTest` 2/2 首轮全过，另 14 个设备回归类（合计 16 类 88 项）与 8 个 JVM 类（30 项）首轮全过（`phaseB-wB-green`）。
+
+
 ## 8.6.2 老大第三轮审查 N20–N35 与 R1 修复（Wave A）
 
 - **N20/N34 导入附件存储名碰撞与文件名超字节上限**：磁盘存储名改为基于 zip 条目路径与 CRC/大小的 32 位十六进制哈希纯 ASCII 名称（≤44 字节，彻底杜绝单下划线拼接碰撞与超长中文/Emoji 超 255 字节 ENAMETOOLONG），数据库展示名 `fileName` 原样保留；确定性名称保证同条目多引用共享、REPAIR 幂等不增生文件且 CRC 变化不复用旧内容；复用已有文件前核对长度；导入会话目录名按 UTF-8 字节预算截断不切代理对。TDD 实测旧代码 `a_b`+`c.txt` 与 `a`+`b_c.txt` 同落 `a_b_c.txt` 失败、90 汉字文件名报 `File name too long` 失败 → 修复后全过。
