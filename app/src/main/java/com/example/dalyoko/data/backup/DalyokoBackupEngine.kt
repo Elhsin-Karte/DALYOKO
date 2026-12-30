@@ -501,6 +501,8 @@ class DalyokoBackupEngine(
                 ok = true, filePath = targetFile.absolutePath, bytes = finalLen, conversationCount = snapshot.chosenIds.size,
                 coverage = coverage, status = status, missingAttachments = missingList, sha256 = finalSha, messageCount = msgCount,
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             throw IOException("聊天记录备份导出失败（原数据库与旧备份均未改动）：${e.message ?: e.javaClass.simpleName}", e)
         } finally {
@@ -928,12 +930,14 @@ class DalyokoBackupEngine(
                 verifiedTmpFile.inputStream().buffered().use { input -> input.copyTo(sink, CHUNK) }
                 sink.flush()
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return@withContext DestinationWriteResult(false, false, "写入目标保存位置失败（未完成）：${e.message ?: e.javaClass.simpleName}", expectedSize, expectedSha)
         }
 
         val readBack: Pair<Long, String> = try {
-            val input = runCatching { openInput() }.getOrNull()
+            val input = try { openInput() } catch (ce: kotlinx.coroutines.CancellationException) { throw ce } catch (_: Exception) { null }
             if (input == null) {
                 return@withContext DestinationWriteResult(
                     true, false,
@@ -955,6 +959,8 @@ class DalyokoBackupEngine(
                 }
                 total to hexLower(md.digest())
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return@withContext DestinationWriteResult(
                 true, false,
@@ -1018,7 +1024,23 @@ class DalyokoBackupEngine(
         val restoredRoot = File(context.filesDir, "restored-attachments").apply { mkdirs() }
         val writtenFiles = ArrayList<File>()
 
-        fun jsonToCv(obj: JSONObject, overrides: Map<String, Any?>): ContentValues {
+        val blobColsByTable: Map<String, Set<String>> = run {
+            val map = HashMap<String, MutableSet<String>>()
+            targetDb.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type = 'table'").use { tcur ->
+                while (tcur.moveToNext()) {
+                    val tname = tcur.getString(0) ?: continue
+                    if (!tname.matches(Regex("^[A-Za-z_][A-Za-z0-9_]*$"))) continue
+                    targetDb.openHelper.readableDatabase.query("PRAGMA table_info(\"$tname\")").use { ccur ->
+                        while (ccur.moveToNext()) {
+                            if (ccur.getString(2).uppercase().contains("BLOB")) map.getOrPut(tname) { HashSet() }.add(ccur.getString(1))
+                        }
+                    }
+                }
+            }
+            map
+        }
+
+        fun jsonToCv(targetTable: String, obj: JSONObject, overrides: Map<String, Any?>): ContentValues {
             val cv = ContentValues()
             val keys = obj.keys()
             while (keys.hasNext()) {
@@ -1031,7 +1053,7 @@ class DalyokoBackupEngine(
                         is Long -> cv.put(k, v)
                         is Double -> cv.put(k, v)
                         is Boolean -> cv.put(k, v)
-                        is String -> if (v.startsWith("b64blob:")) cv.put(k, Base64.decode(v.removePrefix("b64blob:"), Base64.NO_WRAP)) else cv.put(k, v)
+                        is String -> if (k in (blobColsByTable[targetTable] ?: emptySet()) && v.startsWith("b64blob:")) cv.put(k, Base64.decode(v.removePrefix("b64blob:"), Base64.NO_WRAP)) else cv.put(k, v)
                         else -> cv.put(k, v.toString())
                     }
                 }
@@ -1152,7 +1174,12 @@ class DalyokoBackupEngine(
                     val oldCid = c.getString("id")
                     val newCid = convIdMap[oldCid]!!
                     val leafNew = if (c.isNull("currentLeafId")) null else (msgIdMap[c.getString("currentLeafId")] ?: c.getString("currentLeafId"))
-                    val cv = jsonToCv(c, mapOf("id" to newCid, "currentLeafId" to leafNew))
+                    val convOverrides = mutableMapOf<String, Any?>("id" to newCid, "currentLeafId" to leafNew)
+                    if (!c.isNull("sourceConversationId")) {
+                        val rawSrcCid = c.getString("sourceConversationId")
+                        convOverrides["sourceConversationId"] = if (mode == RestoreMode.INDEPENDENT_COPY) convIdMap[rawSrcCid] else (convIdMap[rawSrcCid] ?: rawSrcCid)
+                    }
+                    val cv = jsonToCv(TABLE_CONV, c, convOverrides)
                     val r = sdb.insert(TABLE_CONV, SQLiteDatabase.CONFLICT_IGNORE, cv)
                     if (r != -1L) importedConvs++ else if (mode == RestoreMode.MERGE_ORIGINAL_IDS) skippedIdenticalCount++
                 }
@@ -1168,7 +1195,7 @@ class DalyokoBackupEngine(
                     val cidTarget = newCid ?: oldCid
                     val midNew = msgIdMap[midOld]!!
                     val pidNew = if (m.isNull("parentId")) null else (msgIdMap[m.getString("parentId")] ?: m.getString("parentId"))
-                    val cv = jsonToCv(
+                    val cv = jsonToCv(TABLE_MSG, 
                         m,
                         mapOf(
                             "id" to midNew,
@@ -1261,7 +1288,7 @@ class DalyokoBackupEngine(
                     }
                     val midNew = msgIdMap[a.getString("messageId")]
                     // Cross-device restore must never reuse old remoteFileId (different provider account / expired remote file).
-                    val cv = jsonToCv(
+                    val cv = jsonToCv(TABLE_ATT, 
                         a,
                         mapOf(
                             "id" to attIdNew,
@@ -1283,18 +1310,18 @@ class DalyokoBackupEngine(
                     val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
                     if (mode == RestoreMode.INDEPENDENT_COPY) {
                         overrides["id"] = "imp-p-${UUID.randomUUID().toString().replace("-", "")}"
-                        if (!p.isNull("sourceMessageId")) overrides["sourceMessageId"] = mapMsgRef(p.getString("sourceMessageId"))
-                        if (!p.isNull("sourceBranchLeafId")) overrides["sourceBranchLeafId"] = mapMsgRef(p.getString("sourceBranchLeafId"))
                     }
-                    sdb.insert(TABLE_PINS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(p, overrides))
+                    if (!p.isNull("sourceMessageId")) overrides["sourceMessageId"] = mapMsgRef(p.getString("sourceMessageId"))
+                    if (!p.isNull("sourceBranchLeafId")) overrides["sourceBranchLeafId"] = mapMsgRef(p.getString("sourceBranchLeafId"))
+                    sdb.insert(TABLE_PINS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(TABLE_PINS, p, overrides))
                 }
                 for (r in refs) {
                     val cidNew = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[r.getString("conversationId")] ?: continue) else r.getString("conversationId")
                     val overrides = mutableMapOf<String, Any?>("conversationId" to cidNew)
                     var insertRef = true
+                    val oldTarget = r.getString("targetId")
                     if (mode == RestoreMode.INDEPENDENT_COPY) {
                         overrides["id"] = "imp-r-${UUID.randomUUID().toString().replace("-", "")}"
-                        val oldTarget = r.getString("targetId")
                         val mapped = when (r.getString("kind")) {
                             "MESSAGE" -> mapMsgRef(oldTarget)
                             "ATTACHMENT" -> attIdMap[oldTarget]
@@ -1302,9 +1329,11 @@ class DalyokoBackupEngine(
                         }
                         if (mapped == null) insertRef = false
                         overrides["targetId"] = mapped
-                        if (!r.isNull("branchLeafId")) overrides["branchLeafId"] = mapMsgRef(r.getString("branchLeafId"))
+                    } else if (r.getString("kind") == "MESSAGE") {
+                        overrides["targetId"] = mapMsgRef(oldTarget) ?: oldTarget
                     }
-                    if (insertRef) sdb.insert(TABLE_REFS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(r, overrides))
+                    if (!r.isNull("branchLeafId")) overrides["branchLeafId"] = mapMsgRef(r.getString("branchLeafId"))
+                    if (insertRef) sdb.insert(TABLE_REFS, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(TABLE_REFS, r, overrides))
                 }
                 for (ck in ckMetas) {
                     val cidNew = if (mode == RestoreMode.INDEPENDENT_COPY) (convIdMap[ck.getString("conversationId")] ?: continue) else ck.getString("conversationId")
@@ -1357,7 +1386,7 @@ class DalyokoBackupEngine(
                         }.getOrDefault(rawItems)
                         overrides["summaryItemsJson"] = mappedItems
                     }
-                    sdb.insert(TABLE_CK_META, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(ck, overrides))
+                    sdb.insert(TABLE_CK_META, SQLiteDatabase.CONFLICT_IGNORE, jsonToCv(TABLE_CK_META, ck, overrides))
                     }
                 }
 
@@ -1372,7 +1401,7 @@ class DalyokoBackupEngine(
                         val newGid = tgIdMap[oldGid] ?: oldGid
                         val rawBNode = g.optString("baseNodeId", "")
                         val newBNode = if (rawBNode.isBlank()) rawBNode else (msgIdMap[rawBNode] ?: rawBNode)
-                        val cv = jsonToCv(
+                        val cv = jsonToCv(TABLE_TRIAL_GROUPS, 
                             g,
                             mapOf("id" to newGid, "sourceConversationId" to srcNew, "baseNodeId" to newBNode, "sharedPoolKey" to "trial:$newGid"),
                         )
@@ -1387,7 +1416,9 @@ class DalyokoBackupEngine(
                         val tConvExists = sdb.query("SELECT 1 FROM conversations WHERE id = ? LIMIT 1", arrayOf(tCidNew)).use { it.moveToFirst() }
                         if (!tConvExists) continue
                         val newBid = tbIdMap[b.getString("id")] ?: b.getString("id")
-                        val cv = jsonToCv(b, mapOf("id" to newBid, "groupId" to newGid, "trialConversationId" to tCidNew))
+                        val tbOv = mutableMapOf<String, Any?>("id" to newBid, "groupId" to newGid, "trialConversationId" to tCidNew)
+                        if (!b.isNull("resultMessageId")) tbOv["resultMessageId"] = mapMsgRef(b.getString("resultMessageId"))
+                        val cv = jsonToCv(TABLE_TRIAL_BRANCHES, b, tbOv)
                         sdb.insert(TABLE_TRIAL_BRANCHES, SQLiteDatabase.CONFLICT_IGNORE, cv)
                     }
                 }

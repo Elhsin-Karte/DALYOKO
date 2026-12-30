@@ -1229,14 +1229,17 @@ class DeepSeekExportImporter(
                 }
                 val origParent = messageDto.parentId
                 val mappedParent = origParent?.let { targetIdBySource[it] }
-                val finalParent: String? = if (repairTree && oldId in structure.cutParentMessageIds) {
-                    extraFragments += buildJsonObject {
-                        put("type", JsonPrimitive("IMPORT_REPAIR_NOTE"))
-                        put("content", JsonPrimitive("原父节点 ${origParent ?: "未知"} 缺失、自引用或处于父链环中，已修复为根节点"))
+                // Never persist self-loops or cycles even when not in full repairTree mode (missing parents already map to null).
+                val finalParent: String? = if (oldId in structure.cutParentMessageIds) {
+                    if (repairTree) {
+                        extraFragments += buildJsonObject {
+                            put("type", JsonPrimitive("IMPORT_REPAIR_NOTE"))
+                            put("content", JsonPrimitive("原父节点 ${origParent ?: "未知"} 缺失、自引用或处于父链环中，已修复为根节点"))
+                        }
                     }
                     null
                 } else {
-                    mappedParent
+                    mappedParent?.takeIf { it != newMessageId }
                 }
 
                 importedMessages += MessageEntity(
@@ -1395,12 +1398,17 @@ class DeepSeekExportImporter(
 
         fun reserve(bytes: Long) {
             if (bytes <= 0L) return
-            if (usedBytes + bytes > maxBytes) {
+            if (bytes > maxBytes - usedBytes) {
                 throw DeepSeekExportException(
                     "本次导入的附件总大小超过上限（${formatBytes(maxBytes)}）",
                 )
             }
             usedBytes += bytes
+        }
+
+        fun release(bytes: Long) {
+            if (bytes <= 0L) return
+            usedBytes = (usedBytes - bytes).coerceAtLeast(0L)
         }
     }
 
@@ -1421,6 +1429,8 @@ class DeepSeekExportImporter(
         private val cache = HashMap<String, File?>()
         private val createdFiles = mutableListOf<File>()
         private val createdDirectories = mutableListOf<File>()
+        private val pendingTempFiles = mutableListOf<File>()
+        private var reservedBytes = 0L
 
         fun resolve(fileId: String, fileName: String, exportPath: String?): File? {
             val safePath = exportPath?.takeIf { it.isNotBlank() } ?: return null
@@ -1434,13 +1444,12 @@ class DeepSeekExportImporter(
             }
 
             val importsRoot = File(appContext.filesDir, "imports")
-            val safeConversation = safeName(conversationId)
-                .ifBlank { "conversation" }
-                .let { name -> if (name == "." || name == "..") "conversation" else name }
+            val safeConversation = safeName(conversationId).take(72).ifBlank { "conversation" } + "-" + shortHashHex(conversationId)
             val directory = File(importsRoot, safeConversation)
-            val safeFileId = safeName(fileId).ifBlank { UUID.randomUUID().toString() }
-            val safeFileName = safeName(fileName).ifBlank { "file" }.take(120)
-            val target = File(directory, "${safeFileId}_$safeFileName")
+            val safeFileId = safeName(fileId).take(48).ifBlank { "f" }
+            val safeFileName = safeName(fileName).ifBlank { "file" }.take(80)
+            val fileKeyHash = shortHashHex(fileId + "\n" + (exportPath ?: safePath))
+            val target = File(directory, "${safeFileId}-${fileKeyHash}_$safeFileName")
             val canonicalRoot = importsRoot.canonicalFile
             val canonicalDirectory = directory.canonicalFile
             val canonicalTarget = target.canonicalFile
@@ -1466,11 +1475,10 @@ class DeepSeekExportImporter(
                 createdDirectories += directory
             }
             val existedBefore = canonicalTarget.exists()
-            if (!existedBefore) {
-                createdFiles += canonicalTarget
-            }
+            val tmpCopy = File(canonicalDirectory, ".imp-copy-${UUID.randomUUID()}.tmp")
+            pendingTempFiles += tmpCopy
             val copiedBytes = zip.getInputStream(entry).use { input ->
-                canonicalTarget.outputStream().use { output ->
+                tmpCopy.outputStream().use { output ->
                     copyWithLimit(
                         input,
                         output,
@@ -1480,11 +1488,32 @@ class DeepSeekExportImporter(
                 }
             }
             budget.reserve(copiedBytes)
+            reservedBytes += copiedBytes
+            if (!existedBefore) createdFiles += canonicalTarget
+            try {
+                java.nio.file.Files.move(
+                    tmpCopy.toPath(), canonicalTarget.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: Exception) {
+                java.nio.file.Files.move(
+                    tmpCopy.toPath(), canonicalTarget.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+            pendingTempFiles.remove(tmpCopy)
+            runCatching { tmpCopy.delete() }
             cache[canonicalTarget.path] = canonicalTarget
             return canonicalTarget
         }
 
         fun cleanupOnFailure() {
+            pendingTempFiles.forEach { t -> runCatching { t.delete() } }
+            pendingTempFiles.clear()
+            if (reservedBytes > 0L) {
+                budget.release(reservedBytes)
+                reservedBytes = 0L
+            }
             createdFiles.asReversed().forEach { file ->
                 runCatching { if (file.isFile) file.delete() }
             }
@@ -1590,6 +1619,10 @@ class DeepSeekExportImporter(
             else -> null
         }
     }
+
+    private fun shortHashHex(value: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(12)
 
     private fun safeName(value: String): String =
         value.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(120)

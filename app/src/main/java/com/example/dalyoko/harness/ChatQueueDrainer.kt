@@ -29,6 +29,12 @@ import kotlinx.coroutines.withContext
  * - Pre-commit failure or process restart restores the queue row at its original position and marks snapshot PAUSED (never auto-resends).
  * - Coordinator lookups always use conversationId; stop uses exact run handle via stopIfCurrent when available.
  */
+private val MANUAL_SENDABLE_STATUSES = setOf(
+    SendSnapshotStatuses.QUEUED,
+    SendSnapshotStatuses.PAUSED,
+    SendSnapshotStatuses.PREPARED,
+)
+
 class ChatQueueDrainer(
     private val container: AppContainer,
     private val scope: CoroutineScope,
@@ -85,11 +91,11 @@ class ChatQueueDrainer(
         while (true) {
             val qRow = db.queuedSendDao().getByConversation(conversationId).firstOrNull() ?: return false
             val snap = db.sendSnapshotDao().get(qRow.snapshotId)
-            if (snap == null || snap.status == SendSnapshotStatuses.CONSUMED || snap.status == SendSnapshotStatuses.CANCELLED) {
+            if (snap == null || snap.status == com.example.dalyoko.harness.SendSnapshotStatuses.CONSUMED || snap.status == com.example.dalyoko.harness.SendSnapshotStatuses.CANCELLED) {
                 db.queuedSendDao().delete(qRow.id)
                 continue
             }
-            if (snap.status != SendSnapshotStatuses.QUEUED) return false
+            if (snap.status != com.example.dalyoko.harness.SendSnapshotStatuses.QUEUED) return false
             if (coordinator.busy(conversationId)) return false
             return startSnapshotInternal(conversationId, snap, coordinator, manual = false, qRow = qRow)
         }
@@ -101,6 +107,7 @@ class ChatQueueDrainer(
      */
     suspend fun sendSnapshotNow(snapshotId: String, coordinator: TaskCoordinator): Boolean {
         val initial = db.sendSnapshotDao().get(snapshotId) ?: return false
+        if (initial.status !in MANUAL_SENDABLE_STATUSES) return false
         val conversationId = initial.conversationId
         if (coordinator.busy(conversationId)) {
             val runId = coordinator.tasks.value[conversationId]?.runId
@@ -112,6 +119,7 @@ class ChatQueueDrainer(
         return mutex.withLock {
             withContext(Dispatchers.IO) {
                 val snap = db.sendSnapshotDao().get(snapshotId) ?: return@withContext false
+                if (snap.status !in MANUAL_SENDABLE_STATUSES) return@withContext false
                 if (coordinator.busy(conversationId)) return@withContext false
                 val qRow = db.queuedSendDao().getBySnapshot(snapshotId)
                 startSnapshotInternal(conversationId, snap, coordinator, manual = true, qRow = qRow)
@@ -233,15 +241,15 @@ class ChatQueueDrainer(
         val rows = db.queuedSendDao().getByConversation(conversationId)
         for (q in rows) {
             val s = db.sendSnapshotDao().get(q.snapshotId) ?: continue
-            if (s.status == SendSnapshotStatuses.QUEUED) {
-                db.sendSnapshotDao().updateStatus(s.id, SendSnapshotStatuses.PAUSED, reason, System.currentTimeMillis())
+            if (s.status == com.example.dalyoko.harness.SendSnapshotStatuses.QUEUED) {
+                db.sendSnapshotDao().updateStatus(s.id, com.example.dalyoko.harness.SendSnapshotStatuses.PAUSED, reason, System.currentTimeMillis())
             }
         }
     }
 
     private suspend fun finalizeCommitted(snapshotId: String, plan: TurnPlan) = withContext(Dispatchers.IO) {
         val snap = db.sendSnapshotDao().get(snapshotId)
-        if (snap != null && snap.status == SendSnapshotStatuses.ADMITTED) snapshotManager.markConsumed(snapshotId)
+        if (snap != null && snap.status == com.example.dalyoko.harness.SendSnapshotStatuses.ADMITTED) snapshotManager.markConsumed(snapshotId)
         snapshotManager.dequeueOnly(snapshotId)
         val dirs = plan.files.mapNotNull { a ->
             a.localPath?.let { File(it).canonicalFile.parentFile }

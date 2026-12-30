@@ -129,26 +129,29 @@ class HarnessRepository(private val database: AppDatabase) {
      *   and orphaned staged queue/schedule files), never touching workspace files or files still referenced elsewhere.
      */
     suspend fun deleteConversation(conversationId: String) {
-        val snapManifestsBefore = runCatching {
-            database.query("SELECT attachmentManifestJson FROM send_snapshots WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
-                buildList { while (cur.moveToNext()) add(cur.getString(0)) }
-            }
-        }.getOrDefault(emptyList())
-        val taskRefsBefore = runCatching {
-            database.query("SELECT attachmentRefsJson FROM scheduled_tasks WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
-                buildList { while (cur.moveToNext()) add(cur.getString(0)) }
-            }
-        }.getOrDefault(emptyList())
-        val extraStagedPaths = mutableSetOf<String>()
-        for (rawJson in snapManifestsBefore + taskRefsBefore) {
-            runCatching {
-                val arr = org.json.JSONArray(rawJson)
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val lp = obj.optString("localPath", "")
-                    if (lp.isNotBlank()) extraStagedPaths += lp
+        val extraStagedPaths = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val snapManifestsBefore = runCatching {
+                database.query("SELECT attachmentManifestJson FROM send_snapshots WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
+                    buildList { while (cur.moveToNext()) add(cur.getString(0)) }
+                }
+            }.getOrDefault(emptyList())
+            val taskRefsBefore = runCatching {
+                database.query("SELECT attachmentRefsJson FROM scheduled_tasks WHERE conversationId = ?", arrayOf(conversationId)).use { cur ->
+                    buildList { while (cur.moveToNext()) add(cur.getString(0)) }
+                }
+            }.getOrDefault(emptyList())
+            val paths = mutableSetOf<String>()
+            for (rawJson in snapManifestsBefore + taskRefsBefore) {
+                runCatching {
+                    val arr = org.json.JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val lp = obj.optString("localPath", "")
+                        if (lp.isNotBlank()) paths += lp
+                    }
                 }
             }
+            paths
         }
 
         val candidatePaths = database.withTransaction {

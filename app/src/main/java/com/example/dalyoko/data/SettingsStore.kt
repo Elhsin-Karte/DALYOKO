@@ -21,6 +21,29 @@ import kotlinx.serialization.json.Json
 
 internal val Context.dataStore by preferencesDataStore(name = "dalyoko_settings")
 
+internal fun isValidWhitelistedPrefValue(k: String, raw: String): Boolean {
+    val sep = raw.indexOf(':')
+    if (sep <= 0) return false
+    val type = raw.substring(0, sep)
+    val body = raw.substring(sep + 1)
+    return when (k to type) {
+        "default_model" to "str" -> body.isNotBlank() && body.length <= 128
+        "permission_mode" to "str" -> AgentPermissionMode.entries.any { it.storageKey == body }
+        "usd_to_cny_rate" to "str" -> {
+            val bd = runCatching { java.math.BigDecimal(body.trim()) }.getOrNull()
+            bd != null && bd > java.math.BigDecimal.ZERO && bd < java.math.BigDecimal(1000)
+        }
+        "context_window_tokens" to "int" -> body.toIntOrNull()?.let { it in SettingsStore.ALLOWED_CONTEXT_WINDOWS } == true
+        "task_max_requests" to "int" -> body.toIntOrNull()?.let { it in 1..500 } == true
+        "max_output_tokens_budget" to "int" -> body.toIntOrNull()?.let { it in SettingsStore.ALLOWED_OUTPUT_TOKEN_BUDGETS } == true
+        "daily_budget_micros" to "long", "task_budget_micros" to "long" -> body.toLongOrNull()?.let { it > 0L } == true
+        "prewarm_summary_enabled" to "bool", "subagent_enabled" to "bool", "strict_budget_mode" to "bool",
+        "pro_ui_mode_enabled" to "bool", "privacy_secure_screen_enabled" to "bool",
+        -> body == "true" || body == "false"
+        else -> false
+    }
+}
+
 class SettingsStore(private val context: Context) {
     private val defaultModelKey = stringPreferencesKey("default_model")
     private val disabledToolsKey = stringSetPreferencesKey("disabled_tools")
@@ -87,27 +110,40 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun restoreWhitelistedPreferences(values: Map<String, String>) {
+        for ((k, raw) in values) {
+            require(isValidWhitelistedPrefValue(k, raw)) { "白名单偏好 $k 的值非法、越界或类型前缀不符，已拒绝整批写入：$raw" }
+        }
         context.dataStore.edit { prefs ->
             for ((k, raw) in values) {
                 val sep = raw.indexOf(':')
-                if (sep <= 0) continue
-                val type = raw.substring(0, sep)
                 val body = raw.substring(sep + 1)
-                when (k to type) {
-                    "default_model" to "str" -> prefs[defaultModelKey] = body
-                    "permission_mode" to "str" -> prefs[permissionModeKey] = body
-                    "usd_to_cny_rate" to "str" -> prefs[usdToCnyRateKey] = body
-                    "context_window_tokens" to "int" -> body.toIntOrNull()?.let { prefs[contextWindowTokensKey] = it }
-                    "task_max_requests" to "int" -> body.toIntOrNull()?.let { prefs[taskMaxRequestsKey] = it }
-                    "max_output_tokens_budget" to "int" -> body.toIntOrNull()?.let { prefs[maxOutputTokensBudgetKey] = it }
-                    "daily_budget_micros" to "long" -> body.toLongOrNull()?.let { prefs[dailyBudgetMicrosKey] = it }
-                    "task_budget_micros" to "long" -> body.toLongOrNull()?.let { prefs[taskBudgetMicrosKey] = it }
-                    "prewarm_summary_enabled" to "bool" -> prefs[prewarmSummaryKey] = (body == "true")
-                    "subagent_enabled" to "bool" -> prefs[subagentEnabledKey] = (body == "true")
-                    "strict_budget_mode" to "bool" -> prefs[strictBudgetModeKey] = (body == "true")
-                    "pro_ui_mode_enabled" to "bool" -> prefs[proUiModeKey] = (body == "true")
-                    "privacy_secure_screen_enabled" to "bool" -> prefs[privacySecureScreenKey] = (body == "true")
-                    else -> {}
+                when (k) {
+                    "default_model" -> prefs[defaultModelKey] = body
+                    "permission_mode" -> {
+                        val mode = AgentPermissionMode.entries.first { it.storageKey == body }
+                        val oldMode = prefs[permissionModeKey]
+                        val wasMigrated = prefs[policyMigratedKey] ?: false
+                        prefs[policyMigratedKey] = true
+                        prefs[permissionModeKey] = mode.storageKey
+                        if (!wasMigrated || oldMode != mode.storageKey) {
+                            prefs[permissionModeRevisionKey] = (prefs[permissionModeRevisionKey] ?: 0L) + 1
+                        }
+                    }
+                    "usd_to_cny_rate" -> prefs[usdToCnyRateKey] = body
+                    "context_window_tokens" -> prefs[contextWindowTokensKey] = body.toInt()
+                    "task_max_requests" -> prefs[taskMaxRequestsKey] = body.toInt()
+                    "max_output_tokens_budget" -> prefs[maxOutputTokensBudgetKey] = body.toInt()
+                    "daily_budget_micros" -> prefs[dailyBudgetMicrosKey] = body.toLong()
+                    "task_budget_micros" -> prefs[taskBudgetMicrosKey] = body.toLong()
+                    "prewarm_summary_enabled" -> prefs[prewarmSummaryKey] = (body == "true")
+                    "subagent_enabled" -> {
+                        val b = (body == "true")
+                        if ((prefs[subagentEnabledKey] ?: false) != b) prefs[permissionModeRevisionKey] = (prefs[permissionModeRevisionKey] ?: 0L) + 1
+                        prefs[subagentEnabledKey] = b
+                    }
+                    "strict_budget_mode" -> prefs[strictBudgetModeKey] = (body == "true")
+                    "pro_ui_mode_enabled" -> prefs[proUiModeKey] = (body == "true")
+                    "privacy_secure_screen_enabled" -> prefs[privacySecureScreenKey] = (body == "true")
                 }
             }
         }
@@ -180,16 +216,16 @@ class SettingsStore(private val context: Context) {
         val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
         return com.example.dalyoko.data.budget.BudgetGateConfig(
             limits = com.example.dalyoko.data.budget.BudgetLimits(
-                dailyLimitMicros = prefs[dailyBudgetMicrosKey] ?: DEFAULT_DAILY_BUDGET_MICROS,
-                taskLimitMicros = prefs[taskBudgetMicrosKey] ?: DEFAULT_TASK_BUDGET_MICROS,
-                taskMaxRequests = prefs[taskMaxRequestsKey] ?: DEFAULT_TASK_MAX_REQUESTS,
+                dailyLimitMicros = prefs[dailyBudgetMicrosKey]?.takeIf { it > 0L } ?: DEFAULT_DAILY_BUDGET_MICROS,
+                taskLimitMicros = prefs[taskBudgetMicrosKey]?.takeIf { it > 0L } ?: DEFAULT_TASK_BUDGET_MICROS,
+                taskMaxRequests = prefs[taskMaxRequestsKey]?.takeIf { it in 1..500 } ?: DEFAULT_TASK_MAX_REQUESTS,
                 strictMode = prefs[strictBudgetModeKey] ?: false,
                 maxOutputTokens = (prefs[maxOutputTokensBudgetKey] ?: DEFAULT_MAX_OUTPUT_TOKENS_BUDGET)
                     .let { if (it in ALLOWED_OUTPUT_TOKEN_BUDGETS) it else DEFAULT_MAX_OUTPUT_TOKENS_BUDGET },
             ),
             catalog = com.example.dalyoko.data.budget.PriceCatalog(
                 customRules = decodePriceRules(prefs[customPriceRulesKey]),
-                usdToCnyRate = prefs[usdToCnyRateKey] ?: com.example.dalyoko.data.budget.PriceCatalog.DEFAULT_USD_TO_CNY,
+                usdToCnyRate = prefs[usdToCnyRateKey]?.takeIf { r -> runCatching { java.math.BigDecimal(r) }.getOrNull()?.let { b -> b > java.math.BigDecimal.ZERO && b < java.math.BigDecimal(1000) } == true } ?: com.example.dalyoko.data.budget.PriceCatalog.DEFAULT_USD_TO_CNY,
                 fxDate = day,
             ),
         )

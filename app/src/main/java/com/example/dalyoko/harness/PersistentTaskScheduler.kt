@@ -305,9 +305,9 @@ class PersistentTaskScheduler(
 
     suspend fun stopTask(taskId: String) = mutex.withLock {
         val task = db.scheduledTaskDao().get(taskId) ?: return@withLock
-        if (task.state != ScheduleStates.RUNNING && task.state != ScheduleStates.PENDING_CONFIRM) return@withLock
-        // Stop only the registered job for this item. A pending item owns no conversation turn.
         val active = activeJobs.remove(taskId)
+        if (active == null && task.state != ScheduleStates.RUNNING && task.state != ScheduleStates.PENDING_CONFIRM) return@withLock
+        // Cancel any registered job even inside confirmAndRun's startup window before DB state becomes RUNNING.
         active?.cancel()
         if (active != null && task.state == ScheduleStates.RUNNING) runCatching { stopper(task.conversationId) }
         db.scheduledTaskDao().updateState(

@@ -161,7 +161,7 @@ class TaskCoordinator(
             val removedIds = pending.value.filter { it.runId == run }.mapTo(HashSet()) { it.id }
             deferredApprovals.update { it - removedIds }
             pending.update { list -> list.filterNot { it.runId == run } }
-            update(id) { it.copy(running = false, streamingContent = "", streamingReasoning = "") }
+            update(id) { cur -> if (cur.runId == run) cur.copy(running = false, streamingContent = "", streamingReasoning = "") else cur }
         }
         return if (job.start()) run else {
             synchronized(jobs) {

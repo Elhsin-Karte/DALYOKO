@@ -38,6 +38,7 @@ suspend fun exportChatBackupToStreams(
     workTmpDir.mkdirs()
     val plainTmp = File(workTmpDir, "export-plain-${UUID.randomUUID()}.dalyoko")
     var encTmp: File? = null
+    var retainedCopy: File? = null
     try {
         val engine = DalyokoBackupEngine(db, context)
         val exp = engine.exportBackup(plainTmp, conversationIds = conversationIds)
@@ -60,8 +61,21 @@ suspend fun exportChatBackupToStreams(
         val dest = engine.writeAndVerifyToDestination(artifactToWrite, openOutput, openInput)
         val fullyVerified = dest.ok && dest.verifiedAtDestination
         val modeLabel = if (encryptPassword != null) "密码加密聊天备份" else "聊天备份"
+        if (!fullyVerified) {
+            runCatching {
+                val ext = if (encryptPassword != null) ".dalyoko.enc" else ".dalyoko"
+                val keep = File(context.cacheDir, "retained-unverified-backup-${UUID.randomUUID()}$ext")
+                artifactToWrite.copyTo(keep, overwrite = false)
+                retainedCopy = keep
+                val cutoff = System.currentTimeMillis() - 7L * 86_400_000L
+                context.cacheDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("retained-unverified-backup-") && f.lastModified() < cutoff) runCatching { f.delete() }
+                }
+            }
+        }
+        val keepNote = if (retainedCopy != null) "已保留临时校验副本 ${retainedCopy?.name} 于应用缓存供诊断（如需长期保存请尽快另存）" else "临时副本未保留"
         val statusLine = when {
-            !fullyVerified -> "$modeLabel 在最终保存位置未通过回读完整性校验（已保留临时校验副本供诊断，绝不建议据此删除原设备数据）：${dest.reason}"
+            !fullyVerified -> "$modeLabel 在最终保存位置未通过回读完整性校验（$keepNote，绝不建议据此删除原设备数据）：${dest.reason}"
             partial -> "$modeLabel 已写入目标位置并通过 SHA-256 回读校验（部分附件未备份）。" + formatAttachmentCoverageSummary(exp.conversationCount, exp.messageCount, exp.coverage)
             else -> "$modeLabel 已写入目标位置并通过 SHA-256 回读校验（${exp.conversationCount} 个会话、${exp.messageCount} 条消息、${exp.coverage.includedFiles} 个附件，文件已自动检查完整性）。"
         }
@@ -88,6 +102,8 @@ suspend fun exportChatBackupToStreams(
             partialCoverage = partial,
             missingAttachments = missing,
         )
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
     } catch (e: Exception) {
         return ChatBackupExportSummary(false, "导出异常（未写入健康记录）：${e.message ?: e.javaClass.simpleName}", encryptPassword != null, false, 0, 0, 0, false)
     } finally {

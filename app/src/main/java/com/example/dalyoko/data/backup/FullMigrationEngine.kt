@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.withTransaction
 import com.example.dalyoko.data.SettingsStore
+import com.example.dalyoko.data.isValidWhitelistedPrefValue
 import com.example.dalyoko.data.local.AppDatabase
 import com.example.dalyoko.data.local.DALYOKO_DATABASE_VERSION
 import com.example.dalyoko.data.local.WorkspaceEntity
@@ -163,20 +164,7 @@ object FullMigrationEngine {
     )
 
     private fun validatePrefValueFormat(key: String, raw: String) {
-        val sep = raw.indexOf(':')
-        require(sep > 0) { "偏好 $key 缺少类型前缀" }
-        val type = raw.substring(0, sep)
-        val body = raw.substring(sep + 1)
-        val ok = when (key to type) {
-            "default_model" to "str", "permission_mode" to "str", "usd_to_cny_rate" to "str" -> body.isNotBlank()
-            "context_window_tokens" to "int", "task_max_requests" to "int", "max_output_tokens_budget" to "int" -> body.toIntOrNull() != null
-            "daily_budget_micros" to "long", "task_budget_micros" to "long" -> body.toLongOrNull() != null
-            "prewarm_summary_enabled" to "bool", "subagent_enabled" to "bool", "strict_budget_mode" to "bool",
-            "pro_ui_mode_enabled" to "bool", "privacy_secure_screen_enabled" to "bool",
-            -> body == "true" || body == "false"
-            else -> false
-        }
-        require(ok) { "偏好 $key 的值格式非法或与类型前缀不符：$raw" }
+        require(isValidWhitelistedPrefValue(key, raw)) { "偏好 $key 的值格式非法、越界或不在允许集合内：$raw" }
     }
 
     private fun parseAndValidateBundle(file: File, db: AppDatabase): ParsedBundle {

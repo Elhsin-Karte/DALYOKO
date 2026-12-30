@@ -348,6 +348,7 @@ class ChatViewModel(
             draftRestoreDone.first { it }
             @OptIn(kotlinx.coroutines.FlowPreview::class)
             combine(draft, staged) { d, st -> d to st }.debounce(250).collect { (d, st) ->
+                if (deleted) return@collect
                 draftSaveMutex.withLock {
                     val key = currentDraftKey
                     withContext(Dispatchers.IO) { runCatching { draftStore.save(key, d, st, null) } }
@@ -363,7 +364,11 @@ class ChatViewModel(
     @Volatile
     private var currentDraftKey: String = if (fresh) "new:$id" else id
 
+    @Volatile
+    private var deleted = false
+
     private suspend fun migrateDraftKeyIfNeeded() {
+        if (deleted) return
         draftSaveMutex.withLock {
             val oldKey = currentDraftKey
             if (oldKey == id) return@withLock
@@ -378,8 +383,10 @@ class ChatViewModel(
     }
 
     fun flushDraftToDisk() {
+        if (deleted) return
         container.appScope.launch(start = CoroutineStart.UNDISPATCHED) {
             draftSaveMutex.withLock {
+                if (deleted) return@withLock
                 val key = currentDraftKey
                 val d = draft.value
                 val st = staged.value
@@ -894,7 +901,11 @@ class ChatViewModel(
     }
     fun rename(title: String) = operate { if (title.isNotBlank()) repo.updateConversationTitle(id, title.trim()) }
     fun delete(onDeleted: () -> Unit) = operate {
+        deleted = true
+        draft.value = ""
+        staged.value = emptyList()
         container.deleteConversationData(id)
+        withContext(Dispatchers.IO) { runCatching { draftStore.clear(currentDraftKey); draftStore.clear(id) } }
         onDeleted()
     }
     fun revoke() = operate { container.database.approvalDao().revokeNetwork(id) }

@@ -74,7 +74,7 @@ class WorkspaceFiles(rootDirectory: File) {
      * case-insensitively. Symbolic links, special files and internal temp files are
      * never exposed.
      */
-    fun list(relativeDirectory: String = "."): WorkspaceListing {
+    fun list(relativeDirectory: String = ".", maxEntries: Int = MAX_LIST_ENTRIES): WorkspaceListing {
         val directory = resolve(relativeDirectory)
         if (!directory.exists()) throw IOException("目录不存在：$relativeDirectory")
         if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath())) {
@@ -84,12 +84,14 @@ class WorkspaceFiles(rootDirectory: File) {
         val entries = ArrayList<WorkspaceEntry>()
         var truncated = false
         var scanned = 0
+        val capEntries = maxEntries.coerceAtLeast(1)
+        val scanCap = maxOf(MAX_LIST_SCAN_ENTRIES, capEntries)
         var total: Int? = null
         try {
             Files.newDirectoryStream(directory.toPath()).use { stream ->
                 for (entryPath in stream) {
                     scanned++
-                    if (scanned > MAX_LIST_SCAN_ENTRIES) {
+                    if (scanned > scanCap) {
                         truncated = true
                         total = null
                         break
@@ -125,9 +127,9 @@ class WorkspaceFiles(rootDirectory: File) {
                 .thenBy { it.name.lowercase() }
                 .thenBy { it.name },
         )
-        val limited = if (sorted.size > MAX_LIST_ENTRIES) {
+        val limited = if (sorted.size > capEntries) {
             truncated = true
-            sorted.take(MAX_LIST_ENTRIES)
+            sorted.take(capEntries)
         } else {
             sorted
         }
@@ -165,7 +167,7 @@ class WorkspaceFiles(rootDirectory: File) {
         while (queue.isNotEmpty() && files.size < maxFiles && scannedDirectories < MAX_RECURSIVE_DIRECTORIES) {
             val directory = queue.removeFirst()
             scannedDirectories++
-            for (entry in list(directory).entries) {
+            for (entry in list(directory, maxEntries = maxOf(MAX_LIST_SCAN_ENTRIES, maxFiles.coerceAtMost(50_000))).entries) {
                 if (entry.isDirectory) {
                     queue.add(entry.relativePath)
                 } else {

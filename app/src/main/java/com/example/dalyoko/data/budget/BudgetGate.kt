@@ -87,8 +87,9 @@ class BudgetGate(
     }
 
     private fun targetDefaultMaxTokens(requested: Int, thinkingBudgetTokens: Int, limits: BudgetLimits): Int {
-        val cap = if (thinkingBudgetTokens > 0) thinkingBudgetTokens + limits.maxOutputTokens else limits.maxOutputTokens
-        return (if (requested > 0) requested else cap).coerceIn(minOf(1, cap), cap)
+        val baseCap = limits.maxOutputTokens.coerceAtLeast(1)
+        val cap = if (thinkingBudgetTokens > 0) (thinkingBudgetTokens.toLong() + baseCap.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else baseCap
+        return (if (requested > 0) requested else cap).coerceIn(1, cap)
     }
 
     suspend fun previewEstimate(
@@ -436,14 +437,17 @@ class BudgetGate(
             if (rule != null) {
                 val inputUpper = PriceCalculator.inputUpperCnyMicros(rule, estimate.upperInputTokens)
                 val outPerToken = PriceCalculator.outputCnyMicrosPerToken(rule)
-                val affordable: Long = if (outPerToken.compareTo(BigDecimal.ZERO) <= 0) {
-                    targetDefault.toLong()
+                val targetDefaultBd = BigDecimal.valueOf(targetDefault.toLong())
+                val affordableBd: BigDecimal = if (outPerToken.compareTo(BigDecimal.ZERO) <= 0) {
+                    targetDefaultBd
                 } else {
-                    BigDecimal.valueOf(available - inputUpper)
+                    BigDecimal.valueOf(available).subtract(BigDecimal.valueOf(inputUpper))
                         .divide(outPerToken, 0, RoundingMode.FLOOR)
-                        .toLong().coerceAtLeast(0L)
+                        .let { if (it.compareTo(BigDecimal.ZERO) < 0) BigDecimal.ZERO else it }
                 }
-                maxTokens = minOf(targetDefault.toLong(), affordable).toInt()
+                // Compare BigDecimal before converting to Int/Long so huge quotients never wrap around Long.
+                val effectiveBd = if (affordableBd.compareTo(targetDefaultBd) < 0) affordableBd else targetDefaultBd
+                maxTokens = effectiveBd.toInt()
                 if (maxTokens < minOutputTokens || inputUpper >= available) {
                     val code = if (dayRemaining <= poolRemaining) "DAILY_LIMIT" else "TASK_LIMIT"
                     throw BudgetExceededException(
