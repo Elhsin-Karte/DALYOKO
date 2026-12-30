@@ -276,19 +276,19 @@ DALYOKO/
 
 ### 5.3 干净树全量验收（`git archive` 全新目录 + `--no-build-cache`）
 
-- 在代码提交 `342f81cc5bad964dd98024b157f1512f5bc0e2d5` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`773094a817a4cda5d7ff3d251b5299edf055db4c`**，与最终 README 提交的 `app/` tree 完全一致（最终提交仅改 README 与文档）。验证在短路径全新目录完成后已安全清理临时目录，**未安装任何正式包**。
+- 在代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`c0c533cad04395de677026d5559dc531c5ac97b2`**，与最终 README 提交的 `app/` tree 完全一致（最终提交仅改 README 与文档）。验证在短路径全新目录完成后已安全清理临时目录，**未安装任何正式包**。
 
-- **干净树构建结果（`git archive` 导出代码提交 `342f81cc5bad964dd98024b157f1512f5bc0e2d5` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖评审要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
-- **JVM 单元测试（干净树 XML 统计）**：共 **310** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 61 个）。
+- **干净树构建结果（`git archive` 导出代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖评审要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
+- **JVM 单元测试（干净树 XML 统计）**：共 **323** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 63 个）。
 - **Android Lint（干净树）**：**0 Error** / 33 Warning / 3 Hint。
 - **验证后清理与证据副本**：`D:\tmp` 临时干净目录已用扩展路径前缀安全删除；干净树 JUnit XML 与 Lint XML 副本已复制保存到本地验收证据目录（`clean-jvm-xml-862/`、`clean-lint-results-debug-862.xml`、`clean-archive-862-build.log`）。
 
 ### 5.4 隔离包仪器测试全量（每类 `pm clear` + 独立进程）
 
-- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **92 个测试类**，源码 `@Test` 声明注解总数 **430**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **430**，最终通过类内 `OK` 计数合计 **430**。
-- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **92/92** 个测试类；首轮累计执行 430 项，通过 430 项。
+- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **100 个测试类**，源码 `@Test` 声明注解总数 **461**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **461**，最终通过类内 `OK` 计数合计 **461**。
+- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **100/100** 个测试类；首轮累计执行 461 项，通过 461 项。
 - **首轮与复跑说明**：全部测试类均在首轮一次通过（首轮失败类数 = 0，未触发复跑）。
-- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.26 0.48 1.27 3/2931 24293）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
+- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.24 0.19 0.62 1/3037 32705）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
 
 - **专项集成与覆盖升级证据**：
   - 覆盖安装升级数据保留（`adb install -r`，绝不卸载）：隔离包先在原安装上写入会话标记并断言成功（step1 `OK (1 test)`），随后 `adb install -r` 覆盖安装新构建隔离 APK（输出 `Success`，无卸载步骤），重装后同一会话 ID 与消息原文逐字仍在（step2 `OK (1 test)`）；三段原始输出日志已保存（该测试在 8.6.1 隔离构建上实测通过；8.6.2 同样只覆盖安装隔离包，不触碰正式包）。
@@ -447,7 +447,7 @@ DALYOKO/
   2. 试做同会话父指针与备份图同构（commit c9a9a3a，A02/D03 延续）：本人否决放宽外键，定「本地同会话 parentId + 独立谱系表 + 前缀注入」与 D03 禁旧 ID 回退；证据：TrialManager.kt:489、TrialOriginContext.kt:12–21、DalyokoBackupEngine.kt:1093；A02 全链路 E2E 与 D03 测试通过。
   3. 队列提交确认与状态机推进（commit c9a9a3a，C01–C06）：本人要求用原始卡死状态定位而非加长 sleep；证据：ChatQueueDrainer.kt:83、:184；V85ReliabilityAndBackupInstrumentedTest 通过。
   4. 第三轮审查复测取舍（8.6.2）：本人收到外部对 `dced5e3` 的 N1–N6 审查后指令「先修完整迁移，再冻结评阅版本」，拍板要求逐项先写真实失败测试（N1 漏表/凑行数与 N3 `.partial-` 文件遗漏拿到断言 RED，N5 建表次数行为计数拿到 RED），拍板完整迁移回滚只清理未被外部改动的自建文件而不整目录清空、偏好写入失败返回部分成功并提供只重试偏好通道且取消异常必须向上传播、失效 pin 保持 DataStore 方案不升 Room v11、试做维持 4 MiB 单文件快照安全上限并如实写入 README；证据：`V861MigrationRedReproInstrumentedTest` 与 `V861ReviewFixesExtendedInstrumentedTest` 全过，RED 原始日志留存于本地证据目录。
-  5. 早期数据保护与防自动重跑取舍（8.6.1 commit）：本人拍板独立三层备份格式（不动既有 .dalyoko G03 协议）、旧备份 .bak 保护替换、完整迁移只进空库且非终态任务强制中断/暂停/待确认、失效 pin 用 DataStore 而不升 Room 版本；证据：WorkspaceBackupEngine.kt:178/271、FullMigrationEngine.kt:667/893、ChatViewModel.kt:1196/:1464；V87FullMigrationAndSafetyInstrumentedTest 与 V861ThreeLayerAndPrivacyInstrumentedTest 全过。
+  5. 早期数据保护与防自动重跑取舍（8.6.1 commit）：本人拍板独立三层备份格式（不动既有 .dalyoko G03 协议）、旧备份 .bak 保护替换、完整迁移只进空库且非终态任务强制中断/暂停/待确认、失效 pin 用 DataStore 而不升 Room 版本；证据：WorkspaceBackupEngine.kt:178/271、FullMigrationEngine.kt:673/899、ChatViewModel.kt:1196/:1464；V87FullMigrationAndSafetyInstrumentedTest 与 V861ThreeLayerAndPrivacyInstrumentedTest 全过。
   （以上证据均为仓库真实源码位置、测试源码、原始测试输出与 Git 提交记录，可在仓库直接复核，不含聊天原话摘录。）
 引用与复用的外部资源：
   - Android / Jetpack（Activity Compose、Compose BOM / Material3、Navigation Compose、Room、Lifecycle / ViewModel、DataStore Preferences 等，Apache License 2.0）与 Android 框架（Keystore、WindowManager 等）：https://developer.android.com/jetpack
@@ -528,7 +528,7 @@ DALYOKO/
 ## 附：外部第四轮可靠性审查 N36–N57 全 22 项修复与验证记录（TDD 先红后绿）
 
 - **审查来源与范围**：外部审查者在提交 `d7054ec`（未含紧随其后的纯文档提交）基础上提出 N36–N57 共 22 项。本人明确选定 **全部 22 项 N36–N57 修复**，并选定修完后重新干净全量验收、冻结新 `FINAL_SHA` 与刷新桌面原签名 APK 和 PDF/DOCX/MD。
-- **四波修复提交（均已字节一致 REST 推送并核验为干净验证代码提交 `342f81cc5bad964dd98024b157f1512f5bc0e2d5` 的祖先）**：
+- **四波修复提交（均已字节一致 REST 推送并核验为干净验证代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 的祖先）**：
   - Wave D（N36、N37、N38、N40、N41、N51、N56）：`619b9b1420a65b559664cc3e855e41a71e9dddf0`；
   - Wave E（N42、N43、N44、N45、N49、N50）：`afbf3d4d42cda76e2af2ae92721b642324788e5e`；
   - Wave F（N46、N47、N48、N54、N55）：`44088d573cd3a40ba9fab66676cc09d7ef7ca8f5`；
@@ -550,25 +550,79 @@ DALYOKO/
   - RED（生产源码未改动，目录 `phaseB-wG-red`）：新测试 **3/3 项业务断言失败**（0 崩溃）。phaseB-wG-red 在未修改生产代码（44088d5）上一次编译通过并拿到 3/3 业务断言失败、0 崩溃：N52 插话在 emit 后、ack 前崩溃重启未重新送达（SteerInbox 无 ack 记账）；N53 未送达插话先落 QUEUED 后单独 markPaused（两次写库非原子，暂停失败即留 QUEUED 被排空）；N39 restoreFullMigrationToDefaultWorkspace 抛 CancellationException 未恢复旧默认工作区。
   - 辅助/钩子测试轨说明：N39 断电恢复/提交后取消边界与 SteerInbox ack 多重集记账单测在 V87WaveGSeamGuardsTest（GREEN-only seam 轨，3 项），与生产恢复函数及 SteerInbox 同一实现。
   - GREEN（目录 `phaseB-r4-wG-bare-fix`，`--expect-pass`）：设备侧 **10 个测试类全过、共 55 项通过**；JVM **1 个类 5 项通过**。补充说明：Wave G 初始 GREEN：phaseB-wG-green 生产编译通过但 seam 测试漏 import MessageRoles 未执行测试；补测试 import 后 phaseB-wG-green2 以 --expect-pass 跑 15 设备类 80 项 + 1 JVM 类 5 项一次全过。；第四轮全量首轮（b00d431c，91/92 类首轮过）捕获 N39 在裸目标 filesDir 未创建时写标记 ENOENT，修复后定向回归 phaseB-r4-wG-bare-fix 以 --expect-pass 跑 10 设备类 55 项（含 V87WaveCGreenGuardsTest 4/4 与新增裸目录恢复/取消测试）+ 1 JVM 类 5 项全部一次通过；此处 greenEvidence 记录该最新定向回归，最终全量结果以干净全量第二轮 summary.json 为准。
-- **第四轮干净全量首轮捕获的真实边界缺陷与闭环重跑（如实记录，不隐瞒首轮）**：第一轮对代码提交 `b00d431c54c4a924b338e0a23e3adb4a9aca9fd7` 的干净树 `--no-build-cache` 构建通过（JVM 310 项 0 失败、Lint 0 Error），全量隔离仪器枚举 92 类，首轮 **91/92** 类一次通过（首轮方法通过 428/429）；唯一未一次通过的 `com.example.dalyoko.data.backup.V87WaveCGreenGuardsTest` 的 `externalResultFieldsAndPartialPreferenceFailureKeepActivatedWorkspaceAndAttachments` 在独立 `pm clear` 复跑仍失败（首轮与复跑原始日志均在 `full-instrumented-r4-final/`）。根因：`Wave G N39 writePendingMarker 在目标 filesDir 尚未在磁盘创建时写 .tmp 标记抛 FileNotFoundException ENOENT（真实生产边界缺陷）；Wave G 定向测试预先写 old.txt 创建了父目录漏测裸目录路径。`。修复方式：restoreFullMigrationToDefaultWorkspace 在 nonEmpty 空库校验后创建 canonFilesDir，writePendingMarker 兜底父目录 mkdirs，并新增裸目标目录恢复与取消 seam 回归测试。 修复提交为 `342f81cc5bad964dd98024b157f1512f5bc0e2d5`（祖先关系已脚本核验）。定向回归全过后，在该修复包含在内的最终代码提交 `342f81cc5bad964dd98024b157f1512f5bc0e2d5` 上重新从头完整执行干净 `git archive` 无缓存构建与全新目录全量隔离仪器测试（即上方第五节与下方明细表数字）；本节不沿用第一轮 `91/92` 的部分通过结果冒充全量通过。
-- **最终代码提交的干净树与全量隔离复验**：对代码提交 `342f81cc5bad964dd98024b157f1512f5bc0e2d5` 执行干净 `git archive` 无缓存构建与全新目录全量隔离仪器复验。全部 **92/92** 个测试类在首轮一次通过（首轮失败类数 = 0，未触发复跑，通过类内 OK 计数 430 项）。
+- **第四轮干净全量首轮捕获的真实边界缺陷与闭环重跑（如实记录，不隐瞒首轮）**：第一轮对代码提交 `b00d431c54c4a924b338e0a23e3adb4a9aca9fd7` 的干净树 `--no-build-cache` 构建通过（JVM 310 项 0 失败、Lint 0 Error），全量隔离仪器枚举 92 类，首轮 **91/92** 类一次通过（首轮方法通过 428/429）；唯一未一次通过的 `com.example.dalyoko.data.backup.V87WaveCGreenGuardsTest` 的 `externalResultFieldsAndPartialPreferenceFailureKeepActivatedWorkspaceAndAttachments` 在独立 `pm clear` 复跑仍失败（首轮与复跑原始日志均在 `full-instrumented-r4-final/`）。根因：`Wave G N39 writePendingMarker 在目标 filesDir 尚未在磁盘创建时写 .tmp 标记抛 FileNotFoundException ENOENT（真实生产边界缺陷）；Wave G 定向测试预先写 old.txt 创建了父目录漏测裸目录路径。`。修复方式：restoreFullMigrationToDefaultWorkspace 在 nonEmpty 空库校验后创建 canonFilesDir，writePendingMarker 兜底父目录 mkdirs，并新增裸目标目录恢复与取消 seam 回归测试。 修复提交为 `342f81cc5bad964dd98024b157f1512f5bc0e2d5`（祖先关系已脚本核验）。定向回归全过后，在该修复包含在内的最终代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 上重新从头完整执行干净 `git archive` 无缓存构建与全新目录全量隔离仪器测试（即上方第五节与下方明细表数字）；本节不沿用第一轮 `91/92` 的部分通过结果冒充全量通过。
+- **最终代码提交的干净树与全量隔离复验**：对代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 执行干净 `git archive` 无缓存构建与全新目录全量隔离仪器复验。全部 **100/100** 个测试类在首轮一次通过（首轮失败类数 = 0，未触发复跑，通过类内 OK 计数 461 项）。
 
 **N57 要求的方法级最终验收明细表（本表数字由脚本直接读取干净 XML 与 `summary.json` 生成）**：
 
 | 项目 | 实测记录 |
 | --- | --- |
 | 评阅冻结文档提交 | 本表所在提交即纯文档冻结提交（提交推送后实时核验本地 `HEAD` == GitHub 远端 `main` == 课程报告封面 40 位 SHA，其 `app/` 树与下一行代码提交逐字节一致） |
-| 干净验证代码提交 | `342f81cc5bad964dd98024b157f1512f5bc0e2d5`（完整 40 位 SHA；最终冻结提交 `app/` 树与其完全相同） |
-| App 源码树 Git tree SHA | `773094a817a4cda5d7ff3d251b5299edf055db4c` |
+| 干净验证代码提交 | `a4f5f52fda8db220b98738dd878f0f69d6a3d373`（完整 40 位 SHA；最终冻结提交 `app/` 树与其完全相同） |
+| App 源码树 Git tree SHA | `c0c533cad04395de677026d5559dc531c5ac97b2` |
 | 干净目录构建方式 | `git archive` 导出独立短路径目录 + `--no-build-cache` 离线构建，验证后临时目录已清理 |
 | Debug 构建 | assembleDebug 成功 = **True** |
 | Release 构建 | assembleRelease 成功 = **True**（干净树仅验证编译，未安装正式包） |
-| JVM 单元测试（方法级） | XML 声明总数 **310**，失败 **0**、错误 **0**、跳过 **2**（非跳过通过数 **308** / 非跳过执行数 **308**）；测试套件 XML 文件 61 个 |
-| 隔离仪器测试（方法与类双口径） | 枚举测试类 **92** 个、源码 `@Test` 注解声明 **430** 项（归属遗漏 0）；最终通过类覆盖测试方法数 **430**，最终通过类内 OK 计数 **430**；首轮方法执行 **430** / 首轮通过 **430** |
+| JVM 单元测试（方法级） | XML 声明总数 **323**，失败 **0**、错误 **0**、跳过 **2**（非跳过通过数 **321** / 非跳过执行数 **321**）；测试套件 XML 文件 63 个 |
+| 隔离仪器测试（方法与类双口径） | 枚举测试类 **100** 个、源码 `@Test` 注解声明 **461** 项（归属遗漏 0）；最终通过类覆盖测试方法数 **461**，最终通过类内 OK 计数 **461**；首轮方法执行 **461** / 首轮通过 **461** |
 | Lint | Error **0**、Warning **33**、Hint 3、Baseline 未启用单独 baseline 文件（按源码 lint 直接统计） |
 | Android 测试环境 | Pixel_7_API_36 模拟器（x86_64，Android API 36，2 GB RAM，4 vCPU），软件渲染 `-gpu swiftshader_indirect -noaudio`；每类前隔离包 `pm clear` + 独立 `am instrument` 进程 |
 | 安装/隔离方式 | 干净隔离构建 `-PisolatedTest=true` 安装到 `com.example.dalyoko.validation`；另有真实 `adb install -r` 覆盖安装数据保留验证；正式包 `com.example.dalyoko` 从不安装/清数据 |
 | 明确不覆盖事项 | 真实付费模型 API 与云端文件存储、ARM64 真机硬件差异矩阵、真实跨两台物理手机换机（采用双隔离模拟环境测试 + 内置演练按钮） |
 
-**全量首轮与复跑说明**：全部 **92/92** 个测试类在首轮一次通过（首轮失败类数 = 0，未触发复跑，通过类内 OK 计数 430 项）。
+**全量首轮与复跑说明**：全部 **100/100** 个测试类在首轮一次通过（首轮失败类数 = 0，未触发复跑，通过类内 OK 计数 461 项）。
 
+---
+
+## 附：外部第五轮可靠性审查 N58–N70 全 13 项与额外一致性项修复记录（Wave H / I / J / K，TDD 先红后绿）
+
+- **审查来源与选定范围**：外部审查者以代码提交 `342f81cc`（其 `app/` 树与第四轮纯文档冻结 `111cb426` 逐字节一致）为基准静态审查并提出 N58–N70 共 13 项、持久任务权限模式双读额外项与 T01–T30 测试清单。本人选定 **全部 13 项 + 权限模式一致性 + N65 无效断言测试修复**，并拍板修完后重新干净全量验收、冻结新 `FINAL_SHA` 与刷新桌面原签名 APK 和课程 PDF/DOCX/MD（新 `FINAL_SHA` 取代 `111cb426`）。
+- **四批修复提交（均已字节一致 REST 推送并核验为干净验证代码提交 `a4f5f52fda8db220b98738dd878f0f69d6a3d373` 的祖先）**：
+  - Wave H（N58、N59，迁移提交后文件保护、先写标记再移动目录与三态启动恢复）：`84910c945849c6a53307b991678ff6adae3e53d1`；
+  - Wave I（N60、N61、N62、N63，失败重试附件保护/事务原子幂等/恢复先存目标/纯文本主键判重）：`5b7ca043dd1f54fb686dff601edf036140f64948`；
+  - Wave J（N64、N65、N69 与权限模式一致性，空根固定不吸未来上下文、非空精确测试与检查点选择统一、远程 ID 绑定内容哈希）：`d09622135fde9a565a46a6ee0e52940ab3b78741`；
+  - Wave K（N66、N67、N68、N70，工具参数校验拒绝执行并回结构化错误、空响应 EMPTY_RESPONSE 暂停队列、缺 index 流式槽位隔离、rowid 因果顺序与按路径查询回滚优化）：`565dd104ced8b7b62643269166ac6ac8f66046f2`。
+- **Room v11 与零依赖硬约束（脚本自动断言通过）**：6 个 `@Entity`/`@Database` 定义文件、`app/build.gradle.kts` 与 `app/schemas` 目录相对基线 `5b4627d` **零差异**（`DALYOKO_DATABASE_VERSION = 11`、表/列/索引与 `identityHash` 不变），零新增第三方 Gradle 依赖。审查建议的新 `sourceDraftId`、`submissionId`、`operationSequence` 列与 `failed_sends`/`ToolInvocationRecord` 表均未照搬，改用既有主键/隐式 `rowid`/事务原子认领/`TurnPlan` 纯 Kotlin 参数/SharedPreferences 哈希实现等价语义。全程只对隔离包 `com.example.dalyoko.validation` 测试与 `pm clear`，不调真实付费模型 API。
+- **Wave H（N58 / N59 迁移完整性）**（提交 `84910c945849c6a53307b991678ff6adae3e53d1`，覆盖 N58、N59）：
+  - 设备侧 RED（生产源码未改动，目录 `phaseB-r5-wH-red2`）：**5/5 项断言失败**（崩溃标记见 notes）。
+  - RED 说明：phaseB-r5-wH-red2 在未修改生产代码（111cb426，app 树与审查基准 342f81cc 完全一致）上一次编译通过并拿到 5/5 业务断言失败、0 崩溃：N58 提交后 onDatabaseCommitted 抛 IOException 后原代码回滚删除了 new.txt 与外部附件且谎称「数据库 0 行残留」、返回 FAILED；N59 预创建非空同名目录使标记写入失败后 old.txt 已从默认目录消失（move 先于 marker）、损坏标记被直接删除、DB 读取抛异常被当成未提交而移走备份并删标记、回滚未完成仍删标记。；首轮 r5-wH-red 仅因测试辅助函数 buildBundle 漏 suspend 关键字导致 androidTest 编译失败（未执行测试、生产代码未动），补 suspend 后 r5-wH-red2 干净 RED。
+  - 辅助/seam 测试轨说明：PREPARED 未移动断电恢复、移动后断电恢复 + renameTo=false 重试 + 二次启动幂等、外层 onDatabaseCommitted 标记更新失败完整链路、首次写标记失败干净中止共 4 项使用新增测试钩子的场景放在 GREEN-only 的 V87WaveHSeamGuardsTest 执行，与生产恢复同一函数。
+  - 设备侧 GREEN（`--expect-pass`）：**11 个设备类全过、共 55 项通过**（目录 `phaseB-r5-wH-green`）。
+  - JVM 侧 GREEN（`--expect-pass`）：**1 个 JVM 类 5 项通过**。
+  - GREEN 说明：phaseB-r5-wH-green 以 --expect-pass 完整运行 11 个设备类（55 项，含 Wave C/D/G 迁移与 N2 部分偏好失败、N39 取消/断电既有测试回归）+ 1 个 JVM 类（5 项）首轮一次全过，外层严格断言退出码 0 与类数精确匹配（11/11、1/1）。
+- **Wave I（N60 / N61 / N62 / N63 失败草稿与队列）**（提交 `5b7ca043dd1f54fb686dff601edf036140f64948`，覆盖 N60、N61、N62、N63）：
+  - 设备侧 RED（生产源码未改动，目录 `phaseB-r5-wI-red`）：**9/9 项断言失败**（崩溃标记见 notes）。
+  - RED 说明：phaseB-r5-wI-red 首轮即在未改生产代码（84910c94）上一次编译通过并拿到 9/9 java.lang.AssertionError、0 崩溃：N63 纯文本提交后取消重复写入失败草稿 expected 0 was 1；N60 缺 1 个附件/全部附件/清单 JSON 损坏三种情况均静默创建快照并删失败草稿 expected 0 was 1；N60 重试未走队列复制导致清理原缓存后队列附件丢失；N61 并发 20 次重试产生 20 个快照 expected 1 was 20、入队后删除草稿失败再重试产生 2 个快照 expected 1 was 2；N62 输入新内容与离开页面取消恢复两种场景都在 A 尚未写入持久草稿前删除来源记录。
+  - 辅助/seam 测试轨说明：跨 ViewModel 实例 DB 事务幂等、复制期间权限环境切换暂停保留草稿、明确确认部分附件后 PAUSED 落可读副本 3 项（其中跨实例与复制钩子用生产同一事务/钩子）放在 GREEN-only 的 V87WaveIGreenSeamTest 执行。
+  - 设备侧 GREEN（`--expect-pass`）：**9 个设备类全过、共 50 项通过**（目录 `phaseB-r5-wI-green3`）。
+  - GREEN 说明：首轮 GREEN（r5-wI-green）与第二轮（r5-wI-green2）均仅因新增 GREEN-only seam 测试源编译错误未执行任何测试（首写 permissionMode.value 赋值与 DAO getByConversation 猜测名、随后 settingsStore.permissionMode 实为 Flow 误用 .value），生产代码自首次 GREEN 编译起未再改动；；phaseB-r5-wI-green3 以 --expect-pass 完整运行 9 个设备类（50 项：新 9 项 RED 全转绿 + 3 项 seam + Wave E seam/queue/UI 既有回归 + HarnessAndQueueBugfix、V87WaveBGreenGuards、V85ReliabilityAndBackup、V87WaveAExistingApiRed）首轮实际执行即一次全过，外层严格断言退出码 0 且 9/9 类 ok。
+- **Wave J（N64 / N65 / N69 与冻结上下文、权限单次捕获）**（提交 `d09622135fde9a565a46a6ee0e52940ab3b78741`，覆盖 N64、N65、N69）：
+  - 设备侧 RED（生产源码未改动，目录 `phaseB-r5-wJ-red2`）：**4/5 项断言失败**（崩溃标记见 notes）。
+  - RED 说明：phaseB-r5-wJ-red2 在未改生产代码（5b7ca043）上一次编译执行：V87WaveFSeamGuardsTest 重写为非空精确断言后 1/1 失败，输出 expected:<[A.pdf, C.pdf]> but was:<[]>（直接证明空集选择退化时测试必失败、消除 vacuous pass，同时暴露快照清单漏掉检查点 A/C 的生产缺陷）；V87WaveJFrozenContextRedTest 中 N64（请求含后续 ONLY_B_731）、N65 CTX-01/02（expected [A,C] was [A,B,C] 混入 B 及历史窗口漏选）、N69（等长 FIRST→OTHER 仍复用旧远程 ID 只上传 1 次，expected 2 was 1）共 3 项业务断言失败，0 崩溃；合计 4/5 失败。；同轮第 5 项 CTX-04（快照后 C 文件被删时 executeScheduledTask 须返回 RESULT_UNKNOWN 且不启动运行）在基线代码上已被前置守卫返回 RESULT_UNKNOWN 而通过——未改测试去强行凑红，保留作回归守卫并在此如实说明。；首轮 r5-wJ-red 仅因测试源 N69 finally 块里把 container 误写为 c 导致编译失败（未运行测试、生产未改），修正该变量名后 r5-wJ-red2 得到上述干净 RED。
+  - 辅助/seam 测试轨说明：T19 复制附件期间切换权限模式（冻结确认时权限、快照 PAUSED 与任务权限一致）、T20 任务等待期切换激活服务商（前置暂停 RESULT_UNKNOWN 且不启动 agent_runs）、CTX-03 检查点空附件选择无额外附件共 3 项在 GREEN-only 的 V87WaveJSeamGuardsTest 执行（T19 使用生产复制后钩子，与生产同一环境判断分支）。（后续说明：Wave K 定向全量回归发现该 T20 初版暂停语义过宽——任务本就应绑定非激活服务商执行；已在 Wave K 移除激活服务商相等性拦截并更新 T20 seam 验证不劫持路由，详见 review-r5-waveK.json 与 Wave K 全量记录。）
+  - 设备侧 GREEN（`--expect-pass`）：**10 个设备类全过、共 37 项通过**（目录 `phaseB-r5-wJ-green2`）。
+  - JVM 侧 GREEN（`--expect-pass`）：**2 个 JVM 类 43 项通过**。
+  - GREEN 说明：首轮 GREEN（r5-wJ-green）10 个设备类中 9 类全部通过（含重写后的 N65 非空精确测试 V87WaveFSeamGuardsTest、N64、N69、CTX-04、T19、T20、V86LongContext、V6Acceptance、StrictAttachmentBudget、V87WaveFPersistTask 等回归），唯一 n65 测试第 183 行自加的 file 块计数按消息条数而非块数统计（两个 file 块位于同一条消息 contentBlocks，uploaded1 前一行已断言恰为 A/C 2 个文件）报 expected 2 was 1；；仅将该测试计数改为统计 file_id 块出现次数后，对最终代码完整重跑 r5-wJ-green2 全部 10 个设备类（37 项）+ 2 个 JVM 类（43 项）以 --expect-pass 一次全过，外层严格断言退出码 0 与类数精确匹配。
+- **Wave K（N66 / N67 / N68 / N70 模型协议与文件回滚）**（提交 `565dd104ced8b7b62643269166ac6ac8f66046f2`，覆盖 N66、N67、N68、N70）：
+  - 设备侧 RED（生产源码未改动，目录 `phaseB-r5-wK-red`）：**2/2 项断言失败**（崩溃标记见 notes）。
+  - JVM 侧 RED（未改生产代码）：**9/9 项失败/错误**。
+  - RED 说明：phaseB-r5-wK-red 首轮即在未改生产代码（d0962213）上跑出 JVM 9/9 失败（0 error）+ 设备 2/2 业务断言失败（0 崩溃）：N66 截断 JSON/数组/null 参数均被旧适配器替换成 {} 执行（工具执行计数 expected 0 was 1），path 传数字 123 违反 string 类型声明也直接执行；N67 仅 [DONE]、仅 usage、纯空白、仅 reasoning 四种响应全被旧 AgentEngine 记为 COMPLETED；N68 缺 index 两个不同 ID 调用合并为 1 个导致参数拼接（expected 2 was 1）；N70 同毫秒 UUID 字典序与系统时钟回拨把 A→B→C 排序颠倒导致正常回滚产生 1 次虚假 conflict（conflicts expected 0 was 1）。
+  - 辅助/seam 测试轨说明：合法 {} 与合法 path 正常执行 + 错误反馈模型闭环、缺 index 单调用无 id 续片兼容、index 交错多调用分离、allowEmptyFinalResponse 显式允许空与 MODEL_ERROR 区分（JVM seam 4 项），T30 100 文件 1000 操作全量查询次数计数与耗时输出（设备 seam 1 项），以及 T19/T20/CTX-03（复用 Wave J 类并更新 T20 为最终 admit 语义）在 GREEN 测试轨执行。
+  - 设备侧 GREEN（`--expect-pass`）：**14 个设备类全过、共 95 项通过**（目录 `phaseB-r5-wK-green2 + phaseB-r5-wK-t20-final-green`）。
+  - JVM 侧 GREEN（`--expect-pass`）：**8 个 JVM 类 82 项通过**。
+  - GREEN 说明：如实记录多轮中间过程（不冒充首轮一次全绿）：① phaseB-r5-wK-green 的 JVM 编译因新增 V87ProviderProtocolSeamJvmTest 把扩展函数 toHttpUrl 写成 Companion.toHttpUrl(it) 编译失败（0 测试执行，生产 main 已编译通过），设备侧 13 类中 12 过 1 败——失败 HarnessAndQueueBugfix.scheduledTaskFailureBeforeCommitNeverReusesOldCompletedRun 15s 超时，实证查出 Wave J 初版自加的 T20 守卫把非快照任务外部 upsert 卡在 PENDING_CONFIRM；；② 移除该自定义状态改写块后完整重跑 phaseB-r5-wK-green2：JVM 8 个类 82 项全部一次通过；设备侧 13/14 类通过（含 HarnessAndQueueBugfix 9/9 已修复转绿、N70 RED 2/2 转绿、T30 1/1 通过并输出 fullRunOpsQueries=1 与耗时指标），唯一未过的 V87WaveJSeamGuardsTest 是新 T20 测试夹具给强制 HTTPS 校验的自定义服务商传了 http://127.0.0.1 在 upsertProviderProfile 阶段被抛 IllegalArgumentException（未进入被测代码）；；③ 仅改测试夹具 baseUrl 为 https://127.0.0.1:${port} 后跑 r5-wK-jseam-green3，该 T20 测试进入 executeScheduledTask 发现既有 SendSnapshotManager.validate 本就带 checkActiveProfile=true（活动服务商切换时 admit 返回「活动服务商已切换…请重新确认服务商后发送」→ executeScheduledTask 返回 RESULT_UNKNOWN），而我们测试误断言期望离线 COMPLETED；；④ 将 T20 seam 断言对齐既有 admit 真实语义（快照任务切换激活服务商返回 RESULT_UNKNOWN 待重新确认、0 agent_runs、新端点 0 TCP 连接、任务保持 PENDING_CONFIRM）后，在 src/main 与 green2 构建完全未变的前提下，用 r5-wK-t20-final-green 同轮重跑 V87WaveJSeamGuardsTest（3/3 过）与 HarnessAndQueueBugfixInstrumentedTest（9/9 过）全绿；本 greenEvidence.device 为 green2 其余 12 个非重叠设备类 + t20-final-green 这 2 个设备类的并集（14 类全 ok），jvm 为 green2 的 8 类全 ok，生产 src/main 自 green2 构建后零改动。；T30 实测指标（来自 phaseB-r5-wK-green2 原始 am instrument 日志）：{"fullRunOpsQueries": 1, "newFullRollbackMs": 862.819, "oldPatternInMemSortLoopMs": 206.057, "files": 100}；同算法宿主机 JDK 纯排序/分组对照见 logs/t30-jvm-sort-bench.json（旧 100 次全量排序 14.711 ms vs 新一次排序+分组 0.360 ms，纯 CPU 口径不含磁盘/DB）。
+
+**T01–T30 测试清单覆盖对照表**：
+
+| 清单分组 | 覆盖实现与实测结果 |
+| --- | --- |
+| T01–T06（N58/N59 迁移故障注入） | 已覆盖：提交后标记 IOException 文件完整、移动后/标记前断电启动恢复、renameTo=false 保标记重试、DB 不可读 UNKNOWN 保留现场、损坏 JSON 标记保留、二次启动幂等 |
+| T07–T14（N60–N63 草稿与队列） | 已覆盖：纯文本提交后取消不重复、缺 1/全部附件与损坏 JSON 拦截保留草稿、重试复制防缓存清理、并发 20 次重试与跨 VM 重试仅 1 快照、删草稿失败整事务回滚、恢复期间输入新内容与退出取消不丢原稿 |
+| T15–T20、T27（N64/N65/N69/权限） | 已覆盖：空会话任务请求不含 ONLY_B_731 与后续附件、检查点 A/C 在可见/非可见历史均入请求且 B 不入、C 缺失拦截执行、复制期切换权限冻结 PAUSED、等待期切换激活服务商时快照任务经既有 admit 暂停返回 RESULT_UNKNOWN 待重新确认（0 模型运行、新端点 0 TCP 连接、任务保持待确认），非快照任务按绑定服务商路由、等长改内容重传新远程 ID |
+| T21–T26（N66–N68 模型协议） | 已覆盖：Anthropic 参数截断/数组/null/path 数字类型拒绝执行并回错误反馈、合法 {} 与合法 path 正常执行；DeepSeek 仅 [DONE]/仅 usage/纯空白/仅 reasoning 判 EMPTY_RESPONSE 且费用账本保留队列暂停；缺 index 不同 ID 不混合、单调用无 id/index 续片兼容、index 交错多调用分离 |
+| T28–T30（N70 回滚顺序与效率） | 已覆盖：同毫秒 UUID 逆序与系统时钟回拨按 rowid 因果序正确回滚；100 文件 1000 操作全量操作读取次数 == 1（由逐文件 O(F·R log R) 重排降为一次 O(R) 读取加按路径局部读取） |
+
+**N65 变异/空集测试可信度证明（回应外部审查「如何保证测试能发现错误」）**：重写后的 `V87WaveFSeamGuardsTest` 在未改生产代码上实测失败输出为 `expected:<[A.pdf, C.pdf]> but was:<[]>`——即当附件选择实际退化为空集合时断言精确失败，空集相等的 vacuous pass 在数学上不再可能成立。
+**N70 复杂度与实测指标**：原回滚在循环前 1 次加逐文件锁内各 1 次调用全量 `allRunOps(runId)` 并按 `(createdAt, id)` 在 Kotlin 侧 `sortedWith`，共 F+1 次全量拉取与排序，排序复杂度 $O(F \cdot R \log R)$、物化实体行数 $(F+1)R$；修复后全量 `allRunOps` 每轮回滚仅读取一次（计数器 `fullRunOpsFetchCountForTest == 1`），去掉 Kotlin `sortedWith` 改由 SQL `ORDER BY rowid ASC`（隐式 rowid 单调递增与写入因果序一致，不占实体列、不改 Room schema），逐文件在锁内改调 `getAllForPath` 只返回该路径 $r_i$ 行做局部过滤 $O(r_i)$（物化行数 $R+\sum r_i \le 2R$、0 次 Kotlin 全表排序）。精确上界：局部过滤合计 $O(R)$；前置 `anyCommittedEvidence` 预扫（典型短路 $O(R)$）与仅有 `runId` 单列索引下逐文件 SQL 按路径过滤的索引行访问最坏均为 $O(F \cdot R)$，故整体最坏 $O(F \cdot R)$，消去了 $\log R$ 排序因子，并消除随机 UUID 字典序乱序与时间戳回拨误判。 实测指标：{"fullRunOpsQueries": 1, "newFullRollbackMs": 862.819, "oldPatternInMemSortLoopMs": 206.057, "files": 100}。
+
+- **第五轮最终代码干净全量结果**：本轮全部 **100/100** 个测试类在首轮一次通过（首轮失败类数 = 0，通过类内 OK 计数 461 项）。
