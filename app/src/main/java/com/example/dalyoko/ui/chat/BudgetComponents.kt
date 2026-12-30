@@ -12,6 +12,10 @@ import androidx.compose.ui.unit.dp
 import com.example.dalyoko.data.budget.BudgetExceededException
 import com.example.dalyoko.data.budget.CostEstimatePreview
 import com.example.dalyoko.data.budget.LedgerQuery
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.heightIn
 
 @Composable
 fun BudgetSummaryBar(
@@ -76,7 +80,7 @@ fun BudgetChoiceDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isUnboundedAttachment) "严格预算保护：已在上传前暂停" else "预算不足，已暂停本次请求") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(error.message ?: "已达到本地预算上限", style = MaterialTheme.typography.bodyMedium)
                 if (isUnboundedAttachment) {
                     Text(
@@ -91,7 +95,7 @@ fun BudgetChoiceDialog(
                 Text("成果、部分草稿与已写文件均保留；不会自动切换服务商续跑。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (canAdd) {
                     Text("本次追加预算（人民币元）：", style = MaterialTheme.typography.labelMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("0.50", "1.00", "5.00").forEach { v ->
                             FilterChip(amount == v, { amount = v }, { Text("¥$v", style = MaterialTheme.typography.labelSmall) })
                         }

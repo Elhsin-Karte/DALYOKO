@@ -134,7 +134,7 @@ fun RunLedgerSection(container: AppContainer, runId: String) {
             onDismissRequest = { reconcileEntry = null },
             title = { Text("核对尝试 ${target.attemptId.take(8)} 用量") },
             text = {
-                Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()).heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("方式一：按服务商账单分类填写缓存命中、缓存未命中、缓存写入与输出 Token，本地按价格快照分项单价核算；方式二：直接填入账单实际扣款人民币金额（优先采用，保留原预留记录）。重复核对不会重复扣减。", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(value = confirmedAmountYuan, onValueChange = { confirmedAmountYuan = it }, label = { Text("账单实际扣款 ¥（可选，填写后优先采用）") }, singleLine = true, isError = amountInputInvalid)
                     OutlinedTextField(value = hitTokens, onValueChange = { hitTokens = it.filter(Char::isDigit) }, label = { Text("缓存命中 Token") }, singleLine = true)

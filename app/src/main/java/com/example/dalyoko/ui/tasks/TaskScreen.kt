@@ -25,6 +25,7 @@ import com.example.dalyoko.ui.chat.DiffLinesCard
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import androidx.compose.runtime.saveable.rememberSaveable
 
 private fun label(status: String) = when (status) {
     RunStatuses.WAITING -> "待确认"
@@ -55,7 +56,7 @@ fun TaskScreen(
     var conflictReview by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
     LaunchedEffect(Unit) { container.recovered.await() }
     var confirm by remember { mutableStateOf<String?>(null) }
-    var filter by remember { mutableStateOf("全部") }
+    var filter by rememberSaveable { mutableStateOf("全部") }
     val active = setOf(RunStatuses.RUNNING, RunStatuses.WAITING)
     val rows = runs.filter { when (filter) {
         "待确认" -> it.status == RunStatuses.WAITING

@@ -111,7 +111,7 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
                     Text(
                         if (passCount == r.results.size) "${r.results.size} 项检查全部通过 ✓" else "${r.results.size} 项中 $passCount 项正常，${r.results.size - passCount} 项需关注",
                         fontWeight = FontWeight.Bold,
-                        color = if (passCount == r.results.size) Color(0xFF1B7A3D) else Color(0xFFB26A00),
+                        color = if (passCount == r.results.size) com.example.dalyoko.ui.statusSuccessColor() else com.example.dalyoko.ui.statusWarningColor(),
                     )
                     Text(
                         "一致性读事务完成 · 自检时活跃任务 ${r.activeTasksDuringAudit} · 耗时 ${r.finishedAt - r.startedAt} ms",
@@ -120,8 +120,8 @@ fun DataIntegrityAuditDialog(container: AppContainer, onClose: () -> Unit) {
                     )
                     r.results.forEach { item ->
                         val color = when (item.severity) {
-                            AuditSeverities.PASS -> Color(0xFF1B7A3D)
-                            AuditSeverities.WARN -> Color(0xFFB26A00)
+                            AuditSeverities.PASS -> com.example.dalyoko.ui.statusSuccessColor()
+                            AuditSeverities.WARN -> com.example.dalyoko.ui.statusWarningColor()
                             else -> MaterialTheme.colorScheme.error
                         }
                         Surface(

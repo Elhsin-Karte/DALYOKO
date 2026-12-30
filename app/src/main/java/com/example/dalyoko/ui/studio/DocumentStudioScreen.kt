@@ -51,6 +51,7 @@ import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.material3.AlertDialog
 
 val LocalOpenInStudio = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
@@ -108,12 +109,15 @@ fun DocumentStudioScreen(
 
     var isPdfMode by remember { mutableStateOf(false) }
     var previewMode by remember { mutableStateOf(false) }
-    var title by remember { mutableStateOf("未命名文档") }
+    var title by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("未命名文档") }
     var sourceLabel by remember { mutableStateOf("新建文档") }
-    var content by remember { mutableStateOf(TextFieldValue("", TextRange(0))) }
+    val savedContentText = androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    var content by remember { mutableStateOf(TextFieldValue(savedContentText.value, TextRange(savedContentText.value.length))) }
+    LaunchedEffect(content.text) { savedContentText.value = content.text }
     var templateDocx by remember { mutableStateOf<ByteArray?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var modified by remember { mutableStateOf(false) }
+    var modified by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var loadedInitialPath by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
 
     val undoStack = remember { ArrayDeque<TextFieldValue>() }
     val redoStack = remember { ArrayDeque<TextFieldValue>() }
@@ -208,6 +212,7 @@ fun DocumentStudioScreen(
 
     LaunchedEffect(initialWorkspacePath) {
         if (initialWorkspacePath.isNullOrBlank()) return@LaunchedEffect
+        if (loadedInitialPath == initialWorkspacePath) return@LaunchedEffect
         busy = true
         try {
             withContext(Dispatchers.IO) {
@@ -219,14 +224,41 @@ fun DocumentStudioScreen(
                 val name = rel.substringAfterLast('/')
                 withContext(Dispatchers.Main) {
                     runCatching { loadBytesIntoStudio(bytes, name, (if (fromDemo) "演示工作区：" else "工作区：") + rel) }
+                        .onSuccess { loadedInitialPath = initialWorkspacePath }
                         .onFailure { toast(context, it.message ?: "打开失败") }
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             toast(context, e.message ?: "打开工作区文件失败")
         } finally {
             busy = false
         }
+    }
+
+    var pendingDiscardAction by remember { mutableStateOf<String?>(null) }
+    androidx.activity.compose.BackHandler(enabled = modified) { pendingDiscardAction = "back" }
+    pendingDiscardAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingDiscardAction = null },
+            title = { Text("放弃未保存的修改？") },
+            text = { Text("当前文档有尚未导出或存到工作区的修改，放弃后将无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val act = action
+                    pendingDiscardAction = null
+                    modified = false
+                    if (act == "new") {
+                        loadMarkdownText("", "未命名文档", "新建文档", null)
+                        modified = false
+                    } else {
+                        onBack()
+                    }
+                }) { Text("放弃修改") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDiscardAction = null }) { Text("继续编辑") } },
+        )
     }
 
     val openFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -397,7 +429,7 @@ fun DocumentStudioScreen(
             TopAppBar(
                 title = { Text(if (isPdfMode) "文档工坊 · PDF 页面编辑" else "文档工坊（MD / Word / PDF）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
+                    IconButton(onClick = { if (modified) pendingDiscardAction = "back" else onBack }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
                 },
                 actions = {
                     IconButton(onClick = { openFileLauncher.launch(arrayOf("*/*")) }, enabled = !busy) {
@@ -405,8 +437,10 @@ fun DocumentStudioScreen(
                     }
                     TextButton(
                         onClick = {
-                            loadMarkdownText("", "未命名文档", "新建文档", null)
-                            modified = false
+                            if (modified) pendingDiscardAction = "new" else {
+                                loadMarkdownText("", "未命名文档", "新建文档", null)
+                                modified = false
+                            }
                         },
                         enabled = !busy,
                     ) { Text("新建") }

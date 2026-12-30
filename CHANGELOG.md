@@ -1,5 +1,11 @@
 # 更新记录（CHANGELOG）
 
+## 8.6.2 阶段 B 深度遍历修复（Wave 1 / Wave 2）
+
+- **后端与数据安全（Wave 1）**：修复预算 maxTokens 溢出、递归列目录单目录 200 项截断、主线程删除会话暂存附件清理被 Room 线程断言吞掉、删除会话后草稿行复活、`b64blob:` 正文被跨表 BLOB 列名碰撞误解码、合并/独立副本恢复 pins/refs/trial resultMessageId/sourceConversationId 重映射遗漏、备份导出与目标写入内层 CancellationException 被吞、回读失败保留副本落盘与文案一致、DeepSeek 导入预算退款/哈希防碰撞/原子写入/片段父节点裁切、`sendSnapshotNow` 误停健康运行、`stopTask` 启动窗口漏取消 Job、旧 run 完成覆盖新 run `running`、`permission_mode` 白名单恢复域值校验与 `policyMigratedKey` 同步。TDD 先 RED（新设备类 10/10 失败 + 并发用例独立断言 RED + JVM 溢出/截断 RED）后 GREEN。
+- **界面与交互体验（Wave 2）**：修复 RunLedger/SendReview/BudgetChoice 弹窗滚动修饰符顺序与大字号裁切、记忆中心与上下文面板原文预览关闭后无法二次打开、分支对比左侧选择被 token 更新/恢复重置、重命名/筛选/文件目录/账本输入旋转丢失、文档工坊未保存正文恢复与“新建”覆盖确认及取消异常透传、预算账本输入被外部流覆盖、深色主题成功/警告文字对比度达 WCAG AA（≥4.5）、文本链接触控高度提升至 ≥48dp、卡片操作行横向溢出可滚动、API Key 删除 busy 状态 try/finally 保护等。TDD 先 RED（11/11 Compose UI 测试在旧代码失败）后 GREEN（11/11 + 37 项既有 UI 回归通过）。
+
+
 按 Git 提交记录整理的真实版本变更（`versionName` 自本轮起与源码里程碑对齐，`versionCode` 每次递增）。数据库始终保持 **Room v11 非破坏迁移**（v1–v10 → v11），日常与 V8.4–V8.6.2 加固均**零新增第三方 Gradle 依赖**。
 
 ## 8.6.2（versionCode 80620）— 审查复测修复：完整迁移严格校验、部分成功重试与边界算法

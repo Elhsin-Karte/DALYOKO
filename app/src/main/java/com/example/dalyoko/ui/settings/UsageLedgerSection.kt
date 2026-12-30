@@ -78,18 +78,27 @@ fun UsageLedgerSection(container: AppContainer) {
     val profiles by settings.providerProfiles.collectAsStateWithLifecycle(initialValue = listOf(com.example.dalyoko.data.BUILT_IN_DEEPSEEK_PROFILE))
     val entries by container.database.budgetDao().observeAll().collectAsStateWithLifecycle(initialValue = emptyList())
 
-    var dailyText by remember(dailyMicros) { mutableStateOf(PriceCalculator.formatYuan(dailyMicros, 2)) }
-    var taskText by remember(taskMicros) { mutableStateOf(PriceCalculator.formatYuan(taskMicros, 2)) }
-    var reqText by remember(maxRequests) { mutableStateOf(maxRequests.toString()) }
-    var rateText by remember(usdRate) { mutableStateOf(usdRate) }
+    var dailyDirty by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var taskDirty by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var reqDirty by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var rateDirty by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var dailyText by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(PriceCalculator.formatYuan(dailyMicros, 2)) }
+    var taskText by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(PriceCalculator.formatYuan(taskMicros, 2)) }
+    var reqText by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(maxRequests.toString()) }
+    var rateText by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(usdRate) }
+    LaunchedEffect(dailyMicros) { if (!dailyDirty) dailyText = PriceCalculator.formatYuan(dailyMicros, 2) }
+    LaunchedEffect(taskMicros) { if (!taskDirty) taskText = PriceCalculator.formatYuan(taskMicros, 2) }
+    LaunchedEffect(maxRequests) { if (!reqDirty) reqText = maxRequests.toString() }
+    LaunchedEffect(usdRate) { if (!rateDirty) rateText = usdRate }
     var groupBy by remember { mutableStateOf(LedgerGroupBy.DAY) }
     var addRuleOpen by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         if (uri != null) {
-            val csv = UsageCsvExporter.export(entries)
+            val entriesSnapshot = entries
             scope.launch(Dispatchers.IO) {
                 val ok = runCatching {
+                    val csv = UsageCsvExporter.export(entriesSnapshot)
                     context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(csv.toByteArray(Charsets.UTF_8)) } ?: error("open failed")
                     true
                 }.getOrDefault(false)
@@ -106,9 +115,9 @@ fun UsageLedgerSection(container: AppContainer) {
             "客户端预算在每次真实 HTTP 发出前原子预留；最终扣费以服务商账单为准。子代理与自动预热默认关闭，开启「自动改工作区文件」不会附带消费授权。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedTextField(value = dailyText, onValueChange = { dailyText = it }, label = { Text("每日预算上限（元）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = taskText, onValueChange = { taskText = it }, label = { Text("单任务默认预算（元）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = reqText, onValueChange = { reqText = it.filter(Char::isDigit) }, label = { Text("单任务最大请求次数") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = dailyText, onValueChange = { dailyText = it; dailyDirty = true }, label = { Text("每日预算上限（元）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = taskText, onValueChange = { taskText = it; taskDirty = true }, label = { Text("单任务默认预算（元）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = reqText, onValueChange = { reqText = it.filter(Char::isDigit); reqDirty = true }, label = { Text("单任务最大请求次数") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Button(onClick = {
             scope.launch(Dispatchers.IO) {
                 try {
@@ -119,7 +128,9 @@ fun UsageLedgerSection(container: AppContainer) {
                     settings.setDailyBudgetMicros(d)
                     settings.setTaskBudgetMicros(t)
                     settings.setTaskMaxRequests(r)
-                    withContext(Dispatchers.Main) { Toast.makeText(context, "预算参数已保存", Toast.LENGTH_SHORT).show() }
+                    withContext(Dispatchers.Main) { dailyDirty = false; taskDirty = false; reqDirty = false; Toast.makeText(context, "预算参数已保存", Toast.LENGTH_SHORT).show() }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) { Toast.makeText(context, "保存失败：${e.message ?: "格式错误"}", Toast.LENGTH_LONG).show() }
                 }
@@ -142,12 +153,14 @@ fun UsageLedgerSection(container: AppContainer) {
         }
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(value = rateText, onValueChange = { rateText = it }, label = { Text("USD→CNY 参考汇率") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = rateText, onValueChange = { rateText = it; rateDirty = true }, label = { Text("USD→CNY 参考汇率") }, singleLine = true, modifier = Modifier.weight(1f))
             Button(onClick = {
                 scope.launch(Dispatchers.IO) {
                     try {
                         settings.setUsdToCnyRate(rateText.trim())
-                        withContext(Dispatchers.Main) { Toast.makeText(context, "参考汇率已保存", Toast.LENGTH_SHORT).show() }
+                        withContext(Dispatchers.Main) { rateDirty = false; Toast.makeText(context, "参考汇率已保存", Toast.LENGTH_SHORT).show() }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { Toast.makeText(context, e.message ?: "汇率无效", Toast.LENGTH_SHORT).show() }
                     }

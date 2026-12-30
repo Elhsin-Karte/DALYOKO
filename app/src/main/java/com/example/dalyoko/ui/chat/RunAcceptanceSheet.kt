@@ -162,8 +162,8 @@ fun RunAcceptanceSheet(
                 }
             } else {
                 val labelColor = when (curSpec.status) {
-                    RunAcceptanceStatuses.VERIFIED_ALL -> Color(0xFF1B7A3D)
-                    RunAcceptanceStatuses.PARTIAL, RunAcceptanceStatuses.PENDING_USER_CONFIRM -> Color(0xFFB26A00)
+                    RunAcceptanceStatuses.VERIFIED_ALL -> com.example.dalyoko.ui.statusSuccessColor()
+                    RunAcceptanceStatuses.PARTIAL, RunAcceptanceStatuses.PENDING_USER_CONFIRM -> com.example.dalyoko.ui.statusWarningColor()
                     else -> MaterialTheme.colorScheme.error
                 }
                 Text(curSpec.statusLabel, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = labelColor)
@@ -181,7 +181,7 @@ fun RunAcceptanceSheet(
                                 Text(
                                     itemStatusText(item),
                                     fontWeight = FontWeight.Bold,
-                                    color = if (item.status == RunArtifactStatuses.DELIVERED) Color(0xFF1B7A3D) else MaterialTheme.colorScheme.error,
+                                    color = if (item.status == RunArtifactStatuses.DELIVERED) com.example.dalyoko.ui.statusSuccessColor() else MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }

@@ -23,11 +23,12 @@ class ApiKeyStore(context: Context) {
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(profileId))
         val ciphertext = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
 
-        prefs.edit()
+        val okCommit = prefs.edit()
             .putString(ciphertextKey(profileId), Base64.encodeToString(ciphertext, Base64.NO_WRAP))
             .putString(ivKey(profileId), Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putLong(versionKey(profileId), prefs.getLong(versionKey(profileId), 0L) + 1L)
             .commit()
+        check(okCommit) { "API key 凭据写入磁盘失败" }
     }
 
     fun credentialVersion(profileId: String = DEFAULT_PROFILE_ID): String =
@@ -49,17 +50,18 @@ class ApiKeyStore(context: Context) {
                 Charsets.UTF_8,
             )
         }.onFailure {
-            clear(profileId)
+            runCatching { clear(profileId) }
         }.getOrNull()
     }
 
     fun clear(profileId: String = DEFAULT_PROFILE_ID) {
         validatedId(profileId)
-        prefs.edit()
+        val okCommit = prefs.edit()
             .remove(ciphertextKey(profileId))
             .remove(ivKey(profileId))
             .putLong(versionKey(profileId), prefs.getLong(versionKey(profileId), 0L) + 1L)
             .commit()
+        check(okCommit) { "删除 API key 写入磁盘失败" }
     }
 
     private fun versionKey(profileId: String): String = "provider_credential_version_${validatedId(profileId)}"

@@ -70,6 +70,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.saveable.rememberSaveable
 
 const val FILES_ROUTE = "files"
 
@@ -91,7 +92,7 @@ fun FilesScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var currentDir by remember { mutableStateOf(".") }
+    var currentDir by rememberSaveable { mutableStateOf(".") }
     var entries by remember { mutableStateOf<List<WorkspaceEntry>>(emptyList()) }
     var listingTruncated by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
@@ -106,7 +107,7 @@ fun FilesScreen(
     var previewError by remember { mutableStateOf<String?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
 
-    var pendingExportPath by remember { mutableStateOf<String?>(null) }
+    var pendingExportPath by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun showMessage(message: String) {
         scope.launch { snackbarHostState.showSnackbar(message) }

@@ -51,6 +51,7 @@ import java.util.Date
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.saveable.rememberSaveable
 
 /**
  * C10 persistent task management center: all tasks across conversations, filterable by conversation and state,
@@ -71,10 +72,10 @@ fun PersistentTasksCenterScreen(
     val convTitles = remember(sessions) { sessions.associate { it.id to it.title } }
     val scope = rememberCoroutineScope()
 
-    var query by remember { mutableStateOf("") }
-    var convFilter by remember { mutableStateOf<String?>(initialConversationId) }
-    var stateFilter by remember { mutableStateOf<String?>(null) }
-    var sortMode by remember { mutableStateOf(0) } // 0: updated DESC, 1: created ASC, 2: created DESC
+    var query by rememberSaveable { mutableStateOf("") }
+    var convFilter by rememberSaveable(initialConversationId) { mutableStateOf<String?>(initialConversationId) }
+    var stateFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var sortMode by rememberSaveable { mutableStateOf(0) } // 0: updated DESC, 1: created ASC, 2: created DESC
     var convMenuOpen by remember { mutableStateOf(false) }
 
     val filterStates = listOf(ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET, ScheduleStates.RUNNING, ScheduleStates.RESULT_REVIEW, ScheduleStates.INTERRUPTED, ScheduleStates.COMPLETED)
@@ -214,7 +215,7 @@ private fun PersistentTaskCenterItem(
             Text("模型 ${task.model} · 服务商 ${task.providerProfileId} · 权限 ${task.permissionMode}", style = MaterialTheme.typography.labelSmall)
             task.reason?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (confirmable) {
                     TextButton(onClick = { scope.launch(Dispatchers.IO) { container.persistentTaskScheduler.confirmAndRun(task.id) } }, contentPadding = PaddingValues(horizontal = 4.dp)) {
                         Text(if (task.state == ScheduleStates.RESULT_REVIEW) "已核对重试" else "确认执行", style = MaterialTheme.typography.labelSmall)
@@ -231,7 +232,7 @@ private fun PersistentTaskCenterItem(
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onOpenConversation, contentPadding = PaddingValues(horizontal = 4.dp)) {
                     Text("打开会话", style = MaterialTheme.typography.labelSmall)
                 }

@@ -67,6 +67,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import androidx.compose.material3.minimumInteractiveComponentSize
 
 private val fragmentsParser = Json { ignoreUnknownKeys = true }
 
@@ -269,7 +270,7 @@ private fun FragmentUrl(url: String) {
         color = MaterialTheme.colorScheme.primary,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.clickable {
+        modifier = Modifier.minimumInteractiveComponentSize().clickable {
             // Opening arbitrary imported links is user-initiated; a missing browser must not crash.
             runCatching { uriHandler.openUri(url) }
         },

@@ -1398,7 +1398,7 @@ class ChatViewModel(
 
     fun setPinDisabled(pinId: String, disabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { container.settingsStore.setContextPinDisabled(pinId, disabled) }
+            runCatching { container.settingsStore.setContextPinDisabled(pinId, disabled); contextPreviewTick.value += 1 }
         }
     }
 

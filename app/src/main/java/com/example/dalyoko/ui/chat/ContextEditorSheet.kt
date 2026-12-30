@@ -72,17 +72,22 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
     LaunchedEffect(peekRequest) {
         val req = peekRequest ?: return@LaunchedEffect
         peekLoadingId = req.first
-        val ctx = vm.loadSourcePeek(req.first, req.second)
-        peekLoadingId = null
-        if (ctx.isEmpty()) notice = "未找到该原文消息（可能已删除）" else peekState = Triple(req.first, req.second, ctx)
+        try {
+            val ctx = vm.loadSourcePeek(req.first, req.second)
+            if (ctx.isEmpty()) notice = "未找到该原文消息（可能已删除）" else peekState = Triple(req.first, req.second, ctx)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } finally {
+            peekLoadingId = null
+        }
     }
 
     fun openSourcePeek(messageId: String, branchLeafId: String?) {
         peekRequest = messageId to branchLeafId
     }
 
-    LaunchedEffect(draft, previewTick, pins.size, refs.size) {
-        preview = runCatching { vm.computeContextPreview() }.getOrNull()
+    LaunchedEffect(draft, previewTick, pins, refs) {
+        preview = try { vm.computeContextPreview() } catch (ce: kotlinx.coroutines.CancellationException) { throw ce } catch (e: Exception) { null }
     }
 
     val currentLeafId = conversation?.currentLeafId
@@ -306,7 +311,7 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
         val (mid, leafId, ctxMsgs) = state
         val targetMsg = ctxMsgs.firstOrNull { it.id == mid } ?: ctxMsgs.lastOrNull()
         AlertDialog(
-            onDismissRequest = { peekState = null },
+            onDismissRequest = { peekState = null; peekRequest = null },
             title = { Text("查看原文（只读，不改变续聊位置）", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -328,7 +333,7 @@ fun ContextEditorSheet(vm: ChatViewModel, onClose: () -> Unit) {
                     onClose()
                 }) { Text("从这里继续") }
             },
-            dismissButton = { TextButton(onClick = { peekState = null }) { Text("关闭（不改位置）") } },
+            dismissButton = { TextButton(onClick = { peekState = null; peekRequest = null }) { Text("关闭（不改位置）") } },
         )
     }
 }
@@ -361,7 +366,7 @@ fun PersistentScheduleCard(
                         Text("[${ScheduleStates.label(t.state)}] ${t.title}", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     t.reason?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (t.state in setOf(ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET, ScheduleStates.INTERRUPTED, ScheduleStates.RESULT_REVIEW)) {
                             TextButton(onClick = { onConfirm(t.id) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
                                 Text(if (t.state == ScheduleStates.RESULT_REVIEW) "已核对重试" else "确认执行", style = MaterialTheme.typography.labelSmall)

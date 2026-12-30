@@ -63,8 +63,13 @@ fun BranchCompareSheet(
     val defaultRight = leafSummaries.firstOrNull { it.leafId != defaultLeft }?.leafId
         ?: defaultLeft
 
-    var leftLeafId by remember(leafSummaries, currentLeafId) { mutableStateOf(defaultLeft) }
-    var rightLeafId by remember(leafSummaries, currentLeafId) { mutableStateOf(defaultRight) }
+    var leftLeafId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(defaultLeft) }
+    var rightLeafId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(defaultRight) }
+    val leafIdsKey = leafSummaries.map { it.leafId }
+    androidx.compose.runtime.LaunchedEffect(leafIdsKey) {
+        if (leftLeafId == null || !leafIdsKey.contains(leftLeafId)) leftLeafId = defaultLeft
+        if (rightLeafId == null || !leafIdsKey.contains(rightLeafId)) rightLeafId = if (leafIdsKey.contains(defaultRight)) defaultRight else leftLeafId
+    }
     var leftMenuOpen by remember { mutableStateOf(false) }
     var rightMenuOpen by remember { mutableStateOf(false) }
 
@@ -190,7 +195,7 @@ fun BranchCompareSheet(
                 Text(
                     "+ 仅右分支",
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF2E7D32),
+                    color = com.example.dalyoko.ui.statusSuccessColor(),
                 )
                 Text(
                     "  共同行",

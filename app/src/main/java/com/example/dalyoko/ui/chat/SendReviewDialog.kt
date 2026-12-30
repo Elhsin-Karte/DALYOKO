@@ -33,7 +33,7 @@ fun SendReviewDialog(
         title = { Text("发送前复核（高风险项需确认）") },
         text = {
             Column(
-                Modifier.verticalScroll(rememberScrollState()).heightIn(max = 440.dp),
+                Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text("触发复核原因：", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)

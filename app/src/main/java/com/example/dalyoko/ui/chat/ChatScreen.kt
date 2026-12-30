@@ -87,18 +87,27 @@ fun ChatScreen(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.pick(it) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var exportMarkdown by remember { mutableStateOf("") }
+    var exportAllFlag by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+    val latestExportAll by androidx.compose.runtime.rememberUpdatedState(all)
+    val latestExportChat by androidx.compose.runtime.rememberUpdatedState(chat)
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         if (uri != null) {
-            val content = exportMarkdown
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching {
+                val ok = try {
+                    val content = withContext(Dispatchers.Default) {
+                        if (exportAllFlag) ConversationExporter.exportAllBranches(latestExportChat, latestExportAll)
+                        else ConversationExporter.exportBranch(latestExportChat, latestExportAll, latestExportChat?.currentLeafId)
+                    }
+                    withContext(Dispatchers.IO) {
                         container.context.contentResolver.openOutputStream(uri, "wt")?.use { stream ->
                             stream.write(content.toByteArray(Charsets.UTF_8))
                         } ?: error("无法写入文件")
-                        true
-                    }.getOrDefault(false)
+                    }
+                    true
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    false
                 }
                 Toast.makeText(context, if (ok) "Markdown 已保存" else "导出失败，请重试", Toast.LENGTH_SHORT).show()
             }
@@ -106,19 +115,16 @@ fun ChatScreen(
     }
     fun startExport(allBranches: Boolean) {
         val snapshot = chat
-        exportMarkdown = if (allBranches) {
-            ConversationExporter.exportAllBranches(snapshot, all)
-        } else {
-            ConversationExporter.exportBranch(snapshot, all, snapshot?.currentLeafId)
-        }
+        exportAllFlag = allBranches
         val safeTitle = (snapshot?.title ?: "conversation").replace(Regex("[\\\\/:*?\"<>|\\s]+"), "-").take(28)
         val suffix = if (allBranches) "-全部分支" else "-当前分支"
         exporter.launch("dalyoko-$safeTitle$suffix.md")
     }
-    var sheet by remember { mutableStateOf("") }
+    var sheet by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     var showContinueConfirm by remember { mutableStateOf(false) }
-    var edit by remember { mutableStateOf<MessageEntity?>(null) }
-    var value by remember { mutableStateOf("") }
+    var editId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val edit = editId?.let { eid -> all.firstOrNull { m -> m.id == eid } }
+    var value by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     val branches = remember(all) { val parents = all.mapNotNull { it.parentId }.toSet(); all.count { it.id !in parents && it.status != "STREAMING" } }
     LifecycleResumeEffect(vm) { vm.refreshKey(); vm.refreshSkills(); onPauseOrDispose { } }
     LaunchedEffect(draft.startsWith("/")) { if (draft.startsWith("/")) vm.refreshSkills() }
@@ -281,7 +287,7 @@ fun ChatScreen(
                     }
                 } else Timeline(messages, all, attachments, approvals, running, task?.streamingContent.orEmpty(),
                     task?.streamingReasoning.orEmpty(), onSelect = vm::select,
-                    onEdit = { edit = it; value = it.content; sheet = "edit" }, onRetry = { vm.prepare(retry = it) },
+                    onEdit = { editId = it.id; value = it.content; sheet = "edit" }, onRetry = { vm.prepare(retry = it) },
                     onContinue = { vm.select(it.id); focus.requestFocus() })
             }
             val latestRun by vm.latestRun.collectAsStateWithLifecycle()
@@ -525,7 +531,7 @@ fun ChatScreen(
                     Text(
                         "成果验收：${vs.statusLabel} · 未交付 ${vs.expectedCount - vs.deliveredCount} 项（点击查看原因与补缺）",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (vs.status == RunAcceptanceStatuses.VERIFIED_ALL) androidx.compose.ui.graphics.Color(0xFF1B7A3D) else MaterialTheme.colorScheme.primary,
+                        color = if (vs.status == RunAcceptanceStatuses.VERIFIED_ALL) com.example.dalyoko.ui.statusSuccessColor() else MaterialTheme.colorScheme.primary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }

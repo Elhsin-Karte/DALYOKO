@@ -56,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import androidx.compose.material3.minimumInteractiveComponentSize
 
 data class WorkspaceFileLocation(
     val demo: Boolean,
@@ -234,7 +235,7 @@ private fun LinkText(text: String, style: TextStyle = MaterialTheme.typography.l
         color = MaterialTheme.colorScheme.primary,
         textDecoration = TextDecoration.Underline,
         fontWeight = FontWeight.Medium,
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier.heightIn(min = 48.dp).clickable(onClick = onClick),
     )
 }
 
@@ -313,7 +314,7 @@ fun WorkspaceOpenWithDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.primary,
                     textDecoration = TextDecoration.Underline,
-                    modifier = Modifier.clickable { loadPreview = !loadPreview },
+                    modifier = Modifier.heightIn(min = 48.dp).clickable { loadPreview = !loadPreview },
                 )
                 if (loadPreview) {
                     when {
@@ -369,7 +370,7 @@ fun WorkspaceFileLinkCard(
     }
     val rel = location?.relativePath ?: relativePath
     val fullPath = location?.fullPath ?: relativePath
-    val exists = runCatching { File(fullPath).isFile }.getOrDefault(false)
+    val exists = remember(fullPath) { runCatching { File(fullPath).isFile }.getOrDefault(false) }
     val scope = rememberCoroutineScope()
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(mimeTypeForFile(File(rel))),

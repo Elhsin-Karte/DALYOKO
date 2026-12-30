@@ -70,16 +70,29 @@ fun MemoryCenterDialog(vm: ChatViewModel, onClose: () -> Unit) {
         refs.count { r -> r.kind == ContextReferenceKinds.MESSAGE && all.any { it.id == r.targetId } }
     }
 
-    LaunchedEffect(pins.size, disabledIds, path.size) {
-        previewInfo = runCatching { vm.computeContextPreview() }.getOrNull()
+    val vmPreviewTick by vm.contextPreviewTick.collectAsState()
+    LaunchedEffect(pins, disabledIds, path, vmPreviewTick) {
+        previewInfo = try {
+            vm.computeContextPreview()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            null
+        }
     }
 
     LaunchedEffect(previewTick) {
         if (previewTick == 0) return@LaunchedEffect
         previewLoading = true
-        val result = runCatching { vm.buildCurrentRequestProjectionForMemory() }
-        previewLoading = false
-        result.onSuccess { previewMessages = it }.onFailure { notice = "生成发送投影失败：${it.message ?: "未知错误"}" }
+        try {
+            previewMessages = vm.buildCurrentRequestProjectionForMemory()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            notice = "生成发送投影失败：${e.message ?: "未知错误"}"
+        } finally {
+            previewLoading = false
+        }
     }
 
     LaunchedEffect(peekRequest) {
@@ -198,7 +211,7 @@ fun MemoryCenterDialog(vm: ChatViewModel, onClose: () -> Unit) {
 
     peekResult?.let { (mid, list) ->
         AlertDialog(
-            onDismissRequest = { peekResult = null },
+            onDismissRequest = { peekResult = null; peekRequest = null },
             title = { Text("查看原文（只读，不改续聊位置）", style = MaterialTheme.typography.titleSmall) },
             text = {
                 Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -208,7 +221,7 @@ fun MemoryCenterDialog(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { peekResult = null }) { Text("关闭原文预览") } },
+            confirmButton = { TextButton(onClick = { peekResult = null; peekRequest = null }) { Text("关闭原文预览") } },
         )
     }
 }

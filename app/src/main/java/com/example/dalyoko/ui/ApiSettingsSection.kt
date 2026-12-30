@@ -222,15 +222,23 @@ fun ApiSettingsSection(
             if (hasSavedKey) {
                 TextButton(
                     onClick = {
+                        if (busy) return@TextButton
+                        busy = true
                         scope.launch {
-                            busy = true
-                            withContext(Dispatchers.IO) { container.apiKeyStore.clear(profile.id) }
-                            hasSavedKey = false
-                            keyInput = ""
-                            models = emptyList()
-                            chatOutput = null
-                            status = "已删除当前服务商保存的 API key"
-                            busy = false
+                            try {
+                                withContext(Dispatchers.IO) { container.apiKeyStore.clear(profile.id) }
+                                hasSavedKey = false
+                                keyInput = ""
+                                models = emptyList()
+                                chatOutput = null
+                                status = "已删除当前服务商保存的 API key"
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                status = "删除 key 失败：${e.message ?: "存储写入异常"}"
+                            } finally {
+                                busy = false
+                            }
                         }
                     },
                     enabled = !busy,
