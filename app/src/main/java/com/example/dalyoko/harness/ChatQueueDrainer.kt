@@ -1,12 +1,14 @@
 package com.example.dalyoko.harness
 
 import com.example.dalyoko.AppContainer
+import com.example.dalyoko.data.ProviderBaseUrlValidator
 import com.example.dalyoko.data.local.MessageRoles
 import com.example.dalyoko.data.local.QueuedSendEntity
 import com.example.dalyoko.data.local.RunStatuses
 import com.example.dalyoko.data.local.SendSnapshotEntity
 import com.example.dalyoko.data.local.decodeToolCalls
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -15,7 +17,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -35,6 +41,24 @@ private val MANUAL_SENDABLE_STATUSES = setOf(
     SendSnapshotStatuses.PREPARED,
 )
 
+data class ManualSnapshotDiffItem(
+    val field: String,
+    val label: String,
+    val before: String,
+    val after: String,
+)
+
+data class ManualSnapshotDiffReview(
+    val reviewId: String,
+    val snapshotId: String,
+    val conversationId: String,
+    val diffs: List<ManualSnapshotDiffItem>,
+    val draftPreview: String,
+    val model: String,
+    val providerLabel: String,
+    val createdAt: Long,
+)
+
 class ChatQueueDrainer(
     private val container: AppContainer,
     private val scope: CoroutineScope,
@@ -45,6 +69,8 @@ class ChatQueueDrainer(
     private val convMutexes = ConcurrentHashMap<String, Mutex>()
     private val watchers = ConcurrentHashMap<String, Job>()
     private val started = AtomicBoolean(false)
+    private val _pendingManualDiffReview = MutableStateFlow<ManualSnapshotDiffReview?>(null)
+    val pendingManualDiffReview: StateFlow<ManualSnapshotDiffReview?> = _pendingManualDiffReview.asStateFlow()
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -97,87 +123,242 @@ class ChatQueueDrainer(
             }
             if (snap.status != com.example.dalyoko.harness.SendSnapshotStatuses.QUEUED) return false
             if (coordinator.busy(conversationId)) return false
-            return startSnapshotInternal(conversationId, snap, coordinator, manual = false, qRow = qRow)
+            return startAutoSnapshotInternal(conversationId, snap, coordinator, qRow)
         }
     }
 
     /**
-     * Manual "send now" for snapshot ID (C02). Stops current run on conversationId (with exact run handle when known),
-     * waits for idle, then re-validates and starts; queue row stays until commit.
+     * N72/N73 manual send: validate candidate & surface environment diffs BEFORE overwriting snapshot
+     * or stopping any currently running task. Confirmed diffs are executed via confirmManualSnapshotDiffAndSend.
      */
-    suspend fun sendSnapshotNow(snapshotId: String, coordinator: TaskCoordinator): Boolean {
+    suspend fun sendSnapshotNow(snapshotId: String, coordinator: TaskCoordinator): Boolean =
+        sendManualInternal(snapshotId, coordinator, confirmedReviewId = null)
+
+    suspend fun confirmManualSnapshotDiffAndSend(coordinator: TaskCoordinator): Boolean {
+        val review = _pendingManualDiffReview.value ?: return false
+        return sendManualInternal(review.snapshotId, coordinator, confirmedReviewId = review.reviewId)
+    }
+
+    fun cancelManualSnapshotDiff() {
+        _pendingManualDiffReview.value = null
+    }
+
+    private suspend fun sendManualInternal(
+        snapshotId: String,
+        coordinator: TaskCoordinator,
+        confirmedReviewId: String?,
+    ): Boolean {
         val initial = db.sendSnapshotDao().get(snapshotId) ?: return false
         if (initial.status !in MANUAL_SENDABLE_STATUSES) return false
         val conversationId = initial.conversationId
-        if (coordinator.busy(conversationId)) {
-            val runId = coordinator.tasks.value[conversationId]?.runId
-            if (runId != null) coordinator.stopIfCurrent(conversationId, runId) else coordinator.stop(conversationId)
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (coordinator.busy(conversationId) && System.currentTimeMillis() < deadline) delay(50)
-        }
         val mutex = convMutexes.getOrPut(conversationId) { Mutex() }
         return mutex.withLock {
             withContext(Dispatchers.IO) {
                 val snap = db.sendSnapshotDao().get(snapshotId) ?: return@withContext false
                 if (snap.status !in MANUAL_SENDABLE_STATUSES) return@withContext false
-                if (coordinator.busy(conversationId)) return@withContext false
+
+                val hardError = manualHardPrecheckError(snap)
+                if (hardError != null) {
+                    snapshotManager.markPaused(snap.id, hardError)
+                    return@withContext false
+                }
+
+                val currentDiffs = computeManualEnvironmentDiffs(snap)
+                if (confirmedReviewId == null) {
+                    if (currentDiffs.isNotEmpty()) {
+                        _pendingManualDiffReview.value = ManualSnapshotDiffReview(
+                            reviewId = UUID.randomUUID().toString(),
+                            snapshotId = snap.id,
+                            conversationId = conversationId,
+                            diffs = currentDiffs,
+                            draftPreview = snap.draftText.take(80),
+                            model = snap.model,
+                            providerLabel = snap.providerLabel,
+                            createdAt = System.currentTimeMillis(),
+                        )
+                        return@withContext false
+                    }
+                } else {
+                    val review = _pendingManualDiffReview.value
+                    if (review == null || review.reviewId != confirmedReviewId || review.snapshotId != snap.id) {
+                        return@withContext false
+                    }
+                    val sameDiffs = review.diffs.map { it.field to it.after }.toSet() == currentDiffs.map { it.field to it.after }.toSet()
+                    if (!sameDiffs) {
+                        _pendingManualDiffReview.value = review.copy(
+                            reviewId = UUID.randomUUID().toString(),
+                            diffs = currentDiffs,
+                            createdAt = System.currentTimeMillis(),
+                        )
+                        return@withContext false
+                    }
+                    _pendingManualDiffReview.value = null
+                }
+
                 val qRow = db.queuedSendDao().getBySnapshot(snapshotId)
-                startSnapshotInternal(conversationId, snap, coordinator, manual = true, qRow = qRow)
+                val basePlan = snapshotManager.buildPlanForSnapshot(snap)
+                snapshotManager.updateFromPlan(snap.id, basePlan.copy(sendSnapshotId = snap.id), clearPreviousRun = true)
+                val admit = snapshotManager.admitForManualQueue(snap.id)
+                if (!admit.ok) return@withContext false
+
+                if (coordinator.busy(conversationId)) {
+                    val runId = coordinator.tasks.value[conversationId]?.runId
+                    if (runId != null) coordinator.stopIfCurrent(conversationId, runId) else coordinator.stop(conversationId)
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (coordinator.busy(conversationId) && System.currentTimeMillis() < deadline) delay(50)
+                }
+                if (coordinator.busy(conversationId)) {
+                    snapshotManager.markPaused(snap.id, "当前运行任务未能停止，已保留队列项未发送")
+                    return@withContext false
+                }
+                val freshSnap = db.sendSnapshotDao().get(snap.id) ?: return@withContext false
+                if (freshSnap.status != SendSnapshotStatuses.ADMITTED) return@withContext false
+                val execPlan = snapshotManager.buildPlanForSnapshot(freshSnap)
+                val started = coordinator.start(execPlan)
+                if (!started) {
+                    if (qRow != null && db.queuedSendDao().getBySnapshot(snap.id) == null &&
+                        db.sendSnapshotDao().get(snap.id)?.status != SendSnapshotStatuses.CANCELLED
+                    ) {
+                        db.queuedSendDao().insert(qRow)
+                    }
+                    snapshotManager.markPaused(snap.id, "立即发送未能启动（会话忙或内容过长），已保留在队列并暂停")
+                    return@withContext false
+                }
+                val runId = coordinator.tasks.value[conversationId]?.runId ?: return@withContext true
+                watchers.remove(snap.id)?.cancel()
+                watchers[snap.id] = scope.launch {
+                    watchRunUntilSettled(conversationId, runId, snap.id, qRow, execPlan, coordinator)
+                }
+                true
             }
         }
     }
 
-    private suspend fun startSnapshotInternal(
+    private suspend fun manualHardPrecheckError(snap: SendSnapshotEntity): String? {
+        if (container.profileForIdOrNull(snap.providerProfileId) == null) {
+            return "服务商配置已删除或不可用，请重新选择服务商"
+        }
+        val stamps = try {
+            decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)
+        } catch (e: Exception) {
+            return "附件清单数据损坏，已暂停发送以防漏发附件（请重新添加附件后再发送）"
+        }
+        for (stamp in stamps) {
+            val path = stamp.localPath
+            if (path != null) {
+                val f = File(path)
+                if (!f.isFile || f.length() != stamp.sizeBytes) {
+                    return "附件缺失或大小已变化：${stamp.fileName}"
+                }
+            } else if (stamp.remoteFileId == null) {
+                return "附件不可用：${stamp.fileName}"
+            }
+        }
+        return null
+    }
+
+    private suspend fun computeManualEnvironmentDiffs(snap: SendSnapshotEntity): List<ManualSnapshotDiffItem> {
+        val profile = container.profileForIdOrNull(snap.providerProfileId) ?: return emptyList()
+        val out = ArrayList<ManualSnapshotDiffItem>()
+        val nowBase = runCatching { ProviderBaseUrlValidator.normalize(profile.baseUrl) }
+            .getOrElse { profile.baseUrl.trim().trimEnd('/') + "/" }
+        if (nowBase != snap.baseUrl) {
+            out += ManualSnapshotDiffItem("baseUrl", "端点", snap.baseUrl, nowBase)
+        }
+        val demoNow = container.settingsStore.demoModeEnabled.first()
+        if (demoNow != snap.demoMode) {
+            out += ManualSnapshotDiffItem(
+                "demoMode", "环境与费用（演示模式）",
+                if (snap.demoMode) "离线演示（不产生真实 API 费用）" else "真实环境（可能产生实际 API 费用）",
+                if (demoNow) "离线演示（不产生真实 API 费用）" else "真实环境（可能产生实际 API 费用）",
+            )
+        }
+        if (!demoNow) {
+            val credNow = container.apiKeyStore.credentialVersion(snap.providerProfileId)
+            if (credNow != snap.credentialVersion) {
+                out += ManualSnapshotDiffItem("credentialVersion", "凭据版本", snap.credentialVersion, credNow)
+            }
+        }
+        val policy = container.settingsStore.policySnapshot()
+        if (policy.revision != snap.policyRevision) {
+            out += ManualSnapshotDiffItem("policyRevision", "权限版本", snap.policyRevision.toString(), policy.revision.toString())
+        }
+        val budgetNow = container.settingsStore.budgetConfigSnapshot().limits.taskLimitMicros
+        if (budgetNow != snap.budgetLimitMicros) {
+            out += ManualSnapshotDiffItem(
+                "budgetLimitMicros", "单任务预算上限",
+                snap.budgetLimitMicros?.toString() ?: "未设置",
+                budgetNow?.toString() ?: "未设置",
+            )
+        }
+        val stamps = runCatching { decodeAttachmentStampsOrThrow(snap.attachmentManifestJson) }.getOrDefault(emptyList())
+        for (stamp in stamps) {
+            val path = stamp.localPath ?: continue
+            val f = File(path)
+            if (f.isFile && f.length() == stamp.sizeBytes && stamp.sha256 != null) {
+                val currentHash = runCatching { sha256Hex(f) }.getOrNull()
+                if (currentHash == null) {
+                    out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件读取状态", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（读取失败，无法核对内容）")
+                } else if (currentHash != stamp.sha256) {
+                    out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件内容", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（内容已修改）")
+                }
+            }
+        }
+        if (snap.previousRunId == null) {
+            val conv = db.conversationDao().get(snap.conversationId)
+            if (conv != null && conv.currentLeafId != snap.expectedLeaf) {
+                out += ManualSnapshotDiffItem("branch", "分支锚点", snap.expectedLeaf ?: "根节点", conv.currentLeafId ?: "根节点")
+            }
+        }
+        return out
+    }
+
+    private suspend fun startAutoSnapshotInternal(
         conversationId: String,
         snap: SendSnapshotEntity,
         coordinator: TaskCoordinator,
-        manual: Boolean,
         qRow: QueuedSendEntity?,
     ): Boolean {
-        val execPlan: TurnPlan
-        if (manual) {
-            val basePlan = snapshotManager.buildPlanForSnapshot(snap).copy(sendSnapshotId = snap.id)
-            snapshotManager.updateFromPlan(snap.id, basePlan, clearPreviousRun = true)
-            val admit = snapshotManager.admit(snap.id)
-            if (!admit.ok) return false
-            execPlan = snapshotManager.buildPlanForSnapshot(db.sendSnapshotDao().get(snap.id) ?: return false)
-        } else {
-            // C01 chain: A -> B -> C -> D dynamic dependency to last naturally completed run's result leaf.
-            val conv = db.conversationDao().get(conversationId)
-            val lastRun = db.agentRunDao().getLatestForConversation(conversationId)
-            var working = snap
-            if (lastRun != null) {
-                if (lastRun.status != RunStatuses.COMPLETED) {
-                    snapshotManager.markPaused(snap.id, "前一轮未自然完成（${lastRun.status}），队列已暂停")
-                    return false
-                }
-                val lastResultLeaf = computeResultLeaf(conversationId, lastRun.id) ?: conv?.currentLeafId
-                if (lastResultLeaf != null && conv != null && conv.currentLeafId != lastResultLeaf) {
-                    snapshotManager.markPaused(snap.id, "分支锚点已离开前一轮结果节点，队列已暂停")
-                    return false
-                }
-                if (working.previousRunId != lastRun.id || working.expectedLeaf != lastResultLeaf || working.resultLeafId != lastResultLeaf) {
-                    working = working.copy(
-                        previousRunId = lastRun.id, resultLeafId = lastResultLeaf, expectedLeaf = lastResultLeaf,
-                        updatedAt = System.currentTimeMillis(),
-                    )
-                    db.sendSnapshotDao().upsert(working)
-                }
+        // C01 chain: A -> B -> C -> D dynamic dependency to last naturally completed run's result leaf.
+        val conv = db.conversationDao().get(conversationId)
+        val lastRun = db.agentRunDao().getLatestForConversation(conversationId)
+        if (lastRun != null) {
+            if (lastRun.status != RunStatuses.COMPLETED) {
+                snapshotManager.markPaused(snap.id, "前一轮未自然完成（${lastRun.status}），队列已暂停")
+                return false
             }
-            val admit = snapshotManager.admit(working.id)
-            if (!admit.ok) return false
-            execPlan = snapshotManager.buildPlanForSnapshot(db.sendSnapshotDao().get(working.id) ?: return false)
+            val lastResultLeaf = computeResultLeaf(conversationId, lastRun.id) ?: conv?.currentLeafId
+            if (lastResultLeaf != null && conv != null && conv.currentLeafId != lastResultLeaf) {
+                snapshotManager.markPaused(snap.id, "分支锚点已离开前一轮结果节点，队列已暂停")
+                return false
+            }
+            if (snap.previousRunId != lastRun.id || snap.expectedLeaf != lastResultLeaf || snap.resultLeafId != lastResultLeaf) {
+                val updated = db.sendSnapshotDao().updateChainAnchorIfQueued(
+                    snap.id, lastRun.id, lastResultLeaf, lastResultLeaf, System.currentTimeMillis(),
+                )
+                if (updated != 1) return false
+            }
         }
+        val admit = snapshotManager.admitForAutoQueue(snap.id)
+        if (!admit.ok) return false
+        val admittedSnap = db.sendSnapshotDao().get(snap.id) ?: return false
+        if (admittedSnap.status != SendSnapshotStatuses.ADMITTED || db.queuedSendDao().getBySnapshot(snap.id) == null) {
+            return false
+        }
+        if (coordinator.busy(conversationId)) {
+            snapshotManager.markPaused(snap.id, "会话正有任务运行，自动续发已暂停等待确认")
+            return false
+        }
+        val execPlan = snapshotManager.buildPlanForSnapshot(admittedSnap)
 
         val started = coordinator.start(execPlan)
         if (!started) {
-            if (qRow != null && db.queuedSendDao().getBySnapshot(snap.id) == null) {
+            if (qRow != null && db.queuedSendDao().getBySnapshot(snap.id) == null &&
+                db.sendSnapshotDao().get(snap.id)?.status != SendSnapshotStatuses.CANCELLED
+            ) {
                 db.queuedSendDao().insert(qRow)
             }
-            snapshotManager.markPaused(
-                snap.id,
-                if (manual) "立即发送未能启动（会话忙或内容过长），已保留在队列并暂停" else "自动续发冲突或内容过长，已暂停等待手动确认",
-            )
+            snapshotManager.markPaused(snap.id, "自动续发冲突或内容过长，已暂停等待手动确认")
             return false
         }
         val runId = coordinator.tasks.value[conversationId]?.runId ?: return true
@@ -240,10 +421,10 @@ class ChatQueueDrainer(
     private suspend fun pauseQueuedOnly(conversationId: String, reason: String) = withContext(Dispatchers.IO) {
         val rows = db.queuedSendDao().getByConversation(conversationId)
         for (q in rows) {
-            val s = db.sendSnapshotDao().get(q.snapshotId) ?: continue
-            if (s.status == com.example.dalyoko.harness.SendSnapshotStatuses.QUEUED) {
-                db.sendSnapshotDao().updateStatus(s.id, com.example.dalyoko.harness.SendSnapshotStatuses.PAUSED, reason, System.currentTimeMillis())
-            }
+            db.sendSnapshotDao().updateStatusFrom(
+                q.snapshotId, SendSnapshotStatuses.PAUSED, reason, System.currentTimeMillis(),
+                listOf(SendSnapshotStatuses.QUEUED),
+            )
         }
     }
 
@@ -258,12 +439,17 @@ class ChatQueueDrainer(
         Unit
     }
 
-    private suspend fun finalizePreCommitFailure(
+    internal suspend fun finalizePreCommitFailure(
         conversationId: String,
         snapshotId: String,
         qRow: QueuedSendEntity?,
         reason: String,
     ) = withContext(Dispatchers.IO) {
+        val cur = db.sendSnapshotDao().get(snapshotId)
+        if (cur == null || cur.status == SendSnapshotStatuses.CANCELLED) {
+            // N72/T36: user explicitly removed/cancelled the item; never resurrect queue row or PAUSE over CANCELLED.
+            return@withContext Unit
+        }
         if (db.queuedSendDao().getBySnapshot(snapshotId) == null) {
             val pos = qRow?.position ?: ((db.queuedSendDao().maxPosition(conversationId) ?: 0L) + 1L)
             db.queuedSendDao().insert(

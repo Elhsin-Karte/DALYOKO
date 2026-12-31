@@ -1,5 +1,11 @@
 package com.example.dalyoko.harness
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
 /**
  * Lightweight pluggable hooks for AgentEngine (default no-op pass-through).
  * Hooks never bypass ExecutionPolicy, permission checks or ApprovalHandler: beforeTool
@@ -14,6 +20,9 @@ interface AgentHook {
     /** Non-null return value replaces tool output text placed into model context (isError results untouched). */
     suspend fun afterTool(call: ToolCall, spec: ToolSpec, result: String, isError: Boolean, durationMs: Long): String? = null
 
+    /** True only when this hook's replacement actually truncates/spills output (not pure redaction or formatting). */
+    val truncatesToolOutput: Boolean get() = false
+
     suspend fun onStop(stopReason: AgentStopReason, steps: List<AgentStep>) {}
 }
 
@@ -26,10 +35,25 @@ class ToolOutputSpillHook(
     private val inlineBudgetChars: Int = 8_000,
     private val writeSpill: suspend (suggestedName: String, content: String) -> String,
 ) : AgentHook {
+    private val spillSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val instanceTag = java.util.UUID.randomUUID().toString().replace("-", "").take(6)
+
+    override val truncatesToolOutput: Boolean get() = true
+
+    private fun safeToken(raw: String, maxLen: Int, fallback: String): String =
+        raw.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(maxLen).ifBlank { fallback }
+
+    private fun shortHash(raw: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(4).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
     override suspend fun afterTool(call: ToolCall, spec: ToolSpec, result: String, isError: Boolean, durationMs: Long): String? {
         if (isError || result.length <= thresholdChars) return null
-        val safeId = call.id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(32).ifBlank { "call" }
-        val path = writeSpill("tool-out-${spec.name}-$safeId.txt", result)
+        val safeId = safeToken(call.id, 24, "call")
+        val safeName = safeToken(spec.name, 32, "tool")
+        val uniq = "${shortHash(call.id)}$instanceTag-${spillSeq.incrementAndGet().toString(36)}"
+        val path = writeSpill("tool-out-$safeName-$safeId-$uniq.txt", result)
         val headChars = (inlineBudgetChars * 2) / 3
         val tailChars = inlineBudgetChars - headChars
         return buildString {
@@ -46,25 +70,34 @@ class ToolOutputSpillHook(
  * Resets on any successful tool execution. Triggers on [maxIdenticalFailures] consecutive identical
  * failures or [maxAlternatingRounds] alternating failure rounds between two distinct calls.
  */
+enum class ToolFailureKind {
+    NOT_FOUND,
+    UNAVAILABLE,
+    INVALID_ARGUMENTS,
+    USER_DENIED,
+    HOOK_REJECTED,
+    EXECUTION_FAILED,
+}
+
 class ToolDoomLoopDetector(
     private val maxIdenticalFailures: Int = 4,
     private val maxAlternatingRounds: Int = 3,
 ) {
-    private data class Failure(val sig: String, val sample: String)
+    private data class Failure(val kind: ToolFailureKind, val sig: String, val sample: String)
     private val failures = ArrayList<Failure>()
 
     fun recordSuccess() {
         failures.clear()
     }
 
-    fun recordFailure(signature: String, errorSample: String): String? {
-        failures.add(Failure(signature, errorSample.take(160)))
+    fun recordFailure(signature: String, errorSample: String, kind: ToolFailureKind = ToolFailureKind.EXECUTION_FAILED): String? {
+        failures.add(Failure(kind, signature, errorSample.take(160)))
         if (failures.size > 32) failures.removeAt(0)
 
         if (failures.size >= maxIdenticalFailures) {
             val tail = failures.takeLast(maxIdenticalFailures)
             val first = tail.first()
-            if (tail.all { it.sig == first.sig && it.sample == first.sample }) {
+            if (tail.all { it.kind == first.kind && it.sig == first.sig && it.sample == first.sample }) {
                 return "同一工具以相同参数连续失败 ${maxIdenticalFailures} 次且错误内容重复，已识别为死循环提前停止（建议更换方法、检查参数或环境）"
             }
         }
@@ -74,10 +107,12 @@ class ToolDoomLoopDetector(
             val tail = failures.takeLast(altLen)
             val a = tail[0]
             val b = tail[1]
-            if (a.sig != b.sig) {
+            if (a.sig != b.sig || a.kind != b.kind || a.sample != b.sample) {
                 var alternates = true
                 for (i in tail.indices step 2) {
-                    if (tail[i].sig != a.sig || tail[i + 1].sig != b.sig || tail[i].sample != a.sample || tail[i + 1].sample != b.sample) {
+                    if (tail[i].kind != a.kind || tail[i].sig != a.sig || tail[i + 1].kind != b.kind || tail[i + 1].sig != b.sig ||
+                        tail[i].sample != a.sample || tail[i + 1].sample != b.sample
+                    ) {
                         alternates = false
                         break
                     }
@@ -89,4 +124,19 @@ class ToolDoomLoopDetector(
         }
         return null
     }
+}
+
+/** Canonical JSON string with recursively sorted object keys (array order preserved) for stable loop signatures. */
+internal fun canonicalToolArgumentsSignature(raw: String): String {
+    val text = raw.trim().ifBlank { "{}" }
+    val parsed = runCatching { Json.parseToJsonElement(text) }.getOrNull() ?: return text
+    return renderCanonicalJson(parsed)
+}
+
+private fun renderCanonicalJson(el: JsonElement): String = when (el) {
+    is JsonObject -> el.entries.sortedBy { it.key }.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+        JsonPrimitive(k).toString() + ":" + renderCanonicalJson(v)
+    }
+    is JsonArray -> el.joinToString(prefix = "[", postfix = "]", separator = ",") { renderCanonicalJson(it) }
+    else -> el.toString()
 }

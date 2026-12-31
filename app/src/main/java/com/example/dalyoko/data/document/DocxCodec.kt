@@ -510,24 +510,34 @@ object DocxCodec {
     }
 
     private fun readZipEntryLimited(zis: ZipInputStream, maxBytes: Long, message: String): ByteArray {
-        val chunks = ArrayList<ByteArray>()
-        val buf = ByteArray(16 * 1024)
+        val pageSize = 64 * 1024
+        val pages = ArrayList<ByteArray>()
         var total = 0L
         while (true) {
-            val n = zis.read(buf)
-            if (n < 0) break
-            if (n == 0) continue
-            if (total + n > maxBytes) throw IllegalArgumentException(message)
-            val copy = ByteArray(n)
-            System.arraycopy(buf, 0, copy, 0, n)
-            chunks.add(copy)
-            total += n
+            if (total >= maxBytes) {
+                if (zis.read() >= 0) throw IllegalArgumentException(message)
+                break
+            }
+            val want = minOf(pageSize.toLong(), maxBytes - total).toInt().coerceAtLeast(1)
+            val page = ByteArray(want)
+            var off = 0
+            while (off < want) {
+                val n = zis.read(page, off, want - off)
+                if (n < 0) break
+                if (n == 0) continue
+                off += n
+            }
+            if (off == 0) break
+            total += off
+            pages.add(if (off == want) page else page.copyOf(off))
+            if (off < want) break
         }
+        if (pages.size == 1) return pages[0]
         val out = ByteArray(total.toInt())
         var pos = 0
-        for (c in chunks) {
-            System.arraycopy(c, 0, out, pos, c.size)
-            pos += c.size
+        for (p in pages) {
+            System.arraycopy(p, 0, out, pos, p.size)
+            pos += p.size
         }
         return out
     }
@@ -551,13 +561,98 @@ object DocxCodec {
     private var lastXmlAppliedFeatures: List<String> = emptyList()
 
     private fun containsForbiddenDtdTokens(bytes: ByteArray): Boolean {
-        val utf8Text = String(bytes, Charsets.UTF_8)
-        if (utf8Text.contains("<!DOCTYPE", ignoreCase = true) || utf8Text.contains("<!ENTITY", ignoreCase = true)) return true
-        val hasNulLead = bytes.size >= 4 && (bytes[1] == 0.toByte() || bytes[0] == 0.toByte())
-        if (hasNulLead) {
-            val charset = if (bytes[0] == 0.toByte() && bytes[1] != 0.toByte()) Charsets.UTF_16BE else Charsets.UTF_16LE
-            val t16 = String(bytes, charset)
-            if (t16.contains("<!DOCTYPE", ignoreCase = true) || t16.contains("<!ENTITY", ignoreCase = true)) return true
+        val n = bytes.size
+        if (n == 0) return false
+        val unitSize: Int
+        val littleEndian: Boolean
+        when {
+            n >= 4 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xFE &&
+                (bytes[2].toInt() and 0xFF) == 0x00 && (bytes[3].toInt() and 0xFF) == 0x00 -> {
+                unitSize = 4; littleEndian = true
+            }
+            n >= 4 && (bytes[0].toInt() and 0xFF) == 0x00 && (bytes[1].toInt() and 0xFF) == 0x00 &&
+                (bytes[2].toInt() and 0xFF) == 0xFE && (bytes[3].toInt() and 0xFF) == 0xFF -> {
+                unitSize = 4; littleEndian = false
+            }
+            n >= 4 && bytes[0] == 0x3C.toByte() && bytes[1] == 0.toByte() && bytes[2] == 0.toByte() && bytes[3] == 0.toByte() -> {
+                unitSize = 4; littleEndian = true
+            }
+            n >= 4 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() && bytes[2] == 0.toByte() && bytes[3] == 0x3C.toByte() -> {
+                unitSize = 4; littleEndian = false
+            }
+            n >= 2 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xFE -> {
+                unitSize = 2; littleEndian = true
+            }
+            n >= 2 && (bytes[0].toInt() and 0xFF) == 0xFE && (bytes[1].toInt() and 0xFF) == 0xFF -> {
+                unitSize = 2; littleEndian = false
+            }
+            n >= 4 && bytes[0] == 0x3C.toByte() && bytes[1] == 0.toByte() -> {
+                unitSize = 2; littleEndian = true
+            }
+            n >= 4 && bytes[0] == 0.toByte() && bytes[1] == 0x3C.toByte() -> {
+                unitSize = 2; littleEndian = false
+            }
+            else -> {
+                unitSize = 1; littleEndian = true
+            }
+        }
+        val count = n / unitSize
+
+        fun unitAt(i: Int): Int {
+            val off = i * unitSize
+            return when (unitSize) {
+                1 -> bytes[off].toInt() and 0xFF
+                2 -> if (littleEndian) {
+                    (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+                } else {
+                    ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
+                }
+                else -> if (littleEndian) {
+                    (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                        ((bytes[off + 2].toInt() and 0xFF) shl 16) or ((bytes[off + 3].toInt() and 0xFF) shl 24)
+                } else {
+                    ((bytes[off].toInt() and 0xFF) shl 24) or ((bytes[off + 1].toInt() and 0xFF) shl 16) or
+                        ((bytes[off + 2].toInt() and 0xFF) shl 8) or (bytes[off + 3].toInt() and 0xFF)
+                }
+            }
+        }
+
+        fun asciiLower(c: Int): Int = if (c in 65..90) c + 32 else c
+
+        fun matchesAt(start: Int, token: String): Boolean {
+            if (start < 0 || start + token.length > count) return false
+            for (k in token.indices) {
+                if (asciiLower(unitAt(start + k)) != asciiLower(token[k].code)) return false
+            }
+            return true
+        }
+
+        fun findToken(from: Int, token: String): Int {
+            var j = from
+            val limit = count - token.length
+            while (j <= limit) {
+                if (matchesAt(j, token)) return j
+                j++
+            }
+            return -1
+        }
+
+        var i = 0
+        while (i < count) {
+            if (matchesAt(i, "<![CDATA[")) {
+                val end = findToken(i + 9, "]]>")
+                if (end < 0) return false
+                i = end + 3
+                continue
+            }
+            if (matchesAt(i, "<!--")) {
+                val end = findToken(i + 4, "-->")
+                if (end < 0) return false
+                i = end + 3
+                continue
+            }
+            if (matchesAt(i, "<!DOCTYPE") || matchesAt(i, "<!ENTITY")) return true
+            i++
         }
         return false
     }

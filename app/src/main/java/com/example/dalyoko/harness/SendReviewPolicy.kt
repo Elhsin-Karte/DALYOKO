@@ -51,4 +51,6 @@ data class PendingSendReview(
     val clearDraftAfterSend: Boolean,
     val draftTextSnapshot: String,
     val stagedSnapshot: List<AttachmentEntity>,
+    val submitRevision: Long? = null,
+    val stopRunningTaskBeforeStart: Boolean = false,
 )

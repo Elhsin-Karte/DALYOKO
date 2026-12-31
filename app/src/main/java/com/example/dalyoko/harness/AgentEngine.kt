@@ -10,6 +10,14 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 
 class AgentEngine(
     private val provider: ModelProvider,
@@ -124,6 +132,8 @@ class AgentEngine(
 
         try {
             var modelCalls = 0
+            fun recordNonExecLoopFailure(kind: ToolFailureKind, toolName: String, rawArgs: String, sample: String): String? =
+                doomLoop.recordFailure("${kind.name}:$toolName\n${canonicalToolArgumentsSignature(rawArgs)}", sample, kind)
             while (modelCalls < maxSteps) {
                 currentCoroutineContext().ensureActive()
                 val response = try {
@@ -218,15 +228,22 @@ class AgentEngine(
                     val visible = visibleToolNames?.let { call.name in it() } ?: true
                     if (tool == null || !visible) {
                         val reason = if (tool == null) "Tool not found: ${call.name}" else "Tool unavailable in current permission mode: ${call.name}"
+                        val kind = if (tool == null) ToolFailureKind.NOT_FOUND else ToolFailureKind.UNAVAILABLE
+                        val loopReason = recordNonExecLoopFailure(kind, call.name, call.argumentsJson, reason)
+                        if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.ERROR, "工具不可用", call.name)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: $reason", toolCallId = call.id, toolIsError = true))
+                        if (doomHaltReason != null) break
                         continue
                     }
 
                     val argValidationError = validateToolCallArguments(call, tool.spec)
                     if (argValidationError != null) {
+                        val loopReason = recordNonExecLoopFailure(ToolFailureKind.INVALID_ARGUMENTS, call.name, call.argumentsJson, argValidationError)
+                        if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.ERROR, "工具参数非法已拒绝执行", "${call.name}: $argValidationError")
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Invalid tool arguments (tool NOT executed): $argValidationError", toolCallId = call.id, toolIsError = true))
+                        if (doomHaltReason != null) break
                         continue
                     }
 
@@ -239,15 +256,21 @@ class AgentEngine(
                         }
                     }
                     if (hookBlockReason != null) {
+                        val loopReason = recordNonExecLoopFailure(ToolFailureKind.HOOK_REJECTED, call.name, call.argumentsJson, hookBlockReason)
+                        if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.ERROR, "工具被扩展钩子拦截", hookBlockReason)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool call blocked by extension hook (NOT executed): $hookBlockReason", toolCallId = call.id, toolIsError = true))
+                        if (doomHaltReason != null) break
                         continue
                     }
 
                     steps += AgentStep(AgentStepKind.TOOL_CALL, "调用工具 ${tool.spec.name}", call.argumentsJson)
                     if (!approval.approve(call, tool.spec)) {
+                        val loopReason = recordNonExecLoopFailure(ToolFailureKind.USER_DENIED, call.name, call.argumentsJson, "USER_DENIED")
+                        if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.APPROVAL, "审批拒绝", tool.spec.name)
                         emit(AgentMessage(AgentRole.TOOL, deniedToolResult(call), toolCallId = call.id, toolIsError = true))
+                        if (doomHaltReason != null) break
                         continue
                     }
                     currentCoroutineContext().ensureActive()
@@ -261,7 +284,7 @@ class AgentEngine(
                     } catch (error: Exception) {
                         val detail = error.message ?: "未知错误"
                         val errMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
-                        val loopReason = doomLoop.recordFailure("${tool.spec.name}\n${call.argumentsJson.trim()}", detail)
+                        val loopReason = doomLoop.recordFailure("EXECUTION_FAILED:${tool.spec.name}\n${canonicalToolArgumentsSignature(call.argumentsJson)}", detail, ToolFailureKind.EXECUTION_FAILED)
                         if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.ERROR, "工具执行失败", detail)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool execution failed: $detail", toolCallId = call.id, toolIsError = true, toolDurationMs = errMs))
@@ -273,18 +296,23 @@ class AgentEngine(
                     val okMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
                     doomLoop.recordSuccess()
                     var finalResult = result
+                    var outputTruncated = false
                     for (h in hooks) {
                         val replaced = runCatching { h.afterTool(call, tool.spec, finalResult, false, okMs) }.getOrNull()
-                        if (replaced != null) finalResult = replaced
+                        if (replaced != null) {
+                            finalResult = replaced
+                            if (h.truncatesToolOutput) outputTruncated = true
+                        }
                     }
-                    emit(AgentMessage(AgentRole.TOOL, finalResult, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs, toolTruncated = finalResult != result))
+                    emit(AgentMessage(AgentRole.TOOL, finalResult, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs, toolTruncated = outputTruncated))
                     steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", finalResult)
                 }
-                if (doomHaltReason != null) {
+                val haltReason = doomHaltReason
+                if (haltReason != null) {
                     for (pendingId in unanswered.toList()) {
                         emit(AgentMessage(AgentRole.TOOL, CANCELLED_TOOL_RESULT, toolCallId = pendingId, toolIsError = true))
                     }
-                    steps += AgentStep(AgentStepKind.ERROR, "检测到重复失败死循环", doomHaltReason!!)
+                    steps += AgentStep(AgentStepKind.ERROR, "检测到重复失败死循环", haltReason)
                     val leftoverLoop = steerInbox?.drain().orEmpty()
                     return finish(AgentResult(null, steps, AgentStopReason.TOOL_ERROR, leftoverSteers = leftoverLoop))
                 }
@@ -343,16 +371,123 @@ internal fun validateToolCallArguments(call: ToolCall, spec: ToolSpec): String? 
         }
     }
 
-    val props = schema["properties"] as? kotlinx.serialization.json.JsonObject
+    val props = schema["properties"] as? JsonObject
+    if (schemaRejectsAdditionalProperties(schema)) {
+        val unknown = obj.keys.filter { props == null || it !in props }
+        if (unknown.isNotEmpty()) return "包含未定义的参数：${unknown.joinToString("、")}（不符合 additionalProperties=false 约束）"
+    } else {
+        val addSchema = schema["additionalProperties"] as? JsonObject
+        if (addSchema != null && props != null) {
+            for (k in obj.keys) {
+                if (k !in props) {
+                    val subErr = validateSchemaValue(obj[k] ?: JsonNull, addSchema, k)
+                    if (subErr != null) return subErr
+                }
+            }
+        }
+    }
     if (props != null) {
         for ((name, schEl) in props) {
-            val v = obj[name]
-            if (v == null || v is kotlinx.serialization.json.JsonNull) continue
-            val schObj = schEl as? kotlinx.serialization.json.JsonObject ?: continue
-            val typeEl = schObj["type"] as? kotlinx.serialization.json.JsonPrimitive ?: continue
-            if (!typeEl.isString) continue
-            val t = typeEl.content
-            if (!matchesBasicJsonType(v, t)) return "参数 $name 类型应为 $t"
+            if (!obj.containsKey(name)) continue
+            val schObj = schEl as? JsonObject ?: continue
+            val err = validateSchemaValue(obj[name] ?: JsonNull, schObj, name)
+            if (err != null) return err
+        }
+    }
+    return null
+}
+
+private fun schemaRejectsAdditionalProperties(sch: JsonObject): Boolean =
+    (sch["additionalProperties"] as? JsonPrimitive)?.let { !it.isString && it.content == "false" } == true
+
+private fun schemaAllowsNull(sch: JsonObject): Boolean {
+    val t = sch["type"]
+    if (t is JsonPrimitive && t.content == "null") return true
+    if (t is JsonArray && t.any { (it as? JsonPrimitive)?.content == "null" }) return true
+    if ((sch["nullable"] as? JsonPrimitive)?.let { !it.isString && it.content == "true" } == true) return true
+    return false
+}
+
+private fun typeLabelOf(sch: JsonObject): String {
+    val t = sch["type"]
+    return when (t) {
+        is JsonPrimitive -> t.content
+        is JsonArray -> t.joinToString("/") { (it as? JsonPrimitive)?.content.orEmpty() }
+        else -> "非 null"
+    }
+}
+
+private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): String? {
+    val label = if (path.isBlank()) "参数" else "参数 $path"
+    val enumArr = sch["enum"] as? JsonArray
+    if (v is JsonNull) {
+        if (!schemaAllowsNull(sch) || (enumArr != null && enumArr.none { it is JsonNull })) {
+            return "$label 不允许为 null（schema 类型应为 ${typeLabelOf(sch)}）"
+        }
+        return null
+    }
+
+    val t = sch["type"]
+    when (t) {
+        is JsonPrimitive -> if (t.isString && t.content != "null" && !matchesBasicJsonType(v, t.content)) {
+            return "$label 类型应为 ${t.content}"
+        }
+        is JsonArray -> {
+            val allowed = t.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            if (allowed.isNotEmpty() && allowed.filter { it != "null" }.none { matchesBasicJsonType(v, it) }) {
+                return "$label 类型应为 ${allowed.joinToString("/")}"
+            }
+        }
+        else -> Unit
+    }
+
+    if (enumArr != null && v !in enumArr) return "$label 取值不在允许的枚举范围内"
+
+    if (v is JsonPrimitive && v.isString) {
+        val minL = sch["minLength"]?.let { (it as? JsonPrimitive)?.intOrNull }
+        val maxL = sch["maxLength"]?.let { (it as? JsonPrimitive)?.intOrNull }
+        if (minL != null && v.content.length < minL) return "$label 长度小于最小允许长度 $minL"
+        if (maxL != null && v.content.length > maxL) return "$label 长度大于最大允许长度 $maxL"
+    }
+    if (v is JsonPrimitive && !v.isString) {
+        val num = v.content.toDoubleOrNull()
+        val minV = (sch["minimum"] as? JsonPrimitive)?.doubleOrNull
+        val maxV = (sch["maximum"] as? JsonPrimitive)?.doubleOrNull
+        if (num != null && minV != null && num < minV) return "$label 数值小于最小允许值 $minV"
+        if (num != null && maxV != null && num > maxV) return "$label 数值大于最大允许值 $maxV"
+    }
+
+    if (v is JsonObject) {
+        val req = sch["required"] as? JsonArray
+        if (req != null) {
+            for (el in req) {
+                val rk = (el as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+                if (!v.containsKey(rk) || v[rk] is JsonNull) return "缺少必填参数 ${if (path.isBlank()) rk else "$path.$rk"}"
+            }
+        }
+        val childProps = sch["properties"] as? JsonObject
+        if (schemaRejectsAdditionalProperties(sch)) {
+            val unknown = v.keys.filter { childProps == null || it !in childProps }
+            if (unknown.isNotEmpty()) return "$label 包含未定义的参数：${unknown.joinToString("、")}"
+        }
+        if (childProps != null) {
+            for ((k, subEl) in childProps) {
+                if (!v.containsKey(k)) continue
+                val subSch = subEl as? JsonObject ?: continue
+                val childPath = if (path.isBlank()) k else "$path.$k"
+                val subErr = validateSchemaValue(v[k] ?: JsonNull, subSch, childPath)
+                if (subErr != null) return subErr
+            }
+        }
+    }
+
+    if (v is JsonArray) {
+        val itemSch = sch["items"] as? JsonObject
+        if (itemSch != null) {
+            for ((i, item) in v.withIndex()) {
+                val err = validateSchemaValue(item, itemSch, "$path[$i]")
+                if (err != null) return err
+            }
         }
     }
     return null

@@ -37,6 +37,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -134,8 +138,12 @@ class TrialManager(
     private val budgetDao: BudgetDao get() = db.budgetDao()
     private val adoptMutex = Mutex()
     private val branchLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
-    private val cardGenerator = TrialResultCardGenerator(db, trialResultRootProvider)
+    // Cache resolved root per manager instance so helpers that call branchFilesRoot()/journal dirs multiple times
+    // within one commit share one directory even when a caller supplies a non-idempotent provider lambda.
+    private val trialResultRoot: File by lazy { trialResultRootProvider() }
+    private val cardGenerator = TrialResultCardGenerator(db) { trialResultRoot }
     private val json = Json { ignoreUnknownKeys = true }
+    internal var snapshotSwapHookForTest: ((String) -> Unit)? = null
 
     companion object {
         val TRIAL_ALLOWED_TOOLS: Set<String> = setOf("files_list", "files_read", "files_write", "files_edit")
@@ -152,8 +160,8 @@ class TrialManager(
     fun observeCards(groupId: String) = db.trialResultCardDao().observeByGroup(groupId)
     fun observeBaselines(groupId: String): Flow<TrialBaselineEntity?> = db.trialBaselineDao().observe(groupId)
 
-    private fun baselinesRoot(): File = File(trialResultRootProvider(), "baselines")
-    private fun branchFilesRoot(): File = File(trialResultRootProvider(), "branch-files")
+    private fun baselinesRoot(): File = File(trialResultRoot, "baselines")
+    private fun branchFilesRoot(): File = File(trialResultRoot, "branch-files")
 
     private fun writeTrialEnvToDir(dir: File, envJson: String) {
         val target = File(dir, ".trial-env.json")
@@ -574,6 +582,9 @@ class TrialManager(
     ): TrialBranchEntity {
         val now = System.currentTimeMillis()
         var deltaError: String? = null
+        var postCommitSnapshotReview = false
+        val journalFile = branchFileJournalFile(originalBranch.id)
+        var stagedSnapshotDir: File? = null
         val newChanges = ArrayList<TrialFileChangeEntity>()
         val persistedRows = ArrayList<Pair<String, ByteArray>>()
 
@@ -644,6 +655,21 @@ class TrialManager(
                 persistedRows += rel to trialBytes
             }
 
+                snapshotSwapHookForTest?.invoke("beforeDeltaDbCommit")
+            // N84: stage & verify durable snapshot bytes and write pending journal BEFORE committing DB deltas,
+            // so pre-DB failures never touch old DB rows or the old branch-files directory.
+            val genId = UUID.randomUUID().toString().replace("-", "").take(16)
+            val stagedDir = File(branchFilesRoot(), "${originalBranch.id}.tmp-$genId")
+            val plannedBackupDir = File(branchFilesRoot(), "${originalBranch.id}.bak-$genId")
+            val newHashes = LinkedHashMap<String, String>()
+            for ((rel, bytes) in persistedRows) newHashes[rel] = sha256Hex(bytes)
+            val oldRowsForJournal = db.trialFileChangeDao().getByBranch(originalBranch.id)
+            writeAndVerifySnapshotDir(stagedDir, persistedRows, newHashes)
+            stagedSnapshotDir = stagedDir
+            writeBranchFileJournal(
+                journalFile, originalBranch.id, stagedDir.name, plannedBackupDir.name,
+                newHashes, newChanges.map { it.id }, oldRowsForJournal,
+            )
             // Atomic replacement of branch deltas: either all new deltas persist or old persisted deltas roll back intact.
             db.withTransaction {
                 val oldRows = db.trialFileChangeDao().getByBranch(originalBranch.id)
@@ -651,15 +677,33 @@ class TrialManager(
                 for (row in newChanges) db.trialFileChangeDao().upsert(row)
             }
         } catch (e: Exception) {
-            deltaError = "增量落库失败：${e.message?.take(200)}"
+            deltaError = "增量落库或快照暂存失败：${e.message?.take(200)}"
+            runCatching { stagedSnapshotDir?.let { makeTreeWritableAndDelete(it) } }
+            runCatching { if (journalFile.exists()) journalFile.delete() }
         }
 
-        // Persist verifiable branch file snapshots BEFORE deleting the temporary sandbox directory.
+        // Persist verifiable branch file snapshots AFTER DB delta commit with journal-guided reconciliation on failure.
         if (deltaError == null) {
             try {
-                persistBranchSnapshotFiles(originalBranch.id, persistedRows)
+                snapshotSwapHookForTest?.invoke("afterDeltaDbCommit")
+                val info = readBranchFileJournal(journalFile)
+                    ?: throw java.io.IOException("持久副本提交日志读取失败，无法安全执行目录替换")
+                val tmpDir = File(branchFilesRoot(), info.tmpDirName)
+                val backupDir = File(branchFilesRoot(), info.backupDirName)
+                val finalDir = branchSnapshotDir(originalBranch.id)
+                swapVerifiedTmpToFinal(tmpDir, finalDir, backupDir)
+                if (!dirMatchesManifest(finalDir, info.newHashes)) {
+                    throw java.io.IOException("目录替换后正式快照内容哈希校验未通过")
+                }
+                if (backupDir.exists()) makeTreeWritableAndDelete(backupDir)
+                cleanBranchLeftoverDirs(originalBranch.id)
+                runCatching { journalFile.delete() }
             } catch (e: Exception) {
-                deltaError = "分支文件持久副本写入失败：${e.message?.take(200)}"
+                postCommitSnapshotReview = true
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { reconcileBranchFileJournalFile(journalFile) }
+                }
+                deltaError = "分支文件持久副本写入失败（已按提交日志核对并消除跨版本混合）：${e.message?.take(140)}"
             }
         }
 
@@ -685,7 +729,7 @@ class TrialManager(
 
         when {
             deltaError != null -> {
-                status = if (cancelled || timedOut) TrialStatuses.RESULT_REVIEW else TrialStatuses.FAILED
+                status = if (cancelled || timedOut || postCommitSnapshotReview) TrialStatuses.RESULT_REVIEW else TrialStatuses.FAILED
             }
             cancelled -> {
                 status = TrialStatuses.STOPPED
@@ -751,17 +795,14 @@ class TrialManager(
 
     private fun persistBranchSnapshotFiles(branchId: String, files: List<Pair<String, ByteArray>>) {
         val root = branchFilesRoot().apply { mkdirs() }
-        val tmp = File(root, "$branchId.tmp-${UUID.randomUUID().toString().take(6)}").apply { mkdirs() }
+        val hashes = LinkedHashMap<String, String>()
+        for ((rel, bytes) in files) hashes[rel] = sha256Hex(bytes)
+        val tmp = File(root, "$branchId.tmp-${UUID.randomUUID().toString().take(8)}")
         val final = branchSnapshotDir(branchId)
-        val backup = File(root, "$branchId.bak-${UUID.randomUUID().toString().take(6)}")
+        val backup = File(root, "$branchId.bak-${UUID.randomUUID().toString().take(8)}")
         var oldMovedToBackup = false
         try {
-            for ((rel, bytes) in files) {
-                val f = File(tmp, rel).canonicalFile
-                if (!f.path.startsWith(tmp.canonicalPath + File.separator)) throw java.io.IOException("持久副本路径越界：$rel")
-                f.parentFile?.mkdirs()
-                f.writeBytes(bytes)
-            }
+            writeAndVerifySnapshotDir(tmp, files, hashes)
             if (final.exists()) {
                 if (!final.renameTo(backup)) {
                     throw java.io.IOException("无法将旧快照暂存为备份目录（原快照完整保留）：$branchId")
@@ -771,12 +812,15 @@ class TrialManager(
             if (!tmp.renameTo(final)) {
                 throw java.io.IOException("无法将新快照临时目录重命名为正式目录，旧快照保留在备份目录待恢复：$branchId")
             }
+            if (!dirMatchesManifest(final, hashes)) {
+                throw java.io.IOException("新快照目录重命名后哈希校验未通过")
+            }
             if (oldMovedToBackup && backup.exists()) {
                 makeTreeWritableAndDelete(backup)
                 oldMovedToBackup = false
             }
         } catch (t: Throwable) {
-            tmp.deleteRecursively()
+            runCatching { makeTreeWritableAndDelete(tmp) }
             if (oldMovedToBackup && backup.exists() && !final.exists()) {
                 runCatching {
                     if (!backup.renameTo(final)) {
@@ -789,14 +833,351 @@ class TrialManager(
         }
     }
 
+    private data class BranchFileJournalInfo(
+        val branchId: String,
+        val tmpDirName: String,
+        val backupDirName: String,
+        val newHashes: Map<String, String>,
+        val newRowIds: Set<String>,
+        val oldRowIds: Set<String>,
+        val oldRows: List<TrialFileChangeEntity>,
+    )
+
+    private fun branchFilesJournalDir(): File = File(trialResultRoot, "branch-file-journals")
+
+    private fun branchFileJournalFile(branchId: String): File =
+        File(branchFilesJournalDir(), "$branchId.json")
+
+    private fun writeTextDurably(file: File, text: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        file.parentFile?.mkdirs()
+        java.io.FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.fd.sync()
+        }
+        if (!tmp.renameTo(file)) {
+            file.writeText(text, Charsets.UTF_8)
+            runCatching { tmp.delete() }
+        }
+    }
+
+    private fun writeBranchFileJournal(
+        file: File,
+        branchId: String,
+        tmpDirName: String,
+        backupDirName: String,
+        newHashes: Map<String, String>,
+        newRowIds: List<String>,
+        oldRows: List<TrialFileChangeEntity>,
+    ) {
+        val obj = buildJsonObject {
+            put("v", JsonPrimitive(1))
+            put("branchId", JsonPrimitive(branchId))
+            put("tmpDirName", JsonPrimitive(tmpDirName))
+            put("backupDirName", JsonPrimitive(backupDirName))
+            put("newFiles", buildJsonObject { for ((k, v) in newHashes) put(k, JsonPrimitive(v)) })
+            put("newRowIds", buildJsonArray { for (id in newRowIds) add(JsonPrimitive(id)) })
+            put("oldRowIds", buildJsonArray { for (r in oldRows) add(JsonPrimitive(r.id)) })
+            put("oldRows", buildJsonArray {
+                for (r in oldRows) {
+                    add(buildJsonObject {
+                        put("id", JsonPrimitive(r.id))
+                        put("branchId", JsonPrimitive(r.branchId))
+                        put("relativePath", JsonPrimitive(r.relativePath))
+                        put("changeType", JsonPrimitive(r.changeType))
+                        put("baseHash", r.baseHash?.let { JsonPrimitive(it) } ?: JsonNull)
+                        put("segmentsJson", JsonPrimitive(r.segmentsJson))
+                        put("updatedAt", JsonPrimitive(r.updatedAt))
+                    })
+                }
+            })
+        }
+        writeTextDurably(file, obj.toString())
+    }
+
+    private fun readBranchFileJournal(file: File): BranchFileJournalInfo? {
+        if (!file.isFile) return null
+        val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        return runCatching {
+            val branchId = obj["branchId"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            if (branchId.contains('/') || branchId.contains('\\') || branchId.contains("..")) return@runCatching null
+            val tmpName = obj["tmpDirName"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            val bakName = obj["backupDirName"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+            val tmpOk = tmpName.startsWith("$branchId.tmp-") && !tmpName.contains('/') && !tmpName.contains('\\') && !tmpName.contains("..")
+            val bakOk = bakName.startsWith("$branchId.bak-") && !bakName.contains('/') && !bakName.contains('\\') && !bakName.contains("..")
+            if (!tmpOk || !bakOk) return@runCatching null
+            val newHashes = LinkedHashMap<String, String>()
+            val nf = obj["newFiles"] as? JsonObject ?: return@runCatching null
+            for ((k, v) in nf) {
+                if (k.isBlank() || k.startsWith('/') || k.contains('\\') || k.split('/').any { it == ".." }) return@runCatching null
+                val hash = (v as? JsonPrimitive)?.contentOrNull ?: return@runCatching null
+                newHashes[k] = hash
+            }
+            val newRowIds = (obj["newRowIds"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet()
+            val oldRowIds = (obj["oldRowIds"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.toSet()
+            val oldRows = ArrayList<TrialFileChangeEntity>()
+            for (el in (obj["oldRows"] as? JsonArray).orEmpty()) {
+                val o = el as? JsonObject ?: return@runCatching null
+                val bh = o["baseHash"]
+                oldRows += TrialFileChangeEntity(
+                    id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null,
+                    branchId = o["branchId"]?.jsonPrimitive?.contentOrNull ?: branchId,
+                    relativePath = o["relativePath"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null,
+                    changeType = o["changeType"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null,
+                    baseHash = if (bh == null || bh is JsonNull) null else (bh as? JsonPrimitive)?.contentOrNull,
+                    segmentsJson = o["segmentsJson"]?.jsonPrimitive?.contentOrNull ?: "[]",
+                    updatedAt = o["updatedAt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                )
+            }
+            BranchFileJournalInfo(branchId, tmpName, bakName, newHashes, newRowIds, oldRowIds, oldRows)
+        }.getOrNull()
+    }
+
+    private fun writeAndVerifySnapshotDir(targetDir: File, files: List<Pair<String, ByteArray>>, expectedHashes: Map<String, String>) {
+        targetDir.mkdirs()
+        for ((rel, bytes) in files) {
+            val f = File(targetDir, rel).canonicalFile
+            if (!f.path.startsWith(targetDir.canonicalPath + File.separator)) {
+                throw java.io.IOException("持久副本路径越界：$rel")
+            }
+            f.parentFile?.mkdirs()
+            f.writeBytes(bytes)
+        }
+        if (!dirMatchesManifest(targetDir, expectedHashes)) {
+            throw java.io.IOException("暂存快照目录内容校验失败（文件缺失、数量不符或哈希不一致）")
+        }
+    }
+
+    private fun dirMatchesManifest(dir: File, expectedHashes: Map<String, String>): Boolean {
+        if (!dir.isDirectory) return false
+        val rootCanon = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        val actualFiles = dir.walkTopDown().filter { it.isFile }.toList()
+        if (actualFiles.size != expectedHashes.size) return false
+        val actualRels = HashSet<String>()
+        for (f in actualFiles) {
+            val canon = runCatching { f.canonicalFile }.getOrNull() ?: return false
+            if (!canon.path.startsWith(rootCanon.path + File.separator)) return false
+            actualRels.add(canon.path.removePrefix(rootCanon.path + File.separator).replace(File.separatorChar, '/'))
+        }
+        if (actualRels != expectedHashes.keys.toSet()) return false
+        for ((rel, expectedSha) in expectedHashes) {
+            val target = File(dir, rel).canonicalFile
+            if (!target.isFile) return false
+            val sha = runCatching { sha256Hex(target.readBytes()) }.getOrNull() ?: return false
+            if (sha != expectedSha) return false
+        }
+        return true
+    }
+
+    private fun swapVerifiedTmpToFinal(tmpDir: File, finalDir: File, backupDir: File) {
+        branchFilesRoot().apply { mkdirs() }
+        var oldMoved = false
+        try {
+            if (finalDir.exists()) {
+                if (!finalDir.renameTo(backupDir)) throw java.io.IOException("无法将旧快照暂存为备份目录（原快照完整保留）")
+                oldMoved = true
+            }
+            if (!tmpDir.renameTo(finalDir)) throw java.io.IOException("无法将新快照暂存目录重命名为正式目录")
+        } catch (t: Throwable) {
+            if (oldMoved && backupDir.exists() && !finalDir.exists()) {
+                runCatching { backupDir.renameTo(finalDir) }
+            }
+            throw t
+        }
+    }
+
+    private fun cleanBranchLeftoverDirs(branchId: String) {
+        val root = branchFilesRoot()
+        val entries = root.listFiles() ?: return
+        for (f in entries) {
+            val n = f.name
+            if (n.startsWith("$branchId.tmp-") || n.startsWith("$branchId.bak-")) {
+                makeTreeWritableAndDelete(f)
+            }
+        }
+    }
+
+    private suspend fun markBranchResultReviewSafe(branchId: String, reason: String) {
+        runCatching {
+            val br = db.trialBranchDao().get(branchId) ?: return@runCatching
+            db.trialBranchDao().upsert(br.copy(status = TrialStatuses.RESULT_REVIEW, error = reason.take(240), updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    private suspend fun restoreOldDirectoryToFinal(branchId: String, oldCandidates: List<File>): Boolean {
+        val finalDir = branchSnapshotDir(branchId)
+        val cand = oldCandidates.firstOrNull { it.isDirectory && it.canonicalFile != finalDir.canonicalFile }
+        if (cand != null) {
+            if (finalDir.exists()) makeTreeWritableAndDelete(finalDir)
+            if (!cand.renameTo(finalDir)) {
+                finalDir.mkdirs()
+                for (child in cand.listFiles().orEmpty()) child.copyRecursively(File(finalDir, child.name), overwrite = true)
+            }
+            return finalDir.isDirectory
+        }
+        if (!finalDir.exists()) finalDir.mkdirs()
+        return finalDir.isDirectory
+    }
+
+    private suspend fun reconcileBranchFileJournalFile(jf: File): Boolean = withContext(Dispatchers.IO) {
+        if (!jf.isFile) return@withContext true
+        val info = readBranchFileJournal(jf)
+        if (info == null) {
+            markBranchResultReviewSafeFromUnknownJournal(jf)
+            return@withContext false
+        }
+        val root = branchFilesRoot()
+        val finalDir = branchSnapshotDir(info.branchId)
+        val tmpDir = File(root, info.tmpDirName)
+        val backupDir = File(root, info.backupDirName)
+        val curIds = db.trialFileChangeDao().getByBranch(info.branchId).map { it.id }.toSet()
+        val dbCommitted = (info.newRowIds.isNotEmpty() && curIds.containsAll(info.newRowIds)) ||
+            (info.newRowIds.isEmpty() && curIds.isEmpty() && info.oldRowIds.isNotEmpty())
+        val dbNotCommitted = !dbCommitted && (curIds == info.oldRowIds || (info.newRowIds.isEmpty() && info.oldRowIds.isEmpty() && curIds.isEmpty()))
+
+        when {
+            dbNotCommitted -> {
+                val oldRestored = restoreOldDirectoryToFinal(info.branchId, listOf(backupDir))
+                if (oldRestored && finalDir.isDirectory) {
+                    cleanBranchLeftoverDirs(info.branchId)
+                    runCatching { jf.delete() }
+                    return@withContext true
+                }
+                markBranchResultReviewSafe(info.branchId, "试做快照未提交数据库增量且正式目录待核对，已原样保留现场与日志")
+                return@withContext false
+            }
+            dbCommitted -> {
+                if (dirMatchesManifest(finalDir, info.newHashes)) {
+                    cleanBranchLeftoverDirs(info.branchId)
+                    runCatching { jf.delete() }
+                    markBranchResultReviewSafe(info.branchId, "试做快照替换曾中断：已核实正式目录为已提交版本且与数据库增量一致，标记待核对")
+                    return@withContext true
+                }
+                if (dirMatchesManifest(tmpDir, info.newHashes)) {
+                    val oldCopyBak = File(root, "${info.branchId}.bak-oldmove-${UUID.randomUUID().toString().take(8)}")
+                    var oldSavedAside = false
+                    if (finalDir.exists()) {
+                        if (finalDir.renameTo(oldCopyBak)) oldSavedAside = true
+                    }
+                    val moved = tmpDir.renameTo(finalDir)
+                    if (!moved && tmpDir.isDirectory) {
+                        finalDir.mkdirs()
+                        for (child in tmpDir.listFiles().orEmpty()) child.copyRecursively(File(finalDir, child.name), overwrite = true)
+                    }
+                    if (dirMatchesManifest(finalDir, info.newHashes)) {
+                        if (oldSavedAside && oldCopyBak.exists()) makeTreeWritableAndDelete(oldCopyBak)
+                        cleanBranchLeftoverDirs(info.branchId)
+                        runCatching { jf.delete() }
+                        markBranchResultReviewSafe(info.branchId, "试做快照替换曾中断：已从校验通过的暂存副本恢复正式目录并与数据库增量对齐，标记待核对")
+                        return@withContext true
+                    }
+                    if (oldSavedAside && oldCopyBak.exists()) {
+                        if (finalDir.exists()) makeTreeWritableAndDelete(finalDir)
+                        oldCopyBak.renameTo(finalDir)
+                    }
+                }
+                // Fallback: roll back DB delta rows to oldRows AND restore old directory, never mixing versions.
+                db.withTransaction {
+                    for (cur in db.trialFileChangeDao().getByBranch(info.branchId)) {
+                        db.trialFileChangeDao().deleteForPath(info.branchId, cur.relativePath)
+                    }
+                    for (old in info.oldRows) db.trialFileChangeDao().upsert(old)
+                }
+                val oldMoveLeftover = root.listFiles().orEmpty().firstOrNull { it.isDirectory && it.name.startsWith("${info.branchId}.bak-oldmove-") }
+                val oldCandidates = listOfNotNull(backupDir.takeIf { it.isDirectory }, oldMoveLeftover)
+                val restoredOld = restoreOldDirectoryToFinal(info.branchId, oldCandidates)
+                if (restoredOld && finalDir.isDirectory) {
+                    cleanBranchLeftoverDirs(info.branchId)
+                    runCatching { jf.delete() }
+                }
+                markBranchResultReviewSafe(info.branchId, "试做快照替换未完成：已将数据库增量与持久目录一并回滚至上一完整版本，待人工核对")
+                return@withContext restoredOld && finalDir.isDirectory
+            }
+            else -> {
+                markBranchResultReviewSafe(info.branchId, "试做快照与数据库增量状态暂时无法唯一判定，已原样保留现场与日志，待人工核对")
+                return@withContext false
+            }
+        }
+    }
+
+    private suspend fun markBranchResultReviewSafeFromUnknownJournal(jf: File) {
+        runCatching {
+            val o = json.parseToJsonElement(jf.readText(Charsets.UTF_8)).jsonObject
+            val bid = o["branchId"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
+            markBranchResultReviewSafe(bid, "试做快照提交日志损坏，已保留现场未删除，待人工核对")
+        }
+    }
+
+    private suspend fun reconcileAllBranchFileJournals() {
+        withContext(Dispatchers.IO) {
+            val jdir = branchFilesJournalDir()
+            val files = jdir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: emptyArray()
+            for (jf in files) {
+                runCatching { reconcileBranchFileJournalFile(jf) }
+            }
+            // Legacy orphan leftovers without journal: restore backup when final missing, never overwrite a non-empty final.
+            runCatching {
+                val root = branchFilesRoot()
+                val entries = root.listFiles { f -> f.isDirectory } ?: return@runCatching
+                val branchIds = HashSet<String>()
+                for (f in entries) {
+                    val n = f.name
+                    val idxBak = n.indexOf(".bak-")
+                    val idxTmp = n.indexOf(".tmp-")
+                    val cut = when {
+                        idxBak >= 0 && idxTmp >= 0 -> minOf(idxBak, idxTmp)
+                        idxBak >= 0 -> idxBak
+                        idxTmp >= 0 -> idxTmp
+                        else -> -1
+                    }
+                    if (cut > 0) branchIds.add(n.substring(0, cut))
+                }
+                for (bid in branchIds) {
+                    if (branchFileJournalFile(bid).exists()) continue
+                    if (db.trialBranchDao().get(bid) == null) continue
+                    val finalDir = branchSnapshotDir(bid)
+                    if (!finalDir.isDirectory || finalDir.listFiles().isNullOrEmpty()) {
+                        val bak = entries.firstOrNull { it.isDirectory && it.name.startsWith("$bid.bak-") }
+                        if (bak != null) {
+                            val ok = restoreOldDirectoryToFinal(bid, listOf(bak))
+                            if (ok) {
+                                // Remove only tmp leftovers; keep any additional bak for forensic safety.
+                                for (e in root.listFiles().orEmpty()) {
+                                    if (e.name.startsWith("$bid.tmp-")) makeTreeWritableAndDelete(e)
+                                }
+                                markBranchResultReviewSafe(bid, "启动恢复发现无日志的中断快照目录，已从备份恢复正式目录并标记待核对")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun makeTreeWritableAndDelete(file: File) {
         runCatching {
-            if (file.isDirectory) {
-                file.listFiles()?.forEach { makeTreeWritableAndDelete(it) }
+            val path = file.toPath()
+            if (java.nio.file.Files.isSymbolicLink(path)) {
+                if (runCatching { java.nio.file.Files.deleteIfExists(path) }.getOrDefault(false)) return@runCatching
+                file.delete()
+                return@runCatching
             }
-            file.setWritable(true, false)
+            if (file.isDirectory) {
+                file.setReadable(true, true)
+                file.setExecutable(true, true)
+                file.setWritable(true, true)
+                val children = file.listFiles()
+                if (children != null) {
+                    for (child in children) runCatching { makeTreeWritableAndDelete(child) }
+                }
+            } else {
+                file.setWritable(true, true)
+            }
+            if (file.exists() && !file.delete()) {
+                runCatching { java.nio.file.Files.deleteIfExists(file.toPath()) }
+            }
         }
-        runCatching { file.deleteRecursively() }
     }
 
     private fun frozenWorkspaceForGroupOrNull(baseline: TrialBaselineEntity?): WorkspaceFiles? {
@@ -1312,7 +1693,7 @@ class TrialManager(
 
     // ---- Verified pre-image backup storage on disk (Room v10 schema unchanged; avoids multi-MiB CursorWindow BLOB limits) ----
 
-    private fun adoptionBackupRootDir(): File = File(trialResultRootProvider(), "adoption-backups")
+    private fun adoptionBackupRootDir(): File = File(trialResultRoot, "adoption-backups")
 
     private fun adoptionBackupDirFor(adoptionId: String): File {
         require(adoptionId.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "非法 adoptionId" }
@@ -1588,6 +1969,8 @@ class TrialManager(
                 if (gd.listFiles().isNullOrEmpty()) gd.delete()
             }
         }
+        // N84: reconcile interrupted cross-store branch snapshot swaps (journals + legacy orphan dirs) before adoption checks.
+        runCatching { reconcileAllBranchFileJournals() }
         // Reconcile PREPARED adoption rows left by process death between file write and final DB commit.
         val preparedAds = db.trialAdoptionDao().getByStatus(TrialAdoptionStatuses.PREPARED)
         for (ad in preparedAds) {

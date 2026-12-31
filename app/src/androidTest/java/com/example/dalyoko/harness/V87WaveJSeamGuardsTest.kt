@@ -85,6 +85,8 @@ class V87WaveJSeamGuardsTest {
     }
 
     @Test
+    // T20 unified semantics: snapshot-backed task paused on active provider switch (RESULT_UNKNOWN, 0 runs, PENDING_CONFIRM);
+    // snapshotId==null legacy tasks route to their bound task.providerProfileId independently (covered by queue/exec regression).
     fun t20SwitchingActiveProviderWhileTaskWaitingNeverReroutesTaskToNewProvider(): Unit = runBlocking {
         val db = newDb()
         val c = AppContainer(context, db)

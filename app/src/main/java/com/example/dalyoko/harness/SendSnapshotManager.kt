@@ -27,6 +27,7 @@ data class AdmitResult(val ok: Boolean, val reason: String? = null)
 
 class SendSnapshotManager(private val container: AppContainer) {
     internal var afterCreateQueuedSnapshotCommitHookForTest: (suspend () -> Unit)? = null
+    internal var afterAdmitValidateBeforeCommitHookForTest: (suspend (String) -> Unit)? = null
     private val db get() = container.database
 
     suspend fun createFromPlan(plan: TurnPlan, status: String = SendSnapshotStatuses.PREPARED, ensureBudgetPool: Boolean = true): SendSnapshotEntity =
@@ -102,19 +103,27 @@ class SendSnapshotManager(private val container: AppContainer) {
         plan: TurnPlan,
         clearPreviousRun: Boolean = false,
     ): SendSnapshotEntity = withContext(Dispatchers.IO) {
-        val existing = db.sendSnapshotDao().get(id) ?: return@withContext createFromPlan(plan)
+        val existingBefore = db.sendSnapshotDao().get(id) ?: return@withContext createFromPlan(plan)
+        if (existingBefore.status == SendSnapshotStatuses.CANCELLED) return@withContext existingBefore
         val fresh = createFromPlan(plan, SendSnapshotStatuses.PREPARED, ensureBudgetPool = false)
         if (fresh.id != id) db.sendSnapshotDao().delete(fresh.id)
-        val merged = fresh.copy(
-            id = id,
-            createdAt = existing.createdAt,
-            previousRunId = if (clearPreviousRun) null else existing.previousRunId,
-            resultLeafId = if (clearPreviousRun) null else existing.resultLeafId,
-            pauseReason = null,
-            status = SendSnapshotStatuses.PREPARED,
-        )
-        db.sendSnapshotDao().upsert(merged)
-        merged
+        db.withTransaction {
+            val cur = db.sendSnapshotDao().get(id)
+            if (cur == null || cur.status == SendSnapshotStatuses.CANCELLED) {
+                cur ?: existingBefore
+            } else {
+                val merged = fresh.copy(
+                    id = id,
+                    createdAt = cur.createdAt,
+                    previousRunId = if (clearPreviousRun) null else cur.previousRunId,
+                    resultLeafId = if (clearPreviousRun) null else cur.resultLeafId,
+                    pauseReason = null,
+                    status = SendSnapshotStatuses.PREPARED,
+                )
+                db.sendSnapshotDao().upsert(merged)
+                merged
+            }
+        }
     }
 
     suspend fun createQueuedSnapshot(
@@ -171,7 +180,28 @@ class SendSnapshotManager(private val container: AppContainer) {
         val policy = container.settingsStore.policySnapshot()
         val demo = container.settingsStore.demoModeEnabled.first()
         val baseUrl = baseUrlOverride ?: normalizedBaseUrl(profile.baseUrl)
-        val stamps = draftAttachments.map { it.toStamp() }
+        // N75: when branch has a context checkpoint, project selected checkpoint attachments onto queue manifest too
+        // (preserving DB attachment ids for checkpoint extras so buildPlanForSnapshot allowedAttachmentIds keeps them,
+        // while never picking up checkpoint attachments added AFTER enqueue). Without checkpoint keep exact draft stamps.
+        val stamps: List<AttachmentStamp> = run {
+            val chat = db.conversationDao().get(conversationId)
+            val allRows = db.messageDao().getByConversation(conversationId)
+            val allFiles = db.attachmentDao().getByConversation(conversationId)
+            val safeModel = model.ifBlank { profile.defaultModel }
+            val proj = runCatching {
+                planTurn(
+                    id = conversationId, conversation = chat, all = allRows, attachments = allFiles,
+                    text = draftText, drafts = draftAttachments, model = safeModel, thinking = thinking,
+                    taskMode = permissionMode != AgentPermissionMode.CHAT, permissionMode = permissionMode, providerProfileId = profileId,
+                ).withCheckpointAttachmentSelection(db)
+            }.getOrNull()
+            if (proj != null && proj.selectedAttachmentIds != null) {
+                val draftStampsByPath = draftAttachments.map { it.toStamp() }.associateBy { it.localPath }
+                proj.selectedFiles.map { a -> draftStampsByPath[a.localPath] ?: a.toStamp() }.distinctBy { it.id }
+            } else {
+                draftAttachments.map { it.toStamp() }
+            }
+        }
         val resultLeaf = previousRunId?.let { runId -> resultLeafOf(conversationId, runId) }
         val nowMs = now()
         val cfg = container.settingsStore.budgetConfigSnapshot()
@@ -213,6 +243,8 @@ class SendSnapshotManager(private val container: AppContainer) {
         )
     }
 
+    // checkActiveProfile=true (default): also requires activeProviderId == snap.providerProfileId. Queue and snapshot-backed
+    // scheduled tasks use this conservative check; callers wanting provider-pinned routing pass fixedBranchAnchor / explicit path.
     suspend fun validate(
         id: String,
         checkBranchAnchor: Boolean = true,
@@ -279,7 +311,7 @@ class SendSnapshotManager(private val container: AppContainer) {
                     return@withContext "分支锚点已变化（已离开前一轮结果节点），队列已暂停"
                 }
                 if (targetLeaf != null && targetLeaf != snap.resultLeafId) {
-                    db.sendSnapshotDao().upsert(snap.copy(resultLeafId = targetLeaf, expectedLeaf = targetLeaf, updatedAt = now()))
+                    db.sendSnapshotDao().updateChainLeafIfNotCancelled(snap.id, targetLeaf, targetLeaf, now())
                 }
             }
         }
@@ -307,33 +339,51 @@ class SendSnapshotManager(private val container: AppContainer) {
         null
     }
 
-    suspend fun admit(id: String, fixedBranchAnchor: Boolean = false): AdmitResult = withContext(Dispatchers.IO) {
+    suspend fun admit(id: String, fixedBranchAnchor: Boolean = false): AdmitResult =
+        admitInternal(id, fixedBranchAnchor, mode = 0)
+
+    internal suspend fun admitForAutoQueue(id: String): AdmitResult =
+        admitInternal(id, fixedBranchAnchor = false, mode = 1)
+
+    internal suspend fun admitForManualQueue(id: String): AdmitResult =
+        admitInternal(id, fixedBranchAnchor = false, mode = 2)
+
+    private suspend fun admitInternal(id: String, fixedBranchAnchor: Boolean, mode: Int): AdmitResult = withContext(Dispatchers.IO) {
         val reason = validate(id, fixedBranchAnchor = fixedBranchAnchor)
+        afterAdmitValidateBeforeCommitHookForTest?.invoke(id)
         if (reason != null) {
-            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
-            AdmitResult(false, reason)
-        } else {
-            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.ADMITTED, null, now())
-            AdmitResult(true, null)
+            db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, reason, now())
+            return@withContext AdmitResult(false, reason)
         }
+        val ts = now()
+        val updated = when (mode) {
+            1 -> db.sendSnapshotDao().admitQueuedIfPresent(id, ts)
+            2 -> db.sendSnapshotDao().updateStatusFrom(
+                id, SendSnapshotStatuses.ADMITTED, null, ts,
+                listOf(SendSnapshotStatuses.QUEUED, SendSnapshotStatuses.PAUSED, SendSnapshotStatuses.PREPARED),
+            )
+            else -> db.sendSnapshotDao().admitUnlessCancelled(id, ts)
+        }
+        if (updated == 1) AdmitResult(true, null)
+        else AdmitResult(false, "发送快照已被取消、移除或状态已变化，已阻止准入")
     }
 
     suspend fun admitForExecution(id: String, plan: TurnPlan) = withContext(Dispatchers.IO) {
         val snap = db.sendSnapshotDao().get(id)
         if (snap == null || snap.status != SendSnapshotStatuses.ADMITTED) {
-            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "发送快照未处于已准入状态，已阻止绕过复核执行", now())
+            db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, "发送快照未处于已准入状态，已阻止绕过复核执行", now())
             throw IllegalStateException("发送快照未通过准入校验，已阻止发送（请检查后重试）")
         }
         if (plan.providerProfileId != snap.providerProfileId ||
             plan.preferredModel != snap.model ||
             plan.thinking != snap.thinking
         ) {
-            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, "执行参数与已确认快照不一致", now())
+            db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, "执行参数与已确认快照不一致", now())
             throw IllegalStateException("执行参数与已确认的发送快照不一致，已阻止发送")
         }
         val reason = validate(id, fixedBranchAnchor = plan.fixedBranchAnchor)
         if (reason != null) {
-            db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
+            db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, reason, now())
             throw IllegalStateException(reason)
         }
     }
@@ -373,7 +423,7 @@ class SendSnapshotManager(private val container: AppContainer) {
     }
 
     suspend fun markConsumed(id: String) {
-        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.CONSUMED, null, now())
+        db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.CONSUMED, null, now())
     }
 
     suspend fun markCancelled(id: String) {
@@ -381,16 +431,18 @@ class SendSnapshotManager(private val container: AppContainer) {
     }
 
     suspend fun markPaused(id: String, reason: String) {
-        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.PAUSED, reason, now())
+        db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, reason, now())
     }
 
     suspend fun requeue(id: String, reason: String? = null) {
-        db.sendSnapshotDao().updateStatus(id, SendSnapshotStatuses.QUEUED, reason, now())
+        db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.QUEUED, reason, now())
     }
 
     suspend fun removeFromQueue(snapshotId: String) = withContext(Dispatchers.IO) {
-        db.queuedSendDao().deleteBySnapshot(snapshotId)
-        markCancelled(snapshotId)
+        db.withTransaction {
+            db.queuedSendDao().deleteBySnapshot(snapshotId)
+            markCancelled(snapshotId)
+        }
     }
 
     suspend fun dequeueOnly(snapshotId: String) = withContext(Dispatchers.IO) {
@@ -400,10 +452,10 @@ class SendSnapshotManager(private val container: AppContainer) {
     suspend fun pauseQueuedForConversation(conversationId: String, reason: String) = withContext(Dispatchers.IO) {
         val rows = db.queuedSendDao().getByConversation(conversationId)
         for (q in rows) {
-            val snap = db.sendSnapshotDao().get(q.snapshotId) ?: continue
-            if (snap.status == SendSnapshotStatuses.QUEUED || snap.status == SendSnapshotStatuses.PAUSED) {
-                db.sendSnapshotDao().updateStatus(snap.id, SendSnapshotStatuses.PAUSED, reason, now())
-            }
+            db.sendSnapshotDao().updateStatusFrom(
+                q.snapshotId, SendSnapshotStatuses.PAUSED, reason, now(),
+                listOf(SendSnapshotStatuses.QUEUED, SendSnapshotStatuses.PAUSED),
+            )
         }
     }
 

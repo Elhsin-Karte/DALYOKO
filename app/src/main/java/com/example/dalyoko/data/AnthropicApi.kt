@@ -148,8 +148,8 @@ class AnthropicApi(
                                             val acc = toolBuilders.getOrPut(index) { ToolBlockAccumulator() }
                                             block["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.id = it }
                                             block["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.name = it }
-                                            (block["input"] as? JsonObject)?.takeIf { it.isNotEmpty() }?.let { acc.startInput = it }
-                                            if (block.containsKey("input") && block["input"] !is JsonObject && block["input"] !is kotlinx.serialization.json.JsonNull) acc.rawNonObjectInput = block["input"].toString()
+                                            (block["input"] as? JsonObject)?.let { acc.startInput = it }
+                                            if (block.containsKey("input") && block["input"] !is JsonObject) acc.rawNonObjectInput = block["input"].toString()
                                         }
                                     }
                                 }
@@ -300,7 +300,7 @@ class AnthropicApi(
                             put("type", "tool_result")
                             put("tool_use_id", msg.toolCallId.orEmpty())
                             put("content", msg.content)
-                            if (msg.toolIsError ?: msg.content.startsWith("ERROR:")) put("is_error", true)
+                            put("is_error", msg.toolIsError ?: msg.content.startsWith("ERROR:"))
                         })
                     }
                     AgentRole.USER -> {

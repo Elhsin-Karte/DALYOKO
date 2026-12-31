@@ -346,6 +346,10 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                     reason = "持久任务绑定的发送快照缺失或模型/服务商记录不一致，未启动模型请求，请核对任务环境",
                 )
             }
+            // T20 semantics (consistent with README and T20 tests): snapshot-backed tasks call admit with default
+            // checkActiveProfile=true, so switching active provider or changing bound provider config/credential/demo/policy
+            // pauses with RESULT_UNKNOWN (0 agent_runs, task stays PENDING_CONFIRM). Tasks with snapshotId == null skip this
+            // block and execute on task.providerProfileId (their bound provider) without requiring active-provider equality.
             val admitRes = sendSnapshotManager.admit(snapForExec.id, fixedBranchAnchor = true)
             if (!admitRes.ok) {
                 return com.example.dalyoko.harness.TaskRunOutcome(
@@ -466,9 +470,9 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         val snapId = initialTask.snapshotId ?: return@withContext false
         if (initialTask.state == com.example.dalyoko.data.local.ScheduleStates.RUNNING || initialTask.state == com.example.dalyoko.data.local.ScheduleStates.COMPLETED) return@withContext false
         val snap = database.sendSnapshotDao().get(snapId) ?: return@withContext false
-        val targetLeaf = initialTask.branchLeafId ?: database.conversationDao().get(initialTask.conversationId)?.currentLeafId
+        val targetLeaf = initialTask.branchLeafId
         val plan = try {
-            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf, budgetPoolKeyOverride = "task:scheduled:$taskId")
+            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf, budgetPoolKeyOverride = "task:scheduled:$taskId", forceBranchLeafOverride = true)
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (e: Exception) {

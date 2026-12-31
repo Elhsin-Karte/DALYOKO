@@ -328,6 +328,15 @@ class TaskCoordinator(
                 providerProfileId = profileId, providerLabel = profile.label, providerType = profile.type.name,
                 poolLimitMicros = frozenSnapBudget,
             )
+            val toolErrorByMessageId: Map<String, Boolean> = runCatching {
+                val map = HashMap<String, Boolean>()
+                for (stepRow in db.agentRunDao().getStepsByKindForConversation(id, "TOOL_RESULT_META")) {
+                    val obj = runCatching { org.json.JSONObject(stepRow.detail) }.getOrNull() ?: continue
+                    val mid = obj.optString("messageId", "").takeIf { it.isNotBlank() } ?: continue
+                    if (obj.has("isError")) map[mid] = obj.optBoolean("isError", true)
+                }
+                map
+            }.getOrDefault(emptyMap())
             val request = withContext(com.example.dalyoko.data.budget.AttemptContextElement(uploadBudgetMeta)) {
                 plan.toRequestMessages(
                     canReuseRemoteFileId = { att ->
@@ -347,6 +356,7 @@ class TaskCoordinator(
                             }
                         }
                     },
+                    toolErrorByMessageId = toolErrorByMessageId,
                 )
             }
             val livePolicy = AtomicReference(
@@ -534,13 +544,23 @@ class TaskCoordinator(
                     toolCallsJson = encodeToolCalls(msg.toolCalls), toolCallId = msg.toolCallId, usageJson = msg.usageJson,
                 )
                 if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
+                if (msg.role == AgentRole.TOOL) {
+                    val metaDetail = org.json.JSONObject()
+                        .put("v", 1)
+                        .put("messageId", row.id)
+                        .put("runId", run)
+                        .put("toolCallId", msg.toolCallId.orEmpty())
+                        .put("isError", msg.toolIsError ?: msg.content.startsWith("ERROR:"))
+                        .toString()
+                    db.agentRunDao().addStep(RunStepEntity(newId(), run, "TOOL_RESULT_META", "工具结果结构化状态", metaDetail, now()))
+                }
                 parent = row.id
                 partial = null; lastSave = 0; text.clear(); thinking.clear()
                 lastDeltaUiEmitMs = 0L
                 update(id) { it.copy(streamingContent = "", streamingReasoning = "") }
                 if (msg.role == AgentRole.TOOL) {
                     val call = calls[msg.toolCallId]
-                    val ok = !msg.content.startsWith("ERROR:")
+                    val ok = !(msg.toolIsError ?: msg.content.startsWith("ERROR:"))
                     val label = when {
                         msg.content == AgentEngine.CANCELLED_TOOL_RESULT -> "已取消（已配对）"
                         ok -> "已返回"
