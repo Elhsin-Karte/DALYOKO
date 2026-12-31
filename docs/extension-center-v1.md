@@ -75,4 +75,16 @@
 2. 从扩展中心详情页点「返回聊天使用」只回到聊天页并给出操作提示，不替用户改写当前输入框草稿；用户在输入框输入 `/dk-` 即可从联想中选择已启用模板。
 3. 预览后修改输入框文字、切换分支/服务商/模型/演示环境、停用或升级模板都会使旧预览作废，需要重新触发一次预览（安全设计）。
 4. 已发送的模板文字作为普通 user 消息保存在聊天记录里，后续普通对话仍可能把这段历史文字随上下文发送给模型（界面已明确说明，符合 §7.2.5）。
-5. 未连接真实付费模型 API 做端到端对测（自动化仅用本地回环 HTTP 与假模型，遵守不擅自扣费边界）；未在 ARM64 物理真机上实测扩展中心页面。
+5. 未连接真实付费模型 API 做端到端对测（自动化仅用本地回环 HTTP 与假模型，遵守不擅自扣费边界）；未在 ARM64 物理真机上实测扩展中心页面。## 8. 分支最终干净全量验收结果（实测记录）
+
+- **干净验证代码提交**：`6b6321e44f91866fe0b64f2567f32f32afa5f150`；`app/` 树 SHA `adaf40c1ef150cdd73d117ed4300b899a1c916b6`。记录本节的纯文档收尾提交仅改 `docs/extension-center-v1.md`，其 `app/` 树与干净验证提交逐字节相同；`main`（本地与 GitHub）始终为 `8f27c8eb4ebd3f54fc94cb53bdd594e1a0588aa6` 未做任何提交或推送。
+- **干净 `git archive` 无构建缓存构建**（全新目录 `D:\tmp\dalyoko-ext-branch`，任务 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug --no-build-cache`，构建后临时目录已删除）：
+  - Gradle 退出码 **0**；Debug APK 与 Release APK 均生成成功（未安装任何正式包）。
+  - JVM 单元测试：**371 项，失败 0、错误 0、跳过 2**（非跳过通过 369），共 **75 个** XML 测试套件（本报告脚本已解析全部 XML 求和核对一致）。
+  - Android Lint：**0 Error / 34 Warning / 3 Hint**（与 `main` 冻结代码的 Lint 计数完全一致，零新增 Warning/Error）。
+- **全量隔离仪器测试**（全新目录 `logs/ext-s7/full-instrumented-ext-branch/summary.json`，只操作 `.validation` 隔离包，每类前 `pm clear` + 独立 `am instrument` 进程，模拟器 `Pixel_7_API_36` 软件渲染 `swiftshader_indirect`）：
+  - 测试类总数 **111 个类**（较 `main` 的 107 类净增本功能 4 个仪器测试类）；源码归属校验 `@Test` 声明共 **497 项**（较 `main` 的 479 项净增 18 项）。
+  - **首轮一次通过 111/111 个类、497/497 项测试**（首轮失败类数 **0**，进入复跑类数 **0**，无需复跑；运行器恢复干预记录 `recoveryNotes` 为空）。
+  - 最终覆盖 **111/111 类、497/497 项**；首轮与复跑严格按原统计字段记录，未把任何失败改写为通过。
+- 本功能关键测试均包含在这次干净全量内并全部通过：3 个源码哈希未变的 RED→GREEN 测试类、§7.5 八场景端到端验收类 `ExtensionSection75AcceptanceInstrumentedTest`（含真实 `127.0.0.1` 回环 HTTP 与 `BudgetGate` 账本断言）、扩展中心 UI 测试类，以及 `main` 原有的全部回归测试（含 `V84SendReviewDialogUiInstrumentedTest`、`V87Wave2UiPolishInstrumentedTest` 等）。
+- `debug_antigravity.md` 在最后收尾前复查仍为 **v4**（89,498 字节，SHA-256 前缀 `84487c5dc679`），无新增条目。
