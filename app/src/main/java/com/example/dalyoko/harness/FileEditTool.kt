@@ -44,6 +44,7 @@ object DiffSnippetCodec {
         val all = diffTextLines(before, after)
         val added = all.count { it.kind == DiffKind.RIGHT_ONLY }
         val deleted = all.count { it.kind == DiffKind.LEFT_ONLY }
+        val hidden = if (all.size <= maxLines) 0 else all.size - maxLines
         val shown = if (all.size <= maxLines) all else {
             val head = all.take(maxLines / 2)
             val tail = all.takeLast(maxLines - maxLines / 2)
@@ -51,7 +52,7 @@ object DiffSnippetCodec {
         }
         return buildString {
             append(header).append("（+").append(added).append(" −").append(deleted).append(" 行）\n")
-            append(BEGIN_PREFIX).append(" added=\"").append(added).append("\" deleted=\"").append(deleted).append("\">>>\n")
+            append(BEGIN_PREFIX).append(" added=\"").append(added).append("\" deleted=\"").append(deleted).append("\" truncated=\"").append(hidden).append("\">>>\n")
             for (line in shown) {
                 val prefix = when (line.kind) {
                     DiffKind.SAME -> "  "
@@ -65,27 +66,43 @@ object DiffSnippetCodec {
     }
 
     fun parse(content: String): Parsed? {
-        val beginIdx = content.indexOf(BEGIN_PREFIX)
-        if (beginIdx < 0) return null
-        val beginEnd = content.indexOf(">>>\n", beginIdx).takeIf { it >= 0 } ?: content.indexOf(">>>\r\n", beginIdx)
-        if (beginEnd < 0) return null
-        val newlineEnd = if (content.startsWith(">>>\r\n", beginEnd)) beginEnd + 5 else beginEnd + 4
-        val endIdx = content.indexOf(END_MARKER, newlineEnd)
-        if (endIdx < 0) return null
-        val header = content.substring(0, beginIdx).trim()
+        val beginMatch = BEGIN_LINE_REGEX.find(content) ?: return null
+        val newlineEnd = content.indexOf('\n', beginMatch.range.last).let { if (it < 0) -1 else it + 1 }
+        if (newlineEnd < 0 || newlineEnd >= content.length) return null
+        val endMatch = END_LINE_REGEX.find(content, newlineEnd) ?: return null
+        val header = content.substring(0, beginMatch.range.first).trim()
+        var bodyEnd = endMatch.range.first
+        if (bodyEnd > newlineEnd && content[bodyEnd - 1] == '\n') bodyEnd--
+        if (bodyEnd > newlineEnd && content[bodyEnd - 1] == '\r') bodyEnd--
         val lines = ArrayList<DiffLine>()
-        for (raw in content.substring(newlineEnd, endIdx).trimEnd('\r', '\n').split('\n')) {
-            val text = raw.removeSuffix("\r")
-            when {
-                text.startsWith("+ ") -> lines += DiffLine(DiffKind.RIGHT_ONLY, text.drop(2))
-                text.startsWith("- ") -> lines += DiffLine(DiffKind.LEFT_ONLY, text.drop(2))
-                text.startsWith("  ") -> lines += DiffLine(DiffKind.SAME, text.drop(2))
+        if (bodyEnd > newlineEnd) {
+            for (raw in content.substring(newlineEnd, bodyEnd).split('\n')) {
+                val text = raw.removeSuffix("\r")
+                when {
+                    text.startsWith("+ ") -> lines += DiffLine(DiffKind.RIGHT_ONLY, text.drop(2))
+                    text.startsWith("- ") -> lines += DiffLine(DiffKind.LEFT_ONLY, text.drop(2))
+                    text.startsWith("  ") -> lines += DiffLine(DiffKind.SAME, text.drop(2))
+                }
             }
         }
-        val added = lines.count { it.kind == DiffKind.RIGHT_ONLY }
-        val deleted = lines.count { it.kind == DiffKind.LEFT_ONLY }
-        return Parsed(header = header, lines = lines, added = added, deleted = deleted, truncated = 0)
+        val markerLine = beginMatch.value
+        val addedAttr = ATTR_ADDED_REGEX.find(markerLine)?.groupValues?.get(1)?.toIntOrNull()
+        val deletedAttr = ATTR_DELETED_REGEX.find(markerLine)?.groupValues?.get(1)?.toIntOrNull()
+        val truncAttr = ATTR_TRUNCATED_REGEX.find(markerLine)?.groupValues?.get(1)?.toIntOrNull()
+        val foldedNoticeCount = lines.mapNotNull { ln ->
+            FOLD_COUNT_REGEX.find(ln.text)?.groupValues?.get(1)?.toIntOrNull()
+        }.sum()
+        val added = addedAttr ?: lines.count { it.kind == DiffKind.RIGHT_ONLY }
+        val deleted = deletedAttr ?: lines.count { it.kind == DiffKind.LEFT_ONLY }
+        return Parsed(header = header, lines = lines, added = added, deleted = deleted, truncated = truncAttr ?: foldedNoticeCount)
     }
+
+    private val BEGIN_LINE_REGEX = Regex("(?m)^<<<DALYOKO_DIFF[^\r\n]*>>>\r?$")
+    private val END_LINE_REGEX = Regex("(?m)^<<<END_DALYOKO_DIFF>>>\r?$")
+    private val ATTR_ADDED_REGEX = Regex("added=" + '"' + "([0-9]+)" + '"')
+    private val ATTR_DELETED_REGEX = Regex("deleted=" + '"' + "([0-9]+)" + '"')
+    private val ATTR_TRUNCATED_REGEX = Regex("truncated=" + '"' + "([0-9]+)" + '"')
+    private val FOLD_COUNT_REGEX = Regex("…（中间 ([0-9]+) 行差异已折叠）…")
 }
 
 data class EditPreview(

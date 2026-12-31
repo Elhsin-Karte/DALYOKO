@@ -3,6 +3,7 @@ package com.example.dalyoko.harness
 import java.io.File
 import java.io.IOException
 import java.util.regex.PatternSyntaxException
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -161,6 +162,12 @@ class FileGrepTool(
         val offset = ToolArguments_int(args, "offset", 0, 0, 50_000)
         val maxBytes = ToolArguments_int(args, "maxBytes", DEFAULT_MAX_BYTES, MIN_BYTES, MAX_BYTES_CAP)
         val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+        if (isRegex && hasHighBacktrackPattern(query)) {
+            throw IllegalArgumentException("正则表达式包含高回溯风险的嵌套量词或通配符重复组合，已拒绝执行以防检索线程卡死（请简化为更具体的正则或使用普通文本搜索）")
+        }
+        if (isRegex && hasHighBacktrackPattern(query)) {
+            throw IllegalArgumentException("正则表达式包含高回溯风险的嵌套量词或通配符重复组合，已拒绝执行以防检索线程卡死（请简化为更具体的正则或使用普通文本搜索）")
+        }
         val regex = try {
             if (isRegex) Regex(query, options) else Regex(query, options + RegexOption.LITERAL)
         } catch (e: PatternSyntaxException) {
@@ -191,6 +198,7 @@ class FileGrepTool(
         val envelopeReserve = 220 + basePath.length * 6 + query.length * 2
 
         scan@ for (rel in targetRels.sorted()) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             // Bug 17: read raw bytes up to exact 256 KiB cap instead of ws.readText which clamps to 64 KiB preview limit.
             val bytes = runCatching { ws.readBytesIfExists(rel, MAX_GREP_FILE_BYTES.toLong()) }.getOrNull()
             if (bytes == null || bytes.isEmpty() || !com.example.dalyoko.harness.trial.TrialFormatChecks.isUtf8Text(bytes)) {
@@ -201,6 +209,7 @@ class FileGrepTool(
             var lineNo = 0
             for (line in lines) {
                 lineNo++
+                if ((lineNo and 31) == 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val m = regex.find(line) ?: continue
                 val matchStart = m.range.first
                 val matchEnd = m.range.last + 1
@@ -412,5 +421,55 @@ class FileReadRangeTool(
         const val TOOL_NAME = "files_read_range"
         const val MAX_SOURCE_FILE_BYTES = 8L * 1024 * 1024
         private const val MAX_SINGLE_LINE_CHARS = 4_096
+    }
+}
+
+
+internal fun hasHighBacktrackPattern(query: String): Boolean {
+    val stack = ArrayList<Int>()
+    var inClass = false
+    var i = 0
+    while (i < query.length) {
+        val ch = query[i]
+        if (ch == '\\') {
+            i += 2
+            continue
+        }
+        if (ch == '[') inClass = true else if (ch == ']') inClass = false
+        if (!inClass) {
+            if (ch == '(') {
+                stack.add(i)
+            } else if (ch == ')' && stack.isNotEmpty()) {
+                val start = stack.removeLast()
+                val inner = query.substring(start + 1, i).removePrefix("?:")
+                val (isQuantified, minRep) = readGroupOuterQuantifier(query, i + 1)
+                if (isQuantified) {
+                    val innerHasQuantifier = inner.any { it == '+' || it == '*' } || Regex("\\{\\d").containsMatchIn(inner)
+                    val hasWildcard = inner.contains(".*") || inner.contains(".+")
+                    if (innerHasQuantifier) return true
+                    if (minRep >= 6 && hasWildcard) return true
+                }
+            }
+        }
+        i++
+    }
+    return false
+}
+
+private fun readGroupOuterQuantifier(s: String, startIndex: Int): Pair<Boolean, Int> {
+    var p = startIndex
+    if (p >= s.length) return false to 0
+    return when (s[p]) {
+        '*' -> true to 1000
+        '+' -> true to 1000
+        '{' -> {
+            val close = s.indexOf('}', p + 1)
+            if (close < 0) false to 0 else {
+                val spec = s.substring(p + 1, close)
+                val minRep = spec.substringBefore(',').trim().toIntOrNull() ?: 0
+                if (minRep >= 2) true to minRep else false to minRep
+            }
+        }
+        else -> false to 0
     }
 }

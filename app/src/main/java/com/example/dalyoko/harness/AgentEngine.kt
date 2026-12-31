@@ -18,6 +18,7 @@ class AgentEngine(
     private val approval: ApprovalHandler = ApprovalHandler { _, _ -> false },
     private val maxSteps: Int = 12,
     private val deniedToolResult: (ToolCall) -> String = { "ERROR: Tool call denied by user." },
+    private val hooks: List<AgentHook> = emptyList(),
 ) {
     suspend fun run(
         initialMessages: List<AgentMessage>,
@@ -30,6 +31,12 @@ class AgentEngine(
         val messages = initialMessages.toMutableList()
         val steps = mutableListOf<AgentStep>()
         val unanswered = LinkedHashSet<String>()
+        val doomLoop = ToolDoomLoopDetector()
+
+        suspend fun finish(res: AgentResult): AgentResult {
+            hooks.forEach { h -> runCatching { h.onStop(res.stopReason, res.steps) } }
+            return res
+        }
 
         suspend fun emit(msg: AgentMessage) {
             if (msg.role == AgentRole.TOOL) msg.toolCallId?.let { unanswered.remove(it) }
@@ -54,6 +61,7 @@ class AgentEngine(
 
         var nextKindOverride: String? = null
         suspend fun callModel(req: ModelRequest, kind: String?): ModelResponse {
+            hooks.forEach { h -> runCatching { h.beforeModel(req.messages, req.tools) } }
             val ctx = currentCoroutineContext()[com.example.dalyoko.data.budget.AttemptContextElement]
             return if (ctx != null) {
                 withContext(
@@ -126,7 +134,7 @@ class AgentEngine(
                     if (error is com.example.dalyoko.data.budget.BudgetExceededException) throw error
                     val detail = com.example.dalyoko.data.redactSecrets(error.message ?: error.javaClass.simpleName).take(500)
                     steps += AgentStep(AgentStepKind.ERROR, "模型调用失败", detail)
-                    return AgentResult(null, steps, AgentStopReason.MODEL_ERROR)
+                    return finish(AgentResult(null, steps, AgentStopReason.MODEL_ERROR))
                 } ?: continue
                 modelCalls++
                 currentCoroutineContext().ensureActive()
@@ -163,7 +171,7 @@ class AgentEngine(
                         }
                     }
                     val leftoverAtTrunc = steerInbox?.drain().orEmpty()
-                    return AgentResult(response.content, steps, AgentStopReason.TRUNCATED, leftoverSteers = leftoverAtTrunc)
+                    return finish(AgentResult(response.content, steps, AgentStopReason.TRUNCATED, leftoverSteers = leftoverAtTrunc))
                 }
 
                 if (response.toolCalls.isEmpty()) {
@@ -174,7 +182,7 @@ class AgentEngine(
                             "服务商流式结束但未返回有效助手正文（可能仅含结束标记、usage 或推理片段），未记为成功完成，后续自动队列将暂停，真实费用记录已保留",
                         )
                         val lateSteerEmpty = steerInbox?.drain().orEmpty()
-                        return AgentResult(null, steps, AgentStopReason.EMPTY_RESPONSE, leftoverSteers = lateSteerEmpty)
+                        return finish(AgentResult(null, steps, AgentStopReason.EMPTY_RESPONSE, leftoverSteers = lateSteerEmpty))
                     }
                     val assistant = AgentMessage(
                         role = AgentRole.ASSISTANT,
@@ -190,7 +198,7 @@ class AgentEngine(
                         continue
                     }
                     steps += AgentStep(AgentStepKind.FINAL, "最终回答", response.content)
-                    return AgentResult(response.content, steps, AgentStopReason.COMPLETED, leftoverSteers = lateSteer)
+                    return finish(AgentResult(response.content, steps, AgentStopReason.COMPLETED, leftoverSteers = lateSteer))
                 }
 
                 val assistant = AgentMessage(
@@ -203,6 +211,7 @@ class AgentEngine(
                 emit(assistant)
                 unanswered += response.toolCalls.map { it.id }
 
+                var doomHaltReason: String? = null
                 for (call in response.toolCalls) {
                     currentCoroutineContext().ensureActive()
                     val tool = tools.find(call.name)
@@ -218,6 +227,20 @@ class AgentEngine(
                     if (argValidationError != null) {
                         steps += AgentStep(AgentStepKind.ERROR, "工具参数非法已拒绝执行", "${call.name}: $argValidationError")
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Invalid tool arguments (tool NOT executed): $argValidationError", toolCallId = call.id, toolIsError = true))
+                        continue
+                    }
+
+                    var hookBlockReason: String? = null
+                    for (h in hooks) {
+                        val r = runCatching { h.beforeTool(call, tool.spec, call.argumentsJson) }.getOrNull()
+                        if (r != null) {
+                            hookBlockReason = r
+                            break
+                        }
+                    }
+                    if (hookBlockReason != null) {
+                        steps += AgentStep(AgentStepKind.ERROR, "工具被扩展钩子拦截", hookBlockReason)
+                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool call blocked by extension hook (NOT executed): $hookBlockReason", toolCallId = call.id, toolIsError = true))
                         continue
                     }
 
@@ -238,21 +261,38 @@ class AgentEngine(
                     } catch (error: Exception) {
                         val detail = error.message ?: "未知错误"
                         val errMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
+                        val loopReason = doomLoop.recordFailure("${tool.spec.name}\n${call.argumentsJson.trim()}", detail)
+                        if (loopReason != null && doomHaltReason == null) doomHaltReason = loopReason
                         steps += AgentStep(AgentStepKind.ERROR, "工具执行失败", detail)
                         emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool execution failed: $detail", toolCallId = call.id, toolIsError = true, toolDurationMs = errMs))
                         steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具错误 ${tool.spec.name}", detail)
+                        if (doomHaltReason != null) break
                         continue
                     }
                     // A persistence error after a successful side effect must abort the turn, not trigger a retry.
                     val okMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
-                    emit(AgentMessage(AgentRole.TOOL, result, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs))
-                    steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", result)
+                    doomLoop.recordSuccess()
+                    var finalResult = result
+                    for (h in hooks) {
+                        val replaced = runCatching { h.afterTool(call, tool.spec, finalResult, false, okMs) }.getOrNull()
+                        if (replaced != null) finalResult = replaced
+                    }
+                    emit(AgentMessage(AgentRole.TOOL, finalResult, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs, toolTruncated = finalResult != result))
+                    steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", finalResult)
+                }
+                if (doomHaltReason != null) {
+                    for (pendingId in unanswered.toList()) {
+                        emit(AgentMessage(AgentRole.TOOL, CANCELLED_TOOL_RESULT, toolCallId = pendingId, toolIsError = true))
+                    }
+                    steps += AgentStep(AgentStepKind.ERROR, "检测到重复失败死循环", doomHaltReason!!)
+                    val leftoverLoop = steerInbox?.drain().orEmpty()
+                    return finish(AgentResult(null, steps, AgentStopReason.TOOL_ERROR, leftoverSteers = leftoverLoop))
                 }
             }
 
             steps += AgentStep(AgentStepKind.ERROR, "达到最大模型调用次数", maxSteps.toString())
             val leftoverAtMax = steerInbox?.drain().orEmpty()
-            return AgentResult(null, steps, AgentStopReason.MAX_STEPS, leftoverSteers = leftoverAtMax)
+            return finish(AgentResult(null, steps, AgentStopReason.MAX_STEPS, leftoverSteers = leftoverAtMax))
         } catch (cancel: CancellationException) {
             // Keep tool_calls and role=tool strictly paired even when the turn is aborted mid-batch.
             withContext(NonCancellable) {
@@ -261,6 +301,7 @@ class AgentEngine(
                         role = AgentRole.TOOL,
                         content = CANCELLED_TOOL_RESULT,
                         toolCallId = id,
+                        toolIsError = true,
                     )
                     unanswered.remove(id)
                     messages += pending

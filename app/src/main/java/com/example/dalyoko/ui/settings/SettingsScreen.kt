@@ -173,6 +173,13 @@ fun SettingsScreen(
                             Text(tool.spec.name, style = MaterialTheme.typography.titleSmall)
                             Text(riskLabel(tool.spec.risk), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             Text(tool.spec.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (tool.spec.name == "terminal_run" && tool.spec.name !in disabledTools) {
+                                Text(
+                                    "安全提示：终端命令以本应用沙箱权限运行，可读取应用私有目录中的数据库与凭据密文（不是 root 隔离沙箱）。请仅执行你信任的命令；开启后每次调用仍需审批，超时或停止时会连同派生子进程一并结束。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
                         }
                         Switch(checked = tool.spec.name !in disabledTools, onCheckedChange = { enabled -> viewModel.setToolEnabled(tool.spec.name, enabled) })
                     }

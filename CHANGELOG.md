@@ -2,6 +2,16 @@
 
 
 
+
+## Antigravity 静态审查修复 Wave 3（BUG-7 / BUG-8 / BUG-15 / BUG-16 与 Harness 死循环防护、生命周期 Hook）
+
+- **启动初始化顺序（BUG-7）**：`AppContainer` 启动时的 `persistentTaskScheduler.recoverOnStartup()` 与 `trialManager.recoverOnStartup()` 改为在同一协程内先 `recovered.await()`（数据库中断标记与迁移断电恢复完成）并等待首次 DataStore 配置（演示开关、服务商列表）就绪后再顺序执行，不再与库恢复并发启动，也不再在启动任务中提前触碰懒加载单例；保留 `isDemoModeActive()` 等同步读取接口并如实说明首次 DataStore 发射前的异步填充窗口（核心读写路径均通过 `Flow.first()` 取最新值）。
+- **终端子进程清理与风险提示（BUG-8）**：`TerminalRunTool` 在超时、协程取消及 `finally` 清理时不再只调用 `process.destroyForcibly()` 杀 `/system/bin/sh`——新增通过 `/proc/<pid>/stat` ppid 树收集同 UID 派生后代进程（兼容 Android `java.lang.UNIXProcess` 私有 `pid` 字段读取），先杀后代再杀根进程（两遍扫描捕获新建子进程），正常结束路径也清理残留子进程，解决孤儿后台循环继续占 CPU/写文件及持有管道问题；Android `UNIXProcess` 无公开 `pid()` 方法的限制已实测处理，非 Android 平台回退原有 `destroyForcibly`。设置页开启 `terminal_run` 时新增红色安全提示，明确说明其以 App 沙箱权限运行、可读取应用私有目录数据库与凭据密文（非 root 隔离沙箱），工具仍默认禁用且每次调用需审批。
+- **文件检索 ReDoS 与取消检查（BUG-15）**：`FileGrepTool` 新增正则结构预检 `hasHighBacktrackPattern`（在零新增依赖前提下拦截嵌套量词 `(a+)+` 与高次数通配符组重复如 `^(?:.*a){30}$`——后者实测在 JDK 25 OpenJDK 与 Android ICU 两端均造成超 1.5 秒卡死，而常见 `(a+)+$` 已被新引擎自动占有优化所以未卡死，如实区分），命中时抛带中文说明的 `IllegalArgumentException` 且不进入匹配；文件循环与每 32 行循环加入 `ensureActive()` 使协程取消及时生效。保留 Java/Android 自带 Pattern 引擎，未引入 RE2J 等新依赖。
+- **Diff 编码与解析一致性（BUG-16）**：`DiffSnippetCodec.encode` 在标记头写入真实 `truncated` 折叠行数；`parse` 改为只匹配**行首独立标记行**（正文行带 `+ `/`- `/`  ` 前缀，其中的 `<<<END_DALYOKO_DIFF>>>` 子串不再导致提前截断），计数优先采用头部声明的总 `added`/`deleted`/`truncated`（无 `truncated` 属性的旧字符串从折叠提示行推导），同时保持未截断时计数不变与 `lines` 可见行结构兼容。
+- **Harness 可扩展性与防死循环（对应外部报告第 6 节 #1、#3 与推荐优先级）**：新增轻量 `AgentHook`（`beforeModel` / `beforeTool` 可否决未执行工具 / `afterTool` 可后处理输出 / `onStop`）与 `ToolOutputSpillHook`（超大输出写外部文件、上下文只留首尾摘要+路径并标 `toolTruncated`）。`AgentEngine` 与 `TaskCoordinator` 支持注入钩子列表，**默认空列表完全透传**（不改变既有工具输出契约），钩子异常用 `runCatching` 隔离绝不破坏工具结果配对或丢失成功结果。`ToolDoomLoopDetector` 在连续 4 次同参同错失败或连续 3 轮双工具固定错误交替时提前停机（复用既有 `TOOL_ERROR` 映射 FAILED），停机前排空补齐当前批次剩余 `unanswered` 工具结果，严格保证 `tool_calls` 配对完整。
+- **第 6 节中经核对未改动的建议（保留边界并说明原因）**：①不扩展子代理 `CHILD_TOOL_NAMES` 加入 `files_grep` 等工具——`V8BossAcceptanceInstrumentedTest` 明确断言「子代理白名单不应因 V8 扩张」，`ExecutionPolicy` 子代理工具集同步依赖它；②不在 `AgentEngine` 做并行只读工具执行——当前 `steps`/`messages`/`unanswered` 共享可变列表、`ApprovalHandler` 顺序与 Steer 插话取消窗口均依赖串行确定性，强行并行存在并发修改与审批竞态；③跨进程断点按步恢复、`run_steps` 父子 Span 表/列、MCP 动态插件运行时按 Room v11 与既定边界留待专门设计。
+
 ## Antigravity 静态审查修复 Wave 2（BUG-5 / BUG-6 / BUG-9 / BUG-10 / BUG-13 协议、预算与网页抓取）
 
 - **结构化工具结果标记与 Anthropic `is_error`（BUG-5 / Section 6 #5）**：`AgentMessage` 新增默认参数 `toolIsError: Boolean? = null`、`toolDurationMs: Long? = null`、`toolTruncated: Boolean? = null`（纯内存 DTO，不进 Room 表）；`AgentEngine` 在工具成功执行（即使返回文本以 `"ERROR:"` 开头）标 `toolIsError=false` 并记录真实执行毫秒数，在工具不存在、参数非法、审批拒绝与执行异常分支显式标 `toolIsError=true`；`AnthropicApi` 改为优先读取结构化标记（未设置时保留旧前缀回退兼容历史回放），彻底消除「日志正文以 ERROR: 开头被误报工具失败」的假阳性与中文拒绝/失败提示漏标 `is_error` 的假阴性。

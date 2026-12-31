@@ -94,11 +94,11 @@ class TerminalRunTool(
             start()
         }
 
-        // Cancelling the calling coroutine kills the process even while waitFor() is
+        // Cancelling the calling coroutine kills the process tree even while waitFor() is
         // blocked; the polling loop below also checks cancellation explicitly.
         val completion = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                runCatching { process.destroyForcibly() }
+                runCatching { killProcessTree(process) }
             }
         }
         try {
@@ -113,7 +113,9 @@ class TerminalRunTool(
                 coroutineContext.ensureActive()
             }
             if (!finished) {
-                runCatching { process.destroyForcibly() }
+                runCatching { killProcessTree(process) }
+            } else {
+                runCatching { killRemainingChildrenOf(process) }
             }
             reader.join(READER_JOIN_MS)
             if (reader.isAlive) {
@@ -146,6 +148,7 @@ class TerminalRunTool(
             }
         } finally {
             completion?.dispose()
+            runCatching { killProcessTree(process) }
             if (process.isAlive) {
                 runCatching { process.destroyForcibly() }
             }
@@ -168,5 +171,88 @@ class TerminalRunTool(
 
         private fun formatTimeout(millis: Long): String =
             if (millis % 1_000L == 0L) "${millis / 1_000L}s" else "${millis}ms"
+
+        internal fun killProcessTree(root: Process) {
+            val rootPid = readProcessPid(root)
+            if (rootPid == null) {
+                runCatching { root.destroyForcibly() }
+                return
+            }
+            repeat(2) {
+                val kids = collectDescendantPids(rootPid)
+                for (pid in kids.asReversed()) killPidSafely(pid)
+                runCatching { root.destroyForcibly() }
+                if (it == 0) runCatching { Thread.sleep(40L) }
+            }
+        }
+
+        internal fun killRemainingChildrenOf(root: Process) {
+            val rootPid = readProcessPid(root) ?: return
+            val kids = collectDescendantPids(rootPid)
+            for (pid in kids.asReversed()) killPidSafely(pid)
+        }
+
+        private fun readProcessPid(p: Process): Int? {
+            var cls: Class<*>? = p.javaClass
+            while (cls != null) {
+                val value = runCatching {
+                    val field = cls.getDeclaredField("pid")
+                    field.isAccessible = true
+                    (field.get(p) as Number).toInt()
+                }.getOrNull()
+                if (value != null) return value
+                cls = cls.superclass
+            }
+            return null
+        }
+
+        private fun readPpidMap(): Map<Int, Int> {
+            val proc = File("/proc")
+            if (!proc.isDirectory) return emptyMap()
+            val out = HashMap<Int, Int>()
+            val entries = proc.listFiles() ?: return emptyMap()
+            for (e in entries) {
+                val pid = e.name.toIntOrNull() ?: continue
+                runCatching {
+                    val txt = File(e, "stat").readText()
+                    val closeIdx = txt.lastIndexOf(')')
+                    if (closeIdx > 0 && closeIdx + 2 < txt.length) {
+                        val parts = txt.substring(closeIdx + 2).split(' ')
+                        val ppid = parts.getOrNull(1)?.toIntOrNull()
+                        if (ppid != null) out[pid] = ppid
+                    }
+                }
+            }
+            return out
+        }
+
+        internal fun collectDescendantPids(rootPid: Int): List<Int> {
+            val ppidOf = readPpidMap()
+            if (ppidOf.isEmpty()) return emptyList()
+            val byParent = HashMap<Int, MutableList<Int>>()
+            for ((child, parent) in ppidOf) byParent.getOrPut(parent) { ArrayList() }.add(child)
+            val result = ArrayList<Int>()
+            val queue = ArrayDeque<Int>()
+            val seen = HashSet<Int>()
+            queue.add(rootPid)
+            seen.add(rootPid)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                for (kid in byParent[cur].orEmpty()) {
+                    if (seen.add(kid)) {
+                        result.add(kid)
+                        queue.add(kid)
+                    }
+                }
+            }
+            return result
+        }
+
+        private fun killPidSafely(pid: Int) {
+            runCatching { android.os.Process.killProcess(pid) }
+            runCatching {
+                ProcessBuilder("kill", "-9", pid.toString()).start()
+            }
+        }
     }
 }

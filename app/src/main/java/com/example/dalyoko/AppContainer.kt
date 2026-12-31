@@ -50,6 +50,9 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
     }
     val deepSeekApi: DeepSeekApi by lazy { DeepSeekApi(httpClient, budgetGate = budgetGate) }
 
+    private val initialSettingsReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private val startupRecoveryDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     @Volatile
     private var demoModeActive: Boolean = false
 
@@ -89,20 +92,33 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
     }
 
     init {
+        val pendingFirstEmissions = java.util.concurrent.atomic.AtomicInteger(2)
         appScope.launch {
-            settingsStore.demoModeEnabled.collect { demoModeActive = it }
+            settingsStore.demoModeEnabled.collect {
+                demoModeActive = it
+                if (pendingFirstEmissions.decrementAndGet() == 0) initialSettingsReady.complete(Unit)
+            }
         }
         appScope.launch {
             settingsStore.providerProfiles.collect { list ->
                 profilesById = list.associateBy { it.id }
+                if (pendingFirstEmissions.decrementAndGet() == 0) initialSettingsReady.complete(Unit)
             }
         }
         appScope.launch {
-            runCatching { persistentTaskScheduler.recoverOnStartup() }
+            try {
+                recovered.await()
+                runCatching { initialSettingsReady.await() }
+                runCatching { persistentTaskScheduler.recoverOnStartup() }
+                runCatching { trialManager.recoverOnStartup() }
+            } finally {
+                startupRecoveryDone.complete(Unit)
+            }
         }
-        appScope.launch {
-            runCatching { trialManager.recoverOnStartup() }
-        }
+    }
+
+    internal suspend fun awaitStartupRecoveryForTest() {
+        startupRecoveryDone.await()
     }
 
     val persistentDraftStore: com.example.dalyoko.harness.PersistentDraftStore by lazy {

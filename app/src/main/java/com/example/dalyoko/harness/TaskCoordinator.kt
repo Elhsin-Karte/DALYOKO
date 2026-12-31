@@ -63,6 +63,7 @@ class TaskCoordinator(
     private val tools: () -> List<Tool> = { ToolCatalog.tools },
     private val loadKeyForProfile: ((String) -> String?)? = null,
     private val profileProvider: ((String) -> ProviderProfile?)? = null,
+    private val agentHooks: () -> List<AgentHook> = { emptyList() },
 ) : SessionBackend {
     private val db = container.database
     private val repo = container.repository
@@ -445,6 +446,7 @@ class TaskCoordinator(
                     if (call.name == AskUserQuestionTool.TOOL_NAME) AskUserQuestionTool.DECLINED_TOOL_RESULT
                     else "ERROR: Tool call denied by user."
                 },
+                hooks = agentHooks(),
             )
             val workspaceReadable = plan.toolWhitelist == null || allowed.any { it.spec.name in setOf("files_read", "files_read_range", SkillReadTool.TOOL_NAME) }
             val skillContextSection = if (startPolicy.systemPromptAllowed() && workspaceReadable) {
