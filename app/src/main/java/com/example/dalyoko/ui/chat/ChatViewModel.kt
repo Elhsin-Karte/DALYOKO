@@ -46,6 +46,7 @@ internal var afterScheduledDraftCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterPrepareSnapshotBeforeReviewHookForTest: (suspend () -> Unit)? = null
 internal var afterInterruptSnapshotBeforeStartHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreClearBeforeMainHookForTest: (suspend () -> Unit)? = null
+internal var afterEnqueueCopyBeforeRecheckHookForTest: (suspend (String) -> Unit)? = null
 
 class ChatViewModel(
     private val container: AppContainer,
@@ -973,10 +974,31 @@ class ChatViewModel(
         repo.updateConversationModel(id, model)
         container.settingsStore.setDefaultModel(model)
     }
+    private val branchSwitchSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private suspend fun <T> withBranchSwitchSeq(block: suspend () -> T): T {
+        branchSwitchSeq.incrementAndGet()
+        try {
+            return block()
+        } finally {
+            branchSwitchSeq.incrementAndGet()
+        }
+    }
+
+    private suspend fun readStableBranchLeaf(): Pair<Long, String?> {
+        while (true) {
+            val s1 = branchSwitchSeq.get()
+            val leaf = repo.getConversation(id)?.currentLeafId
+            val s2 = branchSwitchSeq.get()
+            if (s1 == s2 && s1 % 2L == 0L) return s1 to leaf
+            kotlinx.coroutines.yield()
+        }
+    }
+
     fun select(target: String) = operate {
         val row = repo.getMessage(target)
         require(row?.conversationId == id && row.role != MessageRoles.TOOL && row.toolCallsJson == null) { "请选择完整的问题或回答" }
-        repo.updateCurrentLeaf(id, target)
+        withBranchSwitchSeq { repo.updateCurrentLeaf(id, target) }
         snapshotManager.pauseQueuedForConversation(id, "已手动切换分支，队列已暂停")
     }
     fun rename(title: String) = operate { if (title.isNotBlank()) repo.updateConversationTitle(id, title.trim()) }
@@ -1321,30 +1343,31 @@ class ChatViewModel(
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 enqueueMutex.withLock {
-                    data class CapturedEnv(val cred: String, val demo: Boolean, val rev: Long, val prevRun: String?, val leaf: String?)
+                    data class CapturedEnv(val cred: String, val demo: Boolean, val rev: Long, val prevRun: String?, val leaf: String?, val branchSeq: Long)
                     val before = withContext(Dispatchers.IO) {
                         container.recovered.await()
                         val cred = container.apiKeyStore.credentialVersion(capturedProfileId)
                         val demo = container.settingsStore.demoModeEnabled.first()
                         val rev = container.settingsStore.policySnapshot().revision
                         val prevRun = container.database.agentRunDao().getLatestForConversation(id)?.id
-                        val leaf = repo.getConversation(id)?.currentLeafId
-                        CapturedEnv(cred, demo, rev, prevRun, leaf)
+                        val (branchSeq, leaf) = readStableBranchLeaf()
+                        CapturedEnv(cred, demo, rev, prevRun, leaf, branchSeq)
                     }
                     val copied = withContext(Dispatchers.IO) { copyForQueue(dirId, files) }
+                    afterEnqueueCopyBeforeRecheckHookForTest?.invoke(dirId)
                     withContext(Dispatchers.IO) {
                         val credAfter = container.apiKeyStore.credentialVersion(capturedProfileId)
                         val demoAfter = container.settingsStore.demoModeEnabled.first()
                         val revAfter = container.settingsStore.policySnapshot().revision
                         val profileAfter = activeProfile.value
-                        val leafAfter = repo.getConversation(id)?.currentLeafId
+                        val branchSeqAfter = readStableBranchLeaf().first
                         fun normBase(u: String): String = runCatching { com.example.dalyoko.data.ProviderBaseUrlValidator.normalize(u) }.getOrElse { u }
                         val diffs = mutableListOf<String>()
                         if (profileAfter.id != capturedProfileId || normBase(profileAfter.baseUrl) != normBase(capturedBaseUrl)) diffs += "服务商已切换"
                         if (demoAfter != before.demo) diffs += "离线演示模式已切换"
                         if (revAfter != before.rev) diffs += "权限或工具授权已变化"
                         if (credAfter != before.cred) diffs += "凭据已变化"
-                        if (leafAfter != before.leaf) diffs += "分支位置已变化"
+                        if (branchSeqAfter != before.branchSeq) diffs += "分支位置已变化"
                         val changed = diffs.isNotEmpty()
                         snapshotManager.createQueuedSnapshot(
                             conversationId = id,
@@ -1764,12 +1787,14 @@ class ChatViewModel(
                         v6InputTokens = rootUser.content.length.toLong() / 4L,
                         createdAt = nowMs,
                     )
-                    container.database.withTransaction {
-                        val current = repo.getConversation(id)
-                        require(current?.currentLeafId == expectedLeaf) { "压缩期间分支已变化，未写入检查点，请重试" }
-                        container.database.messageDao().insertAll(listOf(rootUser, ack))
-                        container.database.conversationDao().updateLeaf(id, ack.id, nowMs + 1)
-                        container.database.contextCheckpointMetaDao().upsert(metaEntity)
+                    withBranchSwitchSeq {
+                        container.database.withTransaction {
+                            val current = repo.getConversation(id)
+                            require(current?.currentLeafId == expectedLeaf) { "压缩期间分支已变化，未写入检查点，请重试" }
+                            container.database.messageDao().insertAll(listOf(rootUser, ack))
+                            container.database.conversationDao().updateLeaf(id, ack.id, nowMs + 1)
+                            container.database.contextCheckpointMetaDao().upsert(metaEntity)
+                        }
                     }
                 }
                 uiMessage.emit("已压缩 ${branchPath.size} 条历史为新分支（旧分支完整保留在分支树中）")
@@ -2135,21 +2160,23 @@ class ChatViewModel(
                     createdAt = nowMs + 1, status = "COMPLETED",
                 )
                 withContext(Dispatchers.IO) {
-                    container.database.withTransaction {
-                        val current = repo.getConversation(id)
-                        require(current?.currentLeafId == expectedLeaf) { "生成期间分支已变化，未写入检查点，请重试" }
-                        container.database.messageDao().insertAll(listOf(rootUser, ack))
-                        container.database.conversationDao().updateLeaf(id, ack.id, nowMs + 1)
-                        container.database.contextCheckpointMetaDao().upsert(
-                            ContextCheckpointMetaEntity(
-                                id = rootUser.id, conversationId = id, sourceLeafId = expectedLeaf, rootMessageId = rootUser.id,
-                                summaryItemsJson = v6Json.encodeToString(summaryItems),
-                                selectedToolGroupsJson = v6Json.encodeToString(draft.selectedToolGroups.toList()),
-                                selectedAttachmentIdsJson = v6Json.encodeToString(draft.selectedAttachmentIds.toList()),
-                                recentTurns = draft.recentTurns, v4InputTokens = bundle.v4InputTokens, v6InputTokens = bundle.v6InputTokens,
-                                createdAt = nowMs,
-                            ),
-                        )
+                    withBranchSwitchSeq {
+                        container.database.withTransaction {
+                            val current = repo.getConversation(id)
+                            require(current?.currentLeafId == expectedLeaf) { "生成期间分支已变化，未写入检查点，请重试" }
+                            container.database.messageDao().insertAll(listOf(rootUser, ack))
+                            container.database.conversationDao().updateLeaf(id, ack.id, nowMs + 1)
+                            container.database.contextCheckpointMetaDao().upsert(
+                                ContextCheckpointMetaEntity(
+                                    id = rootUser.id, conversationId = id, sourceLeafId = expectedLeaf, rootMessageId = rootUser.id,
+                                    summaryItemsJson = v6Json.encodeToString(summaryItems),
+                                    selectedToolGroupsJson = v6Json.encodeToString(draft.selectedToolGroups.toList()),
+                                    selectedAttachmentIdsJson = v6Json.encodeToString(draft.selectedAttachmentIds.toList()),
+                                    recentTurns = draft.recentTurns, v4InputTokens = bundle.v4InputTokens, v6InputTokens = bundle.v6InputTokens,
+                                    createdAt = nowMs,
+                                ),
+                            )
+                        }
                     }
                 }
                 val genDesc = if (stats.localGenerated > 0 && stats.modelCallsMade == 0) {
@@ -2187,7 +2214,9 @@ class ChatViewModel(
                 }
                 val branchRows = reconstructPath(rows, effectiveBranch)
                 val finalLeaf = if (branchRows.any { it.id == messageId }) messageId else effectiveBranch
-                container.database.conversationDao().updateLeaf(id, finalLeaf, System.currentTimeMillis())
+                withBranchSwitchSeq {
+                    container.database.conversationDao().updateLeaf(id, finalLeaf, System.currentTimeMillis())
+                }
                 withContext(Dispatchers.Main) { uiMessage.emit("已跳转定位到原文消息 ${messageId.take(8)}（非破坏切换分支锚点，可随时切回）") }
             }
         }
