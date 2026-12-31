@@ -243,6 +243,8 @@ class SendSnapshotManager(private val container: AppContainer) {
         )
     }
 
+    // checkActiveProfile=true (default): also requires activeProviderId == snap.providerProfileId. Queue and snapshot-backed
+    // scheduled tasks use this conservative check; callers wanting provider-pinned routing pass fixedBranchAnchor / explicit path.
     suspend fun validate(
         id: String,
         checkBranchAnchor: Boolean = true,

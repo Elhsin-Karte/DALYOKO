@@ -345,6 +345,10 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
                     reason = "持久任务绑定的发送快照缺失或模型/服务商记录不一致，未启动模型请求，请核对任务环境",
                 )
             }
+            // T20 semantics (consistent with README and T20 tests): snapshot-backed tasks call admit with default
+            // checkActiveProfile=true, so switching active provider or changing bound provider config/credential/demo/policy
+            // pauses with RESULT_UNKNOWN (0 agent_runs, task stays PENDING_CONFIRM). Tasks with snapshotId == null skip this
+            // block and execute on task.providerProfileId (their bound provider) without requiring active-provider equality.
             val admitRes = sendSnapshotManager.admit(snapForExec.id, fixedBranchAnchor = true)
             if (!admitRes.ok) {
                 return com.example.dalyoko.harness.TaskRunOutcome(
