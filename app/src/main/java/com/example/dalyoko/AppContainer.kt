@@ -465,9 +465,9 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
         val snapId = initialTask.snapshotId ?: return@withContext false
         if (initialTask.state == com.example.dalyoko.data.local.ScheduleStates.RUNNING || initialTask.state == com.example.dalyoko.data.local.ScheduleStates.COMPLETED) return@withContext false
         val snap = database.sendSnapshotDao().get(snapId) ?: return@withContext false
-        val targetLeaf = initialTask.branchLeafId ?: database.conversationDao().get(initialTask.conversationId)?.currentLeafId
+        val targetLeaf = initialTask.branchLeafId
         val plan = try {
-            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf, budgetPoolKeyOverride = "task:scheduled:$taskId")
+            sendSnapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = targetLeaf, budgetPoolKeyOverride = "task:scheduled:$taskId", forceBranchLeafOverride = true)
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (e: Exception) {

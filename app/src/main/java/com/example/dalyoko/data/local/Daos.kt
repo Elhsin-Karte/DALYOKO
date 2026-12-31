@@ -171,6 +171,9 @@ interface AgentRunDao {
 
     @Query("SELECT * FROM run_steps WHERE runId = :runId ORDER BY createdAt ASC, id ASC")
     suspend fun getSteps(runId: String): List<RunStepEntity>
+
+    @Query("SELECT s.* FROM run_steps s INNER JOIN agent_runs r ON s.runId = r.id WHERE r.conversationId = :conversationId AND s.kind = :kind ORDER BY s.createdAt ASC, s.id ASC")
+    suspend fun getStepsByKindForConversation(conversationId: String, kind: String): List<RunStepEntity>
 }
 
 @Dao

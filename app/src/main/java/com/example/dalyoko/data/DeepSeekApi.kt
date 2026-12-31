@@ -188,6 +188,9 @@ class DeepSeekApi(
                             val reasoning = StringBuilder()
                             val toolBuilders = LinkedHashMap<String, StreamingToolCallAccumulator>()
                             var lastTouchedSlotKey: String? = null
+                            val slotKeyByIndex = HashMap<Int, String>()
+                            val slotKeyById = HashMap<String, String>()
+                            var batchSlotConflictOrAmbiguity = false
                             var usage: JsonObject? = null
                             var completed = false
                             var sawFinishReason: String? = null
@@ -245,23 +248,50 @@ class DeepSeekApi(
                                 }
 
                                 delta.toolCalls?.forEach { fragment ->
-                                    val slotKey = when {
-                                        fragment.index != null -> "idx:${fragment.index}"
-                                        !fragment.id.isNullOrBlank() -> "id:${fragment.id}"
+                                    val fragIdx = fragment.index
+                                    val fragId = fragment.id?.takeIf { it.isNotBlank() }
+                                    val slotKey: String? = when {
+                                        fragIdx != null && fragId != null -> {
+                                            val byIdx = slotKeyByIndex[fragIdx]
+                                            val byId = slotKeyById[fragId]
+                                            val key = when {
+                                                byIdx != null && byId != null && byIdx != byId -> null
+                                                byIdx != null -> byIdx
+                                                byId != null -> byId
+                                                else -> "idx:$fragIdx"
+                                            }
+                                            if (key != null) {
+                                                slotKeyByIndex[fragIdx] = key
+                                                slotKeyById[fragId] = key
+                                            }
+                                            key
+                                        }
+                                        fragIdx != null -> slotKeyByIndex.getOrPut(fragIdx) { "idx:$fragIdx" }.also { slotKeyByIndex[fragIdx] = it }
+                                        fragId != null -> slotKeyById.getOrPut(fragId) { "id:$fragId" }.also { slotKeyById[fragId] = it }
                                         else -> {
-                                            val lastKey = lastTouchedSlotKey
-                                            val lastAcc = lastKey?.let { toolBuilders[it] }
-                                            val argHead = fragment.function?.arguments.orEmpty().trimStart()
-                                            val startsFreshCall = lastAcc != null && (
-                                                (!fragment.function?.name.isNullOrBlank() && lastAcc.hasNonBlankName()) ||
-                                                    (lastAcc.isCompleteJsonObject() && argHead.startsWith("{"))
-                                            )
-                                            if (startsFreshCall) "auto:${toolBuilders.size}" else (lastKey ?: "auto:0")
+                                            val unfinishedCount = toolBuilders.values.count { !it.isCompleteJsonObjectFast() }
+                                            if (unfinishedCount > 1) {
+                                                // N81: multiple unfinished calls + anonymous continuation (no id, no index) -> attribution unknown.
+                                                null
+                                            } else {
+                                                val lastKey = lastTouchedSlotKey
+                                                val lastAcc = lastKey?.let { toolBuilders[it] }
+                                                val argHead = fragment.function?.arguments.orEmpty().trimStart()
+                                                val startsFreshCall = lastAcc != null && (
+                                                    (!fragment.function?.name.isNullOrBlank() && lastAcc.hasNonBlankName()) ||
+                                                        (argHead.startsWith("{") && lastAcc.isCompleteJsonObjectFast())
+                                                )
+                                                if (startsFreshCall) "auto:${toolBuilders.size}" else (lastKey ?: "auto:0")
+                                            }
                                         }
                                     }
-                                    val acc = toolBuilders.getOrPut(slotKey) { StreamingToolCallAccumulator() }
-                                    acc.append(fragment)
-                                    lastTouchedSlotKey = slotKey
+                                    if (slotKey == null) {
+                                        batchSlotConflictOrAmbiguity = true
+                                    } else {
+                                        val acc = toolBuilders.getOrPut(slotKey) { StreamingToolCallAccumulator() }
+                                        acc.append(fragment)
+                                        lastTouchedSlotKey = slotKey
+                                    }
                                 }
                             }
 
@@ -275,7 +305,10 @@ class DeepSeekApi(
                             ModelResponse(
                                 content = content.toString(),
                                 toolCalls = toolBuilders.values.mapIndexed { index, accumulator ->
-                                    accumulator.build(index)
+                                    val built = accumulator.build(index)
+                                    if (batchSlotConflictOrAmbiguity) built.copy(
+                                        argumentsError = "流式工具调用存在归属不明的匿名交错续片或冲突的 index/id 映射，已整批拒绝执行以防参数串接",
+                                    ) else built
                                 },
                                 reasoningContent = reasoning.toString(),
                                 usageJson = usage?.toString(),
@@ -746,6 +779,11 @@ private class StreamingToolCallAccumulator {
     private var name: String = ""
     private val arguments = StringBuilder()
     private var conflictError: String? = null
+    private var objDepth = 0
+    private var inString = false
+    private var escaped = false
+    private var startedObject = false
+    private var completeObject = false
 
     fun append(fragment: StreamToolCallDelta) {
         val fid = fragment.id?.takeIf { it.isNotBlank() }
@@ -760,16 +798,41 @@ private class StreamingToolCallAccumulator {
         } else if (name.isNotBlank() && fn != null && name != fn) {
             conflictError = "流式工具槽位出现冲突的工具名（$name 与 $fn），已拒绝合并执行"
         }
-        arguments.append(fragment.function?.arguments.orEmpty())
+        val piece = fragment.function?.arguments.orEmpty()
+        arguments.append(piece)
+        trackIncrementalObjectState(piece)
+    }
+
+    private fun trackIncrementalObjectState(piece: String) {
+        var i = 0
+        while (i < piece.length) {
+            val ch = piece[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> {
+                        objDepth++
+                        startedObject = true
+                    }
+                    '}' -> {
+                        if (objDepth > 0) objDepth--
+                        if (startedObject && objDepth == 0) completeObject = true
+                    }
+                }
+            }
+            i++
+        }
     }
 
     fun hasNonBlankName(): Boolean = name.isNotBlank()
 
-    fun isCompleteJsonObject(): Boolean {
-        val raw = arguments.toString().trim()
-        if (!raw.startsWith("{")) return false
-        return runCatching { Json.parseToJsonElement(raw) is JsonObject }.getOrDefault(false)
-    }
+    fun isCompleteJsonObjectFast(): Boolean = completeObject && objDepth == 0 && !inString
 
     fun build(index: Int): ToolCall {
         val raw = arguments.toString().ifBlank { "{}" }

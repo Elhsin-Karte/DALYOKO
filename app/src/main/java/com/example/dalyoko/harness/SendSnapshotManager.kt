@@ -180,7 +180,28 @@ class SendSnapshotManager(private val container: AppContainer) {
         val policy = container.settingsStore.policySnapshot()
         val demo = container.settingsStore.demoModeEnabled.first()
         val baseUrl = baseUrlOverride ?: normalizedBaseUrl(profile.baseUrl)
-        val stamps = draftAttachments.map { it.toStamp() }
+        // N75: when branch has a context checkpoint, project selected checkpoint attachments onto queue manifest too
+        // (preserving DB attachment ids for checkpoint extras so buildPlanForSnapshot allowedAttachmentIds keeps them,
+        // while never picking up checkpoint attachments added AFTER enqueue). Without checkpoint keep exact draft stamps.
+        val stamps: List<AttachmentStamp> = run {
+            val chat = db.conversationDao().get(conversationId)
+            val allRows = db.messageDao().getByConversation(conversationId)
+            val allFiles = db.attachmentDao().getByConversation(conversationId)
+            val safeModel = model.ifBlank { profile.defaultModel }
+            val proj = runCatching {
+                planTurn(
+                    id = conversationId, conversation = chat, all = allRows, attachments = allFiles,
+                    text = draftText, drafts = draftAttachments, model = safeModel, thinking = thinking,
+                    taskMode = permissionMode != AgentPermissionMode.CHAT, permissionMode = permissionMode, providerProfileId = profileId,
+                ).withCheckpointAttachmentSelection(db)
+            }.getOrNull()
+            if (proj != null && proj.selectedAttachmentIds != null) {
+                val draftStampsByPath = draftAttachments.map { it.toStamp() }.associateBy { it.localPath }
+                proj.selectedFiles.map { a -> draftStampsByPath[a.localPath] ?: a.toStamp() }.distinctBy { it.id }
+            } else {
+                draftAttachments.map { it.toStamp() }
+            }
+        }
         val resultLeaf = previousRunId?.let { runId -> resultLeafOf(conversationId, runId) }
         val nowMs = now()
         val cfg = container.settingsStore.budgetConfigSnapshot()

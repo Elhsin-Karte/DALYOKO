@@ -203,6 +203,7 @@ internal suspend fun TurnPlan.withCheckpointAttachmentSelection(
 
 internal suspend fun TurnPlan.toRequestMessages(
     canReuseRemoteFileId: (AttachmentEntity) -> Boolean = { it.remoteFileId != null },
+    toolErrorByMessageId: Map<String, Boolean> = emptyMap(),
     upload: suspend (AttachmentEntity, File) -> String,
 ): List<AgentMessage> {
     require(!tooLarge) { "本次内容过长，请缩短发送范围" }
@@ -263,6 +264,7 @@ internal suspend fun TurnPlan.toRequestMessages(
             toolCalls = strictToolCalls ?: emptyList(),
             reasoningContent = if (taskMode && entity.toolCallsJson != null) entity.reasoningContent.orEmpty() else "",
             contentBlocks = blocks,
+            toolIsError = if (entity.role == MessageRoles.TOOL) (toolErrorByMessageId[entity.id] ?: entity.content.startsWith("ERROR:")) else null,
         )
     }
     val paired = result.withStrictToolPairing()
