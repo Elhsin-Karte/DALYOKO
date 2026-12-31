@@ -782,6 +782,14 @@ fun ChatScreen(
     pendingReviewState?.let { review ->
         SendReviewDialog(review = review, onConfirm = { vm.confirmPendingReview() }, onDismiss = { vm.cancelPendingReview() })
     }
+    val manualDiffState by vm.manualSnapshotDiffReview.collectAsStateWithLifecycle()
+    manualDiffState?.let { diffReview ->
+        ManualSnapshotDiffDialog(
+            review = diffReview,
+            onConfirm = { vm.confirmManualSnapshotDiffSend() },
+            onDismiss = { vm.cancelManualSnapshotDiffSend() },
+        )
+    }
     if (showContinueConfirm) {
         var estimateText by remember { mutableStateOf("正在计算新增预计费用…") }
         LaunchedEffect(Unit) { estimateText = vm.previewContinueTruncatedEstimate() }
@@ -809,4 +817,42 @@ fun ChatScreen(
             onDismiss = { vm.dismissBudgetBlock() },
         )
     }
+}
+
+@Composable
+fun ManualSnapshotDiffDialog(
+    review: com.example.dalyoko.harness.ManualSnapshotDiffReview,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("发送环境已变化，请核对差异") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("消息：${review.draftPreview}", style = MaterialTheme.typography.bodySmall)
+                Text("模型：${review.model} · 服务商：${review.providerLabel}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                review.diffs.forEach { d ->
+                    Column {
+                        Text(d.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Text("最初入队：${d.before}", style = MaterialTheme.typography.bodySmall)
+                        Text("当前发送：${d.after}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                if (review.diffs.any { it.field == "demoMode" }) {
+                    Text("演示与真实环境切换会改变是否产生真实 API 费用，确认后才按新环境发送。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                }
+                Text("确认后才会更新发送快照并重新校验；取消则保留原任务不变。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text("确认差异并发送") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("保留原任务") }
+        },
+    )
 }

@@ -1058,6 +1058,7 @@ object FullMigrationEngine {
         }
 
         var backupWs: File? = null
+        var workspaceMoveCompleted = false
         try {
             afterPreparedMarkerHookForTest?.invoke()
             if (defaultWs.exists()) {
@@ -1069,6 +1070,7 @@ object FullMigrationEngine {
                     backupWs = bk
                 }
             }
+            workspaceMoveCompleted = true
             writePendingMarker(
                 markerFile, backupWs?.name, hadEmptyWs, wsShas, dbCommitted = false,
                 phase = "WORKSPACE_MOVED", migrationId = migrationId, expectedPks = expectedPks,
@@ -1087,7 +1089,7 @@ object FullMigrationEngine {
                 },
             )
             if (!r.databaseAndWorkspaceRestored) {
-                val p = settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks)
+                val p = settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks, workspaceMoveCompleted)
                 return@withContext when (p) {
                     DbCommitProbe.COMMITTED -> r.copy(
                         databaseAndWorkspaceRestored = true,
@@ -1122,10 +1124,10 @@ object FullMigrationEngine {
                 (if (bkPath != null) "原目标设备非空默认工作区已完整保留在备份目录（未混入新工作区）：$bkPath" else "")
             return@withContext r.copy(reason = r.reason + extra, previousWorkspaceBackupPath = bkPath)
         } catch (ce: CancellationException) {
-            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks) }
+            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks, workspaceMoveCompleted) }
             throw ce
         } catch (e: Exception) {
-            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks) }
+            withContext(NonCancellable) { settleAfterOuterFailure(defaultWs, backupWs, hadEmptyWs, wsShas, markerFile, dbCommittedFlag.get(), targetDb, expectedPks, workspaceMoveCompleted) }
             throw e
         }
     }
@@ -1139,6 +1141,7 @@ object FullMigrationEngine {
         committedFlag: Boolean,
         targetDb: AppDatabase,
         expectedPks: Map<String, List<String>>,
+        workspaceMoveCompleted: Boolean = true,
     ): DbCommitProbe = withContext(NonCancellable + Dispatchers.IO) {
         val probe = if (committedFlag) DbCommitProbe.COMMITTED else probeMigrationCommitState(targetDb, expectedPks)
         when (probe) {
@@ -1148,8 +1151,14 @@ object FullMigrationEngine {
             }
             DbCommitProbe.UNKNOWN -> Unit
             DbCommitProbe.NOT_COMMITTED -> {
-                val okRb = restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
-                if (okRb) markerFile.delete()
+                if (!workspaceMoveCompleted) {
+                    // N71: failure before workspace move must never delete original files that share bundle hashes.
+                    if (hadEmptyWs && !defaultWs.exists()) defaultWs.mkdirs()
+                    if (!hadEmptyWs || defaultWs.isDirectory) markerFile.delete()
+                } else {
+                    val okRb = restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
+                    if (okRb) markerFile.delete()
+                }
             }
         }
         probe
@@ -1341,8 +1350,17 @@ object FullMigrationEngine {
             }
             m
         } ?: emptyMap()
-        // PREPARED-but-not-moved awareness: backup dir absent and no bundle file extracted -> original workspace untouched.
+        val phase = (obj["phase"] as? JsonPrimitive)?.let { runCatching { it.contentOrNull }.getOrNull() }.orEmpty()
         val bkExists = backupWs != null && backupWs.isDirectory
+        if (phase == "PREPARED" && !bkExists) {
+            // N71: marker was still PREPARED and no backup dir exists -> renameTo never took effect.
+            // Original workspace (even files identical to bundle paths/hashes) must be preserved verbatim.
+            if (hadEmptyWs && !defaultWs.exists()) defaultWs.mkdirs()
+            val ok = !hadEmptyWs || defaultWs.isDirectory
+            if (ok) markerFile.delete()
+            return ok
+        }
+        // PREPARED-but-not-moved awareness for legacy markers without phase: no bundle file extracted -> untouched.
         if (!bkExists && defaultWs.exists()) {
             val hasAnyBundleFile = wsShas.keys.any { rel -> File(defaultWs, rel).isFile }
             if (!hasAnyBundleFile) {

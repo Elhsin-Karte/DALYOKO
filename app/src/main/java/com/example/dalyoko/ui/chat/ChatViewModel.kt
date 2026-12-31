@@ -43,6 +43,9 @@ private const val LEGACY_NEW_DRAFT_KEY = "__new_chat_draft__"
 
 internal var afterRetryCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterScheduledDraftCopyHookForTest: (suspend () -> Unit)? = null
+internal var afterPrepareSnapshotBeforeReviewHookForTest: (suspend () -> Unit)? = null
+internal var afterInterruptSnapshotBeforeStartHookForTest: (suspend () -> Unit)? = null
+internal var afterRestoreClearBeforeMainHookForTest: (suspend () -> Unit)? = null
 
 class ChatViewModel(
     private val container: AppContainer,
@@ -128,7 +131,7 @@ class ChatViewModel(
         val demoMode: Boolean,
     )
     val localError = MutableStateFlow<String?>(null)
-    private val composerRevision = java.util.concurrent.atomic.AtomicLong(0L)
+    internal val composerRevision = java.util.concurrent.atomic.AtomicLong(0L)
     private fun bumpComposerRevision() { composerRevision.incrementAndGet() }
     val draft: MutableStateFlow<String> = ComposerTrackedStateFlow(MutableStateFlow(""), ::bumpComposerRevision)
     val staged: MutableStateFlow<List<AttachmentEntity>> = ComposerTrackedStateFlow(MutableStateFlow(emptyList()), ::bumpComposerRevision)
@@ -668,6 +671,7 @@ class ChatViewModel(
             val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(snap.id) }
             val reasons = computeHighRiskReviewReasons(finalPlan, retry != null, snapRow?.estimatedCostMicros, recoveredSource)
             if (reasons.isNotEmpty()) {
+                afterPrepareSnapshotBeforeReviewHookForTest?.invoke()
                 val profile = container.profileForIdOrNull(finalPlan.providerProfileId)
                 pendingReview.value = PendingSendReview(
                     snapshotId = snap.id,
@@ -1066,6 +1070,7 @@ class ChatViewModel(
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 draftStore.clear(key)
             }
+            afterRestoreClearBeforeMainHookForTest?.invoke()
             val untouched = kotlinx.coroutines.withContext(Dispatchers.Main) {
                 composerRevision.get() == revBefore && draft.value.isBlank() && staged.value.isEmpty() && !deleted
             }
@@ -1330,13 +1335,42 @@ class ChatViewModel(
         }
     }
 
+    val manualSnapshotDiffReview = container.chatQueueDrainer.pendingManualDiffReview
+
+    fun confirmManualSnapshotDiffSend() {
+        viewModelScope.launch {
+            try {
+                val ok = container.chatQueueDrainer.confirmManualSnapshotDiffAndSend(coordinator)
+                if (!ok) {
+                    if (container.chatQueueDrainer.pendingManualDiffReview.value == null) {
+                        localError.value = "差异确认后未能启动发送，队列项已保留，请检查环境或稍后重试"
+                    }
+                } else {
+                    localError.value = null
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                localError.value = e.message?.take(280) ?: "发送失败，请重试"
+            }
+        }
+    }
+
+    fun cancelManualSnapshotDiffSend() {
+        container.chatQueueDrainer.cancelManualSnapshotDiff()
+    }
+
     fun sendQueuedNow(id: String) {
         viewModelScope.launch {
             try {
                 val ok = container.chatQueueDrainer.sendSnapshotNow(id, coordinator)
                 if (!ok) {
-                    val snap = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(id) }
-                    localError.value = (snap?.pauseReason ?: "本次未能启动发送，队列项已保留，请检查环境或稍后重试").take(280)
+                    if (container.chatQueueDrainer.pendingManualDiffReview.value?.snapshotId == id) {
+                        localError.value = null
+                    } else {
+                        val snap = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(id) }
+                        localError.value = (snap?.pauseReason ?: "本次未能启动发送，队列项已保留，请检查环境或稍后重试").take(280)
+                    }
                 } else {
                     localError.value = null
                 }
@@ -1414,6 +1448,7 @@ class ChatViewModel(
                     }
                     if (plan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
                     val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan) }
+                    afterInterruptSnapshotBeforeStartHookForTest?.invoke()
                     if (!admitAndStart(snap.id, plan.copy(sendSnapshotId = snap.id, budgetPoolKey = "task:user:${plan.user.id}"), fromQueue = false)) {
                         if (draft.value.isBlank()) draft.value = text
                         if (staged.value.isEmpty()) staged.value = files
@@ -2233,7 +2268,7 @@ class ChatViewModel(
     }
 }
 
-private class ComposerTrackedStateFlow<T>(
+internal class ComposerTrackedStateFlow<T>(
     private val backing: MutableStateFlow<T>,
     private val onSet: () -> Unit,
 ) : MutableStateFlow<T> by backing {

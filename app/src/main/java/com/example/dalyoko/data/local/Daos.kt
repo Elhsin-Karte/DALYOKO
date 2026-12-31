@@ -309,6 +309,36 @@ interface SendSnapshotDao {
     @Query("UPDATE send_snapshots SET status = :status, pauseReason = :pauseReason, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: String, status: String, pauseReason: String?, updatedAt: Long)
 
+    @Query("UPDATE send_snapshots SET status = :status, pauseReason = :pauseReason, updatedAt = :updatedAt WHERE id = :id AND status != 'CANCELLED'")
+    suspend fun updateStatusIfNotCancelled(id: String, status: String, pauseReason: String?, updatedAt: Long): Int
+
+    @Query("UPDATE send_snapshots SET status = :status, pauseReason = :pauseReason, updatedAt = :updatedAt WHERE id = :id AND status IN (:fromStatuses)")
+    suspend fun updateStatusFrom(id: String, status: String, pauseReason: String?, updatedAt: Long, fromStatuses: List<String>): Int
+
+    @Query("UPDATE send_snapshots SET status = 'ADMITTED', pauseReason = NULL, updatedAt = :updatedAt WHERE id = :id AND status != 'CANCELLED'")
+    suspend fun admitUnlessCancelled(id: String, updatedAt: Long): Int
+
+    @Query(
+        """
+        UPDATE send_snapshots SET status = 'ADMITTED', pauseReason = NULL, updatedAt = :updatedAt
+        WHERE id = :id AND status = 'QUEUED'
+          AND EXISTS (SELECT 1 FROM queued_sends WHERE snapshotId = :id)
+        """,
+    )
+    suspend fun admitQueuedIfPresent(id: String, updatedAt: Long): Int
+
+    @Query(
+        """
+        UPDATE send_snapshots SET previousRunId = :previousRunId, resultLeafId = :resultLeafId, expectedLeaf = :expectedLeaf, updatedAt = :updatedAt
+        WHERE id = :id AND status = 'QUEUED'
+          AND EXISTS (SELECT 1 FROM queued_sends WHERE snapshotId = :id)
+        """,
+    )
+    suspend fun updateChainAnchorIfQueued(id: String, previousRunId: String?, resultLeafId: String?, expectedLeaf: String?, updatedAt: Long): Int
+
+    @Query("UPDATE send_snapshots SET resultLeafId = :resultLeafId, expectedLeaf = :expectedLeaf, updatedAt = :updatedAt WHERE id = :id AND status != 'CANCELLED'")
+    suspend fun updateChainLeafIfNotCancelled(id: String, resultLeafId: String?, expectedLeaf: String?, updatedAt: Long): Int
+
     @Query("UPDATE send_snapshots SET resultLeafId = :resultLeafId, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateResultLeaf(id: String, resultLeafId: String?, updatedAt: Long)
 
