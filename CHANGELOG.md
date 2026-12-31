@@ -1,5 +1,13 @@
 # 更新记录（CHANGELOG）
 
+
+## Antigravity 静态审查修复 Wave 1（BUG-1 / BUG-2 / BUG-3 / BUG-4 / BUG-11 安全与文档边界）
+
+- **ApiKeyStore（BUG-1）**：`load()` 解密/Keystore 异常时不再调用 `clear()` 静默永久删除用户已存密文与 IV，也不再改版本号；新增 `KeyLoadFailureKind` 分类与 `lastLoadFailureKind`/`lastLoadFailureMessage` 查询接口区分瞬态密钥库异常、密钥永久失效与密文校验失败；`save`/`load`/`clear`/`hasKey`/`credentialVersion` 统一共享锁串行化（版本递增不丢更新、并发首次生成密钥不触发 `KeyPermanentlyInvalidatedException`）；`hasKey()` 显式 `validatedId` 校验。`PREFS_NAME`/`KEY_ALIAS` 保持不变，已存凭据不受影响。
+- **DocxCodec（BUG-2、BUG-11）**：两处 ZIP 条目读取全部去掉无界 `zis.readBytes()`，改为有界 16 KiB 分块流式读取与累计预算检查；`readToMarkdown` 只缓冲正文、关系与编号 3 个必要 XML，媒体等无关条目只流式计数并计入总解压上限，超限直接抛友好中文异常不 OOM，条目数上限 10,000。`esc()` 剔除 U+FFFE/U+FFFF 非字符与孤立 UTF-16 代理项并保留合法 emoji 代理对；`parseXml` 采用「解析前字节级拦截 DOCTYPE/ENTITY（含 UTF-16）+ 尽力开启 SAX 安全特性并仅记录真实生效项 + 严格 EntityResolver 拒绝外部实体」三层防护，兼容 Android Expat 不支持部分 SAX 特性的实际情况。
+- **DalyokoBackupCrypto（BUG-3）**：PBKDF2 派生后擦除中间 `encoded` 字节数组、密码副本以 NUL 字符清零；新增加密 `.part-*.tmp` 与解密 `.dec-*.tmp` 同目标超 10 分钟遗留临时碎片清理（不触碰其他目标名或新写入的并发临时文件、不触碰用户自定义文件），并在注释与文档中说明流式 AES-GCM 先写临时文件后验 tag 再原子替换的设计取舍。
+- **DiagnosticSanitizer（BUG-4）**：修复 JSON 引号值 `"apiKey": "..."` / `"password": '...'` 漏脱敏；补 `x-api-key` 请求头与 JSON 形式 `Authorization` 脱敏；新增 Gemini `AIza`、GitHub `ghp_`/`github_pat_`、AWS `AKIA`/`ASIA`、JWT `eyJ...` 前缀识别；路径脱敏覆盖任意盘符多级路径（不只用户目录盘符）及 POSIX `/Users/<name>`、`/home/<name>`。品牌显示名保持原样。
+
 ## 8.6.2 外部第五轮可靠性审查修复（Wave K：模型协议与文件回滚可靠性，N66 / N67 / N68 / N70）
 
 - **Wave K 定向回归兜底修正 Wave J 初版 T20 过宽状态改写（如实记录）**：Wave J 初版曾在 `executeScheduledTask` 外加一段「`task.providerProfileId != activeProfile.value.id` 就 upsert 改写任务为 `PENDING_CONFIRM` 并暂停快照」的自定义拦截，在 Wave K 回归 `HarnessAndQueueBugfixInstrumentedTest.scheduledTaskFailureBeforeCommitNeverReusesOldCompletedRun` 中被实证抓出——该测试任务（`snapshotId = null`，绑定非当前激活的已删自定义服务商，预期快速失败离开 `PENDING_CONFIRM`）被这段外部 upsert 把状态改写卡在 `PENDING_CONFIRM` 直至 15s 超时。现已**彻底移除该自定义状态改写块**，恢复既有分层语义并由 T20 seam 实测钉死：①快照持久任务走既有 `sendSnapshotManager.admit`（默认 `checkActiveProfile = true`），当任务等待期间用户切换激活服务商时返回 `RESULT_UNKNOWN`（原因「活动服务商已切换…请重新确认服务商后发送」），实测 **0 个 `agent_runs`、新端点 0 个 TCP 连接**、任务保持 `PENDING_CONFIRM` 待重新确认；②非快照持久任务按自身绑定 `providerProfileId` 由 `TaskCoordinator` 解析服务商与凭据快速失败/执行，不被外部 upsert 卡死在 `PENDING_CONFIRM`；③`HarnessAndQueueBugfixInstrumentedTest` 与更新后的 T20 seam 测试同轮全过。

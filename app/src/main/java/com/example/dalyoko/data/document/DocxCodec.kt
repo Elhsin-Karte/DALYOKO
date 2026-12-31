@@ -47,13 +47,20 @@ object DocxCodec {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
             var entry = zis.nextEntry
             var total = 0L
+            var entryCount = 0
             while (entry != null) {
                 val name = entry.name
                 if (!entry.isDirectory && name.length < 512) {
-                    val data = zis.readBytes()
-                    total += data.size
-                    if (total > MAX_ZIP_BYTES) throw IllegalArgumentException("Word 文档解压体积过大，无法导入")
-                    entries[name] = data
+                    entryCount++
+                    if (entryCount > MAX_ZIP_ENTRIES) throw IllegalArgumentException("Word 文档压缩条目数过多，无法导入")
+                    val remaining = (MAX_ZIP_BYTES - total).coerceAtLeast(0L)
+                    if (name in TEXT_XML_ENTRIES) {
+                        val data = readZipEntryLimited(zis, remaining, "Word 文档解压体积过大，无法导入")
+                        total += data.size
+                        entries[name] = data
+                    } else {
+                        total += drainZipEntryLimited(zis, remaining, "Word 文档解压体积过大，无法导入")
+                    }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
@@ -247,11 +254,14 @@ object DocxCodec {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 var e = zis.nextEntry
                 var total = 0L
+                var entryCount = 0
                 while (e != null) {
                     if (!e.isDirectory && e.name.length < 512) {
-                        val data = zis.readBytes()
+                        entryCount++
+                        if (entryCount > MAX_ZIP_ENTRIES) throw IllegalArgumentException("模板 Word 压缩条目数过多")
+                        val remaining = (MAX_ZIP_BYTES - total).coerceAtLeast(0L)
+                        val data = readZipEntryLimited(zis, remaining, "模板 Word 文档过大")
                         total += data.size
-                        if (total > MAX_ZIP_BYTES) throw IllegalArgumentException("模板 Word 文档过大")
                         map[e.name] = data
                     }
                     zis.closeEntry()
@@ -455,16 +465,32 @@ object DocxCodec {
         return paired ?: Regex("<w:sectPr\\b[^>]*/>").find(xml)?.value
     }
 
+    private const val MAX_ZIP_ENTRIES = 10_000
+    private val TEXT_XML_ENTRIES = setOf("word/document.xml", "word/_rels/document.xml.rels", "word/numbering.xml")
+
     private fun esc(s: String): String = buildString(s.length) {
-        for (ch in s) {
-            when (ch) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                '"' -> append("&quot;")
-                '\'' -> append("&apos;")
-                else -> if (ch.code >= 32 || ch == '\t' || ch == '\n' || ch == '\r') append(ch)
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            if (ch.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate()) {
+                append(ch)
+                append(s[i + 1])
+                i += 2
+                continue
             }
+            when {
+                ch == '\t' || ch == '\n' || ch == '\r' -> append(ch)
+                ch.code < 0x20 || ch == '\uFFFE' || ch == '\uFFFF' || ch.code in 0xD800..0xDFFF -> Unit
+                else -> when (ch) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&apos;")
+                    else -> append(ch)
+                }
+            }
+            i++
         }
     }
 
@@ -475,6 +501,7 @@ object DocxCodec {
         while (true) {
             val n = input.read(buf)
             if (n < 0) break
+            if (n == 0) continue
             total += n
             if (total > maxBytes) throw IllegalArgumentException("文件过大（上限 ${maxBytes / 1024 / 1024} MB）")
             baos.write(buf, 0, n)
@@ -482,17 +509,88 @@ object DocxCodec {
         return baos.toByteArray()
     }
 
+    private fun readZipEntryLimited(zis: ZipInputStream, maxBytes: Long, message: String): ByteArray {
+        val chunks = ArrayList<ByteArray>()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zis.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            if (total + n > maxBytes) throw IllegalArgumentException(message)
+            val copy = ByteArray(n)
+            System.arraycopy(buf, 0, copy, 0, n)
+            chunks.add(copy)
+            total += n
+        }
+        val out = ByteArray(total.toInt())
+        var pos = 0
+        for (c in chunks) {
+            System.arraycopy(c, 0, out, pos, c.size)
+            pos += c.size
+        }
+        return out
+    }
+
+    private fun drainZipEntryLimited(zis: ZipInputStream, maxBytes: Long, message: String): Long {
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zis.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            if (total + n > maxBytes) throw IllegalArgumentException(message)
+            total += n
+        }
+        return total
+    }
+
+    internal fun xmlHardeningAppliedFeaturesForTest(): List<String> = lastXmlAppliedFeatures
+
+    @Volatile
+    private var lastXmlAppliedFeatures: List<String> = emptyList()
+
+    private fun containsForbiddenDtdTokens(bytes: ByteArray): Boolean {
+        val utf8Text = String(bytes, Charsets.UTF_8)
+        if (utf8Text.contains("<!DOCTYPE", ignoreCase = true) || utf8Text.contains("<!ENTITY", ignoreCase = true)) return true
+        val hasNulLead = bytes.size >= 4 && (bytes[1] == 0.toByte() || bytes[0] == 0.toByte())
+        if (hasNulLead) {
+            val charset = if (bytes[0] == 0.toByte() && bytes[1] != 0.toByte()) Charsets.UTF_16BE else Charsets.UTF_16LE
+            val t16 = String(bytes, charset)
+            if (t16.contains("<!DOCTYPE", ignoreCase = true) || t16.contains("<!ENTITY", ignoreCase = true)) return true
+        }
+        return false
+    }
+
     private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
+        if (containsForbiddenDtdTokens(bytes)) {
+            throw IllegalArgumentException("Word 文档 XML 包含禁止的 DOCTYPE/ENTITY 声明，已拒绝解析")
+        }
         val dbf = DocumentBuilderFactory.newInstance()
         dbf.isNamespaceAware = true
-        runCatching { dbf.setFeature("http://javax.xml.XMLConstants/feature/secure-processing", true) }
-        runCatching { dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-        runCatching { dbf.setFeature("http://xml.org/sax/features/external-general-entities", false) }
-        runCatching { dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-        runCatching { dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        dbf.isValidating = false
+        val applied = mutableListOf<String>()
+        val optionalFeatures = listOf(
+            Triple("http://javax.xml.XMLConstants/feature/secure-processing", true, "secure-processing"),
+            Triple("http://apache.org/xml/features/disallow-doctype-decl", true, "disallow-doctype-decl"),
+            Triple("http://xml.org/sax/features/external-general-entities", false, "external-general-entities=false"),
+            Triple("http://xml.org/sax/features/external-parameter-entities", false, "external-parameter-entities=false"),
+            Triple("http://apache.org/xml/features/nonvalidating/load-external-dtd", false, "load-external-dtd=false"),
+        )
+        for ((feature, value, label) in optionalFeatures) {
+            runCatching {
+                dbf.setFeature(feature, value)
+                if (runCatching { dbf.getFeature(feature) == value }.getOrDefault(true)) applied += label
+            }
+        }
         runCatching { dbf.setExpandEntityReferences(false) }
-        runCatching { dbf.setXIncludeAware(false) }
-        val db = dbf.newDocumentBuilder()
+        runCatching { dbf.isXIncludeAware = false }
+        lastXmlAppliedFeatures = applied.toList()
+        val db = try {
+            dbf.newDocumentBuilder()
+        } catch (e: Exception) {
+            throw IllegalArgumentException("无法初始化安全的 XML 解析器，已拒绝解析 Word 文档")
+        }
         db.setEntityResolver { _, _ -> InputSource(StringReader("")) }
         return try {
             ByteArrayInputStream(bytes).use { db.parse(InputSource(it)) }

@@ -2,66 +2,128 @@ package com.example.dalyoko.data
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class KeyLoadFailureKind {
+    NONE,
+    KEYSTORE_TRANSIENT,
+    KEY_PERMANENTLY_INVALIDATED,
+    AUTH_TAG_MISMATCH,
+    CORRUPT_ENTRY,
+    OTHER,
+}
+
 class ApiKeyStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun hasKey(profileId: String = DEFAULT_PROFILE_ID): Boolean =
-        prefs.contains(ciphertextKey(profileId)) && prefs.contains(ivKey(profileId))
+    fun hasKey(profileId: String = DEFAULT_PROFILE_ID): Boolean = synchronized(STORE_LOCK) {
+        val id = validatedId(profileId)
+        prefs.contains(ciphertextKey(id)) && prefs.contains(ivKey(id))
+    }
 
     fun save(apiKey: String, profileId: String = DEFAULT_PROFILE_ID) {
         require(apiKey.isNotBlank()) { "API key must not be blank" }
+        val id = validatedId(profileId)
+        synchronized(STORE_LOCK) {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(id))
+            val ciphertext = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
 
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(profileId))
-        val ciphertext = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
-
-        val okCommit = prefs.edit()
-            .putString(ciphertextKey(profileId), Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-            .putString(ivKey(profileId), Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .putLong(versionKey(profileId), prefs.getLong(versionKey(profileId), 0L) + 1L)
-            .commit()
-        check(okCommit) { "API key 凭据写入磁盘失败" }
+            val okCommit = prefs.edit()
+                .putString(ciphertextKey(id), Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+                .putString(ivKey(id), Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .putLong(versionKey(id), prefs.getLong(versionKey(id), 0L) + 1L)
+                .commit()
+            check(okCommit) { "API key 凭据写入磁盘失败" }
+            lastLoadFailures.remove(id)
+        }
     }
 
-    fun credentialVersion(profileId: String = DEFAULT_PROFILE_ID): String =
-        prefs.getLong(versionKey(validatedId(profileId)), 0L).toString()
+    fun credentialVersion(profileId: String = DEFAULT_PROFILE_ID): String = synchronized(STORE_LOCK) {
+        val id = validatedId(profileId)
+        prefs.getLong(versionKey(id), 0L).toString()
+    }
 
     fun load(profileId: String = DEFAULT_PROFILE_ID): String? {
-        val ciphertext = prefs.getString(ciphertextKey(profileId), null) ?: return null
-        val iv = prefs.getString(ivKey(profileId), null) ?: return null
+        val id = validatedId(profileId)
+        return synchronized(STORE_LOCK) {
+            val ciphertext = prefs.getString(ciphertextKey(id), null)
+            val iv = prefs.getString(ivKey(id), null)
+            if (ciphertext == null || iv == null) {
+                lastLoadFailures.remove(id)
+                return@synchronized null
+            }
+            try {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    getOrCreateKey(id),
+                    GCMParameterSpec(GCM_TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
+                )
+                val plain = String(
+                    cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)),
+                    Charsets.UTF_8,
+                )
+                lastLoadFailures.remove(id)
+                plain
+            } catch (t: Throwable) {
+                if (t is InterruptedException) Thread.currentThread().interrupt()
+                val kind = classifyKeyLoadFailure(t)
+                lastLoadFailures[id] = kind
+                android.util.Log.w("ApiKeyStore", "API key read failed kind=$kind ex=${t.javaClass.simpleName}; stored ciphertext retained")
+                null
+            }
+        }
+    }
 
-        return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                getOrCreateKey(profileId),
-                GCMParameterSpec(GCM_TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
-            )
-            String(
-                cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)),
-                Charsets.UTF_8,
-            )
-        }.onFailure {
-            runCatching { clear(profileId) }
-        }.getOrNull()
+    fun lastLoadFailureKind(profileId: String = DEFAULT_PROFILE_ID): KeyLoadFailureKind {
+        val id = validatedId(profileId)
+        return lastLoadFailures[id] ?: KeyLoadFailureKind.NONE
+    }
+
+    fun lastLoadFailureMessage(profileId: String = DEFAULT_PROFILE_ID): String? {
+        return when (lastLoadFailureKind(profileId)) {
+            KeyLoadFailureKind.NONE -> null
+            KeyLoadFailureKind.KEY_PERMANENTLY_INVALIDATED ->
+                "Keystore 密钥已永久失效（如设备锁屏凭据变更），原密文已保留未删除；请重新输入 API Key"
+            KeyLoadFailureKind.AUTH_TAG_MISMATCH, KeyLoadFailureKind.CORRUPT_ENTRY ->
+                "本地凭据密文校验未通过（数据损坏或密钥不匹配），已保留原密文未自动删除；请核对后重新输入 API Key"
+            KeyLoadFailureKind.KEYSTORE_TRANSIENT, KeyLoadFailureKind.OTHER ->
+                "本次读取系统密钥库时发生异常（可能是临时锁定或状态波动），已保留原密文未删除，可稍后重试"
+        }
     }
 
     fun clear(profileId: String = DEFAULT_PROFILE_ID) {
-        validatedId(profileId)
-        val okCommit = prefs.edit()
-            .remove(ciphertextKey(profileId))
-            .remove(ivKey(profileId))
-            .putLong(versionKey(profileId), prefs.getLong(versionKey(profileId), 0L) + 1L)
-            .commit()
-        check(okCommit) { "删除 API key 写入磁盘失败" }
+        val id = validatedId(profileId)
+        synchronized(STORE_LOCK) {
+            val okCommit = prefs.edit()
+                .remove(ciphertextKey(id))
+                .remove(ivKey(id))
+                .putLong(versionKey(id), prefs.getLong(versionKey(id), 0L) + 1L)
+                .commit()
+            check(okCommit) { "删除 API key 写入磁盘失败" }
+            lastLoadFailures.remove(id)
+        }
+    }
+
+    internal fun classifyKeyLoadFailureForTest(t: Throwable): KeyLoadFailureKind = classifyKeyLoadFailure(t)
+
+    private fun classifyKeyLoadFailure(t: Throwable): KeyLoadFailureKind = when (t) {
+        is KeyPermanentlyInvalidatedException, is UnrecoverableKeyException -> KeyLoadFailureKind.KEY_PERMANENTLY_INVALIDATED
+        is AEADBadTagException, is BadPaddingException -> KeyLoadFailureKind.AUTH_TAG_MISMATCH
+        is IllegalArgumentException -> KeyLoadFailureKind.CORRUPT_ENTRY
+        else -> KeyLoadFailureKind.KEYSTORE_TRANSIENT
     }
 
     private fun versionKey(profileId: String): String = "provider_credential_version_${validatedId(profileId)}"
@@ -100,6 +162,8 @@ class ApiKeyStore(context: Context) {
     }
 
     private companion object {
+        val STORE_LOCK = Any()
+        val lastLoadFailures = ConcurrentHashMap<String, KeyLoadFailureKind>()
         const val PREFS_NAME = "daleko_secrets"
         const val DEFAULT_PROFILE_ID = DEEPSEEK_PROFILE_ID
         const val KEY_CIPHERTEXT = "deepseek_api_key_ciphertext"

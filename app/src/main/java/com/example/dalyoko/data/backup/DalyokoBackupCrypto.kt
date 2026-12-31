@@ -58,13 +58,39 @@ object DalyokoBackupCrypto {
             val spec = PBEKeySpec(copy, salt, iterations, 256)
             try {
                 val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+                val rawKey = factory.generateSecret(spec).encoded
+                try {
+                    return SecretKeySpec(rawKey, "AES")
+                } finally {
+                    rawKey.fill(0)
+                }
             } finally {
                 spec.clearPassword()
             }
         } finally {
-            copy.fill('0')
+            copy.fill('\u0000')
         }
+    }
+
+    private const val STALE_TEMP_MIN_AGE_MS = 10L * 60L * 1000L
+
+    internal fun sweepStaleTempFilesForTest(target: File, marker: String): Int = sweepStaleTempFiles(target, marker)
+
+    private fun sweepStaleTempFiles(target: File, marker: String): Int {
+        val parent = target.absoluteFile.parentFile ?: return 0
+        val prefix = target.name + marker
+        val now = System.currentTimeMillis()
+        val files = parent.listFiles() ?: return 0
+        var removed = 0
+        for (f in files) {
+            if (!f.isFile) continue
+            if (!f.name.startsWith(prefix) || !f.name.endsWith(".tmp")) continue
+            val modified = f.lastModified()
+            if (modified <= 0L || now - modified >= STALE_TEMP_MIN_AGE_MS) {
+                if (runCatching { f.delete() }.getOrDefault(false)) removed++
+            }
+        }
+        return removed
     }
 
     private fun headerBytes(iterations: Int, salt: ByteArray, iv: ByteArray): ByteArray {
@@ -108,6 +134,7 @@ object DalyokoBackupCrypto {
             }
             val parent = outEncryptedFile.absoluteFile.parentFile ?: return@withContext CryptoResult(false, "输出路径无父目录")
             if (!parent.exists() && !parent.mkdirs()) return@withContext CryptoResult(false, "无法创建输出目录")
+            sweepStaleTempFiles(outEncryptedFile, ".part-")
             val tmp = File(parent, outEncryptedFile.name + ".part-${UUID.randomUUID()}.tmp")
             try {
                 val salt = ByteArray(SALT_LEN).also { random.nextBytes(it) }
@@ -171,6 +198,9 @@ object DalyokoBackupCrypto {
 
                     val parent = destPlainFile.absoluteFile.parentFile ?: return@withContext CryptoResult(false, "目标路径无父目录")
                     if (!parent.exists() && !parent.mkdirs()) return@withContext CryptoResult(false, "无法创建目标目录")
+                    // Streaming GCM trade-off: unauthenticated update() bytes go only to our tmp file, never dest, until doFinal() verifies tag.
+                    // Best-effort sweep of old orphaned same-target temp files from power loss / SIGKILL (only >=10 min old, never other targets).
+                    sweepStaleTempFiles(destPlainFile, ".dec-")
                     val tmp = File(parent, destPlainFile.name + ".dec-${UUID.randomUUID()}.tmp")
                     try {
                         var plainCount = 0L

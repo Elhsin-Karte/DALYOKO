@@ -22,30 +22,40 @@ data class DiagnosticReportInput(
 
 fun sanitizeDiagnosticText(raw: String, extraSecrets: List<String> = emptyList()): String {
     var s = raw
-    // 1. Remove caller-supplied exact secret strings first (API keys, canary secrets).
     for (sec in extraSecrets.sortedByDescending { it.length }) {
         if (sec.length >= 3) s = s.replace(sec, "<REDACTED_SECRET>")
     }
-    // 2. Authorization Bearer / Basic header values.
-    s = Regex("(?i)(Authorization\\s*:\\s*(?:Bearer|Basic)\\s+)\\S+").replace(s) { m -> m.groupValues[1] + "REDACTED" }
-    // 3. Common API key patterns (sk-..., sk_..., key=..., token=..., password=...).
-    s = Regex("(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\\-]{4,}").replace(s, "<REDACTED_API_KEY>")
-    // URL query parameters first (before generic key=value redaction can alter URL shape).
     s = Regex("https?://[^\\s\"'<>?]+\\?[^\\s\"'<>]+").replace(s) { m ->
         m.value.substringBefore('?') + "?<query-redacted>"
     }
-    s = Regex("(?i)\\b(api[_-]?key|access[_-]?token|token|secret|password|passwd)\\b\\s*[=:]\\s*[^\\s&,;\"'<>]+").replace(s) { m ->
-        "${m.groupValues[1]}=<REDACTED>"
+    val headerNames = "(?:Authorization|x-api-key)"
+    s = Regex("(?i)(\"?$headerNames\"?\\s*:\\s*)(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*')").replace(s) { m ->
+        "${m.groupValues[1]}\"<REDACTED>\""
     }
-    // Windows user profile paths (strip entire user name and file path; never keep Users\<name>).
-    s = Regex("[A-Za-z]:\\\\(?:Users|Documents and Settings)\\\\[^\\s\"'<>|*?]+").replace(s) { m ->
+    s = Regex("(?i)(\"?$headerNames\"?\\s*:\\s*(?:Bearer\\s+|Basic\\s+)?)(?![\"'])[^\\s,;\"'<>]+").replace(s) { m ->
+        "${m.groupValues[1]}REDACTED"
+    }
+    val kvKey = "(?:api[_-]?key|access[_-]?token|token|secret|password|passwd)"
+    s = Regex("(?i)(\"?$kvKey\"?\\s*[=:]\\s*)(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*')").replace(s) { m ->
+        val q = m.groupValues[2].take(1)
+        "${m.groupValues[1]}$q<REDACTED>$q"
+    }
+    s = Regex("(?i)(\"?$kvKey\"?\\s*[=:]\\s*)(?![\"'])[^\\s&,;\"'<>]+").replace(s) { m ->
+        "${m.groupValues[1]}<REDACTED>"
+    }
+    s = Regex("(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_\\-]{4,}|AIza[A-Za-z0-9_\\-]{20,}|(?:ghp_|gho_|ghs_|ghr_)[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})").replace(s, "<REDACTED_API_KEY>")
+    s = Regex("(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{4,}(?:\\.[A-Za-z0-9_\\-]+)?").replace(s, "<REDACTED_TOKEN>")
+    s = Regex("[A-Za-z]:\\\\[^\\\\\\s\"'<>|*?]+\\\\[^\\s\"'<>|*?]*").replace(s) { m ->
         "${m.value.substring(0, 3)}<path-redacted>"
     }
-    // 6. Android /storage or /data paths (redact whole path after root directory).
     s = Regex("/(?:storage|data|sdcard|mnt)/[^\\s\"'<>]+").replace(s) { m ->
         val parts = m.value.split('/')
         val rootPart = parts.take(minOf(3, parts.size)).joinToString("/")
         "$rootPart/<path-redacted>"
+    }
+    s = Regex("/(?:Users|home)/[^/\\s\"'<>]+(?:/[^\\s\"'<>]*)?").replace(s) { m ->
+        val rootName = m.value.split('/').getOrElse(1) { "" }
+        "/$rootName/<path-redacted>"
     }
     return s
 }
