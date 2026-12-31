@@ -94,11 +94,15 @@ class TerminalRunTool(
             start()
         }
 
+        val treeKillStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun killTreeOnce() {
+            if (treeKillStarted.compareAndSet(false, true)) runCatching { killProcessTree(process) }
+        }
         // Cancelling the calling coroutine kills the process tree even while waitFor() is
         // blocked; the polling loop below also checks cancellation explicitly.
         val completion = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                runCatching { killProcessTree(process) }
+                killTreeOnce()
             }
         }
         try {
@@ -113,7 +117,7 @@ class TerminalRunTool(
                 coroutineContext.ensureActive()
             }
             if (!finished) {
-                runCatching { killProcessTree(process) }
+                killTreeOnce()
             } else {
                 runCatching { killRemainingChildrenOf(process) }
             }
@@ -148,9 +152,9 @@ class TerminalRunTool(
             }
         } finally {
             completion?.dispose()
-            runCatching { killProcessTree(process) }
             if (process.isAlive) {
-                runCatching { process.destroyForcibly() }
+                killTreeOnce()
+                if (process.isAlive) runCatching { process.destroyForcibly() }
             }
             runCatching { process.inputStream.close() }
             runCatching { process.outputStream.close() }
@@ -169,20 +173,29 @@ class TerminalRunTool(
         private const val READ_CHUNK_CHARS = 4_096
         private const val DEFAULT_PATH = "/system/bin:/system/xbin:/vendor/bin"
 
+        internal val procScanCountForTest = java.util.concurrent.atomic.AtomicInteger(0)
+        internal val treeKillSleepCountForTest = java.util.concurrent.atomic.AtomicInteger(0)
+
         private fun formatTimeout(millis: Long): String =
             if (millis % 1_000L == 0L) "${millis / 1_000L}s" else "${millis}ms"
 
         internal fun killProcessTree(root: Process) {
-            val rootPid = readProcessPid(root)
-            if (rootPid == null) {
-                runCatching { root.destroyForcibly() }
-                return
-            }
-            repeat(2) {
+            synchronized(root) {
+                val rootPid = readProcessPid(root)
+                if (rootPid == null) {
+                    if (root.isAlive) runCatching { root.destroyForcibly() }
+                    return
+                }
                 val kids = collectDescendantPids(rootPid)
                 for (pid in kids.asReversed()) killPidSafely(pid)
-                runCatching { root.destroyForcibly() }
-                if (it == 0) runCatching { Thread.sleep(40L) }
+                if (root.isAlive) runCatching { root.destroyForcibly() }
+                if (kids.isNotEmpty() || root.isAlive) {
+                    treeKillSleepCountForTest.incrementAndGet()
+                    runCatching { Thread.sleep(40L) }
+                    val remainingKids = collectDescendantPids(rootPid)
+                    for (pid in remainingKids.asReversed()) killPidSafely(pid)
+                    if (root.isAlive) runCatching { root.destroyForcibly() }
+                }
             }
         }
 
@@ -227,6 +240,7 @@ class TerminalRunTool(
         }
 
         internal fun collectDescendantPids(rootPid: Int): List<Int> {
+            procScanCountForTest.incrementAndGet()
             val ppidOf = readPpidMap()
             if (ppidOf.isEmpty()) return emptyList()
             val byParent = HashMap<Int, MutableList<Int>>()
@@ -248,11 +262,35 @@ class TerminalRunTool(
             return result
         }
 
-        private fun killPidSafely(pid: Int) {
+        internal fun killPidSafely(
+            pid: Int,
+            spawnExternalKill: (() -> Process)? = null,
+            isPidRunning: (Int) -> Boolean = { p -> !isPidGoneOrZombie(p) },
+        ) {
+            if (pid <= 0 || pid == android.os.Process.myPid()) return
             runCatching { android.os.Process.killProcess(pid) }
-            runCatching {
-                ProcessBuilder("kill", "-9", pid.toString()).start()
+            if (!runCatching { isPidRunning(pid) }.getOrDefault(false)) return
+            val p = runCatching {
+                (spawnExternalKill ?: { ProcessBuilder("/system/bin/kill", "-9", pid.toString()).start() })()
+            }.getOrNull() ?: return
+            try {
+                runCatching { p.outputStream.close() }
+                runCatching { p.waitFor(150, TimeUnit.MILLISECONDS) }
+            } finally {
+                runCatching { p.inputStream.close() }
+                runCatching { p.errorStream.close() }
+                if (runCatching { p.isAlive }.getOrDefault(false)) runCatching { p.destroyForcibly() }
             }
+        }
+
+        private fun isPidGoneOrZombie(pid: Int): Boolean {
+            val statFile = File("/proc/$pid/stat")
+            if (!statFile.exists()) return true
+            val txt = runCatching { statFile.readText() }.getOrNull() ?: return false
+            val closeIdx = txt.lastIndexOf(')')
+            if (closeIdx < 0 || closeIdx + 2 >= txt.length) return false
+            val state = txt[closeIdx + 2]
+            return state == 'Z' || state == 'X'
         }
     }
 }

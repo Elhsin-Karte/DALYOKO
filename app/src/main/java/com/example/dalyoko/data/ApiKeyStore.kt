@@ -25,7 +25,10 @@ enum class KeyLoadFailureKind {
 }
 
 class ApiKeyStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val basePrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    internal var prefsOverrideForTest: android.content.SharedPreferences? = null
+    internal var keyForLoadHookForTest: (() -> javax.crypto.SecretKey)? = null
+    private val prefs: android.content.SharedPreferences get() = prefsOverrideForTest ?: basePrefs
 
     fun hasKey(profileId: String = DEFAULT_PROFILE_ID): Boolean = synchronized(STORE_LOCK) {
         val id = validatedId(profileId)
@@ -68,7 +71,7 @@ class ApiKeyStore(context: Context) {
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(
                     Cipher.DECRYPT_MODE,
-                    getOrCreateKey(id),
+                    keyForLoadHookForTest?.invoke() ?: getOrCreateKey(id),
                     GCMParameterSpec(GCM_TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
                 )
                 val plain = String(
@@ -77,11 +80,11 @@ class ApiKeyStore(context: Context) {
                 )
                 lastLoadFailures.remove(id)
                 plain
-            } catch (t: Throwable) {
-                if (t is InterruptedException) Thread.currentThread().interrupt()
-                val kind = classifyKeyLoadFailure(t)
+            } catch (e: Exception) {
+                if (e is InterruptedException) Thread.currentThread().interrupt()
+                val kind = classifyKeyLoadFailure(e)
                 lastLoadFailures[id] = kind
-                android.util.Log.w("ApiKeyStore", "API key read failed kind=$kind ex=${t.javaClass.simpleName}; stored ciphertext retained")
+                android.util.Log.w("ApiKeyStore", "API key read failed kind=$kind ex=${e.javaClass.simpleName}; stored ciphertext retained")
                 null
             }
         }

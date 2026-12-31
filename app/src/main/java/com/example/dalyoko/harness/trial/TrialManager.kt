@@ -1157,12 +1157,27 @@ class TrialManager(
 
     private fun makeTreeWritableAndDelete(file: File) {
         runCatching {
-            if (file.isDirectory) {
-                file.listFiles()?.forEach { makeTreeWritableAndDelete(it) }
+            val path = file.toPath()
+            if (java.nio.file.Files.isSymbolicLink(path)) {
+                if (runCatching { java.nio.file.Files.deleteIfExists(path) }.getOrDefault(false)) return@runCatching
+                file.delete()
+                return@runCatching
             }
-            file.setWritable(true, false)
+            if (file.isDirectory) {
+                file.setReadable(true, true)
+                file.setExecutable(true, true)
+                file.setWritable(true, true)
+                val children = file.listFiles()
+                if (children != null) {
+                    for (child in children) runCatching { makeTreeWritableAndDelete(child) }
+                }
+            } else {
+                file.setWritable(true, true)
+            }
+            if (file.exists() && !file.delete()) {
+                runCatching { java.nio.file.Files.deleteIfExists(file.toPath()) }
+            }
         }
-        runCatching { file.deleteRecursively() }
     }
 
     private fun frozenWorkspaceForGroupOrNull(baseline: TrialBaselineEntity?): WorkspaceFiles? {

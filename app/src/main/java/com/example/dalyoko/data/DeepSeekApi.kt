@@ -266,8 +266,8 @@ class DeepSeekApi(
                                             }
                                             key
                                         }
-                                        fragIdx != null -> slotKeyByIndex.getOrPut(fragIdx) { "idx:$fragIdx" }.also { slotKeyByIndex[fragIdx] = it }
-                                        fragId != null -> slotKeyById.getOrPut(fragId) { "id:$fragId" }.also { slotKeyById[fragId] = it }
+                                        fragIdx != null -> slotKeyByIndex.getOrPut(fragIdx) { "idx:$fragIdx" }
+                                        fragId != null -> slotKeyById.getOrPut(fragId) { "id:$fragId" }
                                         else -> {
                                             val unfinishedCount = toolBuilders.values.count { !it.isCompleteJsonObjectFast() }
                                             if (unfinishedCount > 1) {

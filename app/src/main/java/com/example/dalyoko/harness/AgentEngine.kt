@@ -296,18 +296,23 @@ class AgentEngine(
                     val okMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
                     doomLoop.recordSuccess()
                     var finalResult = result
+                    var outputTruncated = false
                     for (h in hooks) {
                         val replaced = runCatching { h.afterTool(call, tool.spec, finalResult, false, okMs) }.getOrNull()
-                        if (replaced != null) finalResult = replaced
+                        if (replaced != null) {
+                            finalResult = replaced
+                            if (h.truncatesToolOutput) outputTruncated = true
+                        }
                     }
-                    emit(AgentMessage(AgentRole.TOOL, finalResult, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs, toolTruncated = finalResult != result))
+                    emit(AgentMessage(AgentRole.TOOL, finalResult, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs, toolTruncated = outputTruncated))
                     steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", finalResult)
                 }
-                if (doomHaltReason != null) {
+                val haltReason = doomHaltReason
+                if (haltReason != null) {
                     for (pendingId in unanswered.toList()) {
                         emit(AgentMessage(AgentRole.TOOL, CANCELLED_TOOL_RESULT, toolCallId = pendingId, toolIsError = true))
                     }
-                    steps += AgentStep(AgentStepKind.ERROR, "检测到重复失败死循环", doomHaltReason!!)
+                    steps += AgentStep(AgentStepKind.ERROR, "检测到重复失败死循环", haltReason)
                     val leftoverLoop = steerInbox?.drain().orEmpty()
                     return finish(AgentResult(null, steps, AgentStopReason.TOOL_ERROR, leftoverSteers = leftoverLoop))
                 }

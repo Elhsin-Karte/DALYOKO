@@ -433,11 +433,11 @@ object FullMigrationEngine {
         renameOp: (File, File) -> Boolean = { f, t -> f.renameTo(t) },
     ): FullMigrationResult = withContext(Dispatchers.IO) {
         val parent = targetFile.absoluteFile.parentFile ?: return@withContext FullMigrationResult(false, "目标无父目录")
-        parent.mkdirs()
+        if (!parent.mkdirs() && !parent.isDirectory) return@withContext FullMigrationResult(false, "无法创建目标父目录，未开始导出")
         val tmpFile = File(parent, "${targetFile.name}.partial-${UUID.randomUUID()}.tmp")
         val stageDir = File(parent, ".fullmig-tables-${UUID.randomUUID()}")
         try {
-            stageDir.mkdirs()
+            if (!stageDir.mkdirs() && !stageDir.isDirectory) throw IOException("无法创建迁移暂存目录")
             val tables = userTables(db)
             val tableCounts = LinkedHashMap<String, Long>()
             val prefsMap = settingsStore.exportWhitelistedPreferences()
@@ -775,8 +775,8 @@ object FullMigrationEngine {
 
         if (parsed.externalEntries.isNotEmpty()) {
             try {
-                resolvedExtRoot.mkdirs()
-                extStageDir.mkdirs()
+                if (!resolvedExtRoot.mkdirs() && !resolvedExtRoot.isDirectory) throw IOException("无法创建外部附件恢复根目录")
+                if (!extStageDir.mkdirs() && !extStageDir.isDirectory) throw IOException("无法创建外部附件暂存目录")
                 ZipFile(file).use { zip ->
                     for ((idx, fe) in parsed.externalEntries.withIndex()) {
                         val entry = zip.getEntry(EXTERNAL_PREFIX + fe.path) ?: throw IOException("缺少外部附件条目：${fe.path}")
@@ -1190,7 +1190,7 @@ object FullMigrationEngine {
             )
         }
         val tmp = File(markerFile.parentFile, "${markerFile.name}.tmp")
-        markerFile.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
+        markerFile.parentFile?.let { if (!it.isDirectory && !it.mkdirs() && !it.isDirectory) throw IOException("无法创建迁移标记父目录") }
         tmp.writeText(obj.toString(), Charsets.UTF_8)
         if (!tmp.renameTo(markerFile)) {
             markerFile.writeText(obj.toString(), Charsets.UTF_8)

@@ -20,6 +20,9 @@ interface AgentHook {
     /** Non-null return value replaces tool output text placed into model context (isError results untouched). */
     suspend fun afterTool(call: ToolCall, spec: ToolSpec, result: String, isError: Boolean, durationMs: Long): String? = null
 
+    /** True only when this hook's replacement actually truncates/spills output (not pure redaction or formatting). */
+    val truncatesToolOutput: Boolean get() = false
+
     suspend fun onStop(stopReason: AgentStopReason, steps: List<AgentStep>) {}
 }
 
@@ -32,10 +35,25 @@ class ToolOutputSpillHook(
     private val inlineBudgetChars: Int = 8_000,
     private val writeSpill: suspend (suggestedName: String, content: String) -> String,
 ) : AgentHook {
+    private val spillSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val instanceTag = java.util.UUID.randomUUID().toString().replace("-", "").take(6)
+
+    override val truncatesToolOutput: Boolean get() = true
+
+    private fun safeToken(raw: String, maxLen: Int, fallback: String): String =
+        raw.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(maxLen).ifBlank { fallback }
+
+    private fun shortHash(raw: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(4).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
     override suspend fun afterTool(call: ToolCall, spec: ToolSpec, result: String, isError: Boolean, durationMs: Long): String? {
         if (isError || result.length <= thresholdChars) return null
-        val safeId = call.id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(32).ifBlank { "call" }
-        val path = writeSpill("tool-out-${spec.name}-$safeId.txt", result)
+        val safeId = safeToken(call.id, 24, "call")
+        val safeName = safeToken(spec.name, 32, "tool")
+        val uniq = "${shortHash(call.id)}$instanceTag-${spillSeq.incrementAndGet().toString(36)}"
+        val path = writeSpill("tool-out-$safeName-$safeId-$uniq.txt", result)
         val headChars = (inlineBudgetChars * 2) / 3
         val tailChars = inlineBudgetChars - headChars
         return buildString {

@@ -35,7 +35,9 @@ suspend fun exportChatBackupToStreams(
     if (conversationIds != null && conversationIds.isEmpty()) {
         return ChatBackupExportSummary(false, "未选择任何会话，未开始导出", encryptPassword != null, false, 0, 0, 0, false)
     }
-    workTmpDir.mkdirs()
+    if (!workTmpDir.mkdirs() && !workTmpDir.isDirectory) {
+        return ChatBackupExportSummary(false, "无法创建导出临时目录，未开始导出", encryptPassword != null, false, 0, 0, 0, false)
+    }
     val plainTmp = File(workTmpDir, "export-plain-${UUID.randomUUID()}.dalyoko")
     var encTmp: File? = null
     var retainedCopy: File? = null

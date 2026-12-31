@@ -30,7 +30,12 @@ fun sanitizeDiagnosticText(raw: String, extraSecrets: List<String> = emptyList()
     }
     val headerNames = "(?:Authorization|x-api-key)"
     s = Regex("(?i)(\"?$headerNames\"?\\s*:\\s*)(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*')").replace(s) { m ->
-        "${m.groupValues[1]}\"<REDACTED>\""
+        val q = m.groupValues[2].take(1)
+        "${m.groupValues[1]}${q}<REDACTED>$q"
+    }
+    s = Regex("(?m)(\"?$headerNames\"?\\s*:\\s*)(\"[^\"\\r\\n]*$|'[^'\\r\\n]*$)").replace(s) { m ->
+        val q = m.groupValues[2].take(1)
+        "${m.groupValues[1]}${q}<REDACTED>$q"
     }
     s = Regex("(?i)(\"?$headerNames\"?\\s*:\\s*(?:Bearer\\s+|Basic\\s+)?)(?![\"'])[^\\s,;\"'<>]+").replace(s) { m ->
         "${m.groupValues[1]}REDACTED"
@@ -45,7 +50,7 @@ fun sanitizeDiagnosticText(raw: String, extraSecrets: List<String> = emptyList()
     }
     s = Regex("(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_\\-]{4,}|AIza[A-Za-z0-9_\\-]{20,}|(?:ghp_|gho_|ghs_|ghr_)[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})").replace(s, "<REDACTED_API_KEY>")
     s = Regex("(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{4,}(?:\\.[A-Za-z0-9_\\-]+)?").replace(s, "<REDACTED_TOKEN>")
-    s = Regex("[A-Za-z]:\\\\[^\\\\\\s\"'<>|*?]+\\\\[^\\s\"'<>|*?]*").replace(s) { m ->
+    s = Regex("(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^\\s\"'<>|*?]*").replace(s) { m ->
         "${m.value.substring(0, 3)}<path-redacted>"
     }
     s = Regex("/(?:storage|data|sdcard|mnt)/[^\\s\"'<>]+").replace(s) { m ->

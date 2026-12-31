@@ -296,7 +296,10 @@ class ChatQueueDrainer(
             val path = stamp.localPath ?: continue
             val f = File(path)
             if (f.isFile && f.length() == stamp.sizeBytes && stamp.sha256 != null) {
-                if (runCatching { sha256Hex(f) }.getOrNull() != stamp.sha256) {
+                val currentHash = runCatching { sha256Hex(f) }.getOrNull()
+                if (currentHash == null) {
+                    out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件读取状态", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（读取失败，无法核对内容）")
+                } else if (currentHash != stamp.sha256) {
                     out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件内容", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（内容已修改）")
                 }
             }

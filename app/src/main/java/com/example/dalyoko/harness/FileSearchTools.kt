@@ -165,9 +165,6 @@ class FileGrepTool(
         if (isRegex && hasHighBacktrackPattern(query)) {
             throw IllegalArgumentException("正则表达式包含高回溯风险的嵌套量词或通配符重复组合，已拒绝执行以防检索线程卡死（请简化为更具体的正则或使用普通文本搜索）")
         }
-        if (isRegex && hasHighBacktrackPattern(query)) {
-            throw IllegalArgumentException("正则表达式包含高回溯风险的嵌套量词或通配符重复组合，已拒绝执行以防检索线程卡死（请简化为更具体的正则或使用普通文本搜索）")
-        }
         val regex = try {
             if (isRegex) Regex(query, options) else Regex(query, options + RegexOption.LITERAL)
         } catch (e: PatternSyntaxException) {
@@ -427,31 +424,237 @@ class FileReadRangeTool(
 
 internal fun hasHighBacktrackPattern(query: String): Boolean {
     val stack = ArrayList<Int>()
-    var inClass = false
+    val classFirst = ArrayList<Int>()
     var i = 0
     while (i < query.length) {
         val ch = query[i]
         if (ch == '\\') {
+            if (classFirst.isNotEmpty()) classFirst[classFirst.size - 1] = 2
             i += 2
             continue
         }
-        if (ch == '[') inClass = true else if (ch == ']') inClass = false
-        if (!inClass) {
-            if (ch == '(') {
-                stack.add(i)
-            } else if (ch == ')' && stack.isNotEmpty()) {
+        if (classFirst.isNotEmpty()) {
+            val topIdx = classFirst.size - 1
+            val st = classFirst[topIdx]
+            when {
+                ch == '[' -> classFirst.add(0)
+                ch == ']' -> {
+                    if (st >= 2) classFirst.removeAt(topIdx) else classFirst[topIdx] = 2
+                }
+                ch == '^' && st == 0 -> classFirst[topIdx] = 1
+                else -> classFirst[topIdx] = 2
+            }
+            i++
+            continue
+        }
+        when (ch) {
+            '[' -> classFirst.add(0)
+            '(' -> stack.add(i)
+            ')' -> if (stack.isNotEmpty()) {
                 val start = stack.removeAt(stack.size - 1)
                 val inner = query.substring(start + 1, i).removePrefix("?:")
                 val (isQuantified, minRep) = readGroupOuterQuantifier(query, i + 1)
                 if (isQuantified) {
-                    val innerHasQuantifier = inner.any { it == '+' || it == '*' } || Regex("\\{\\d").containsMatchIn(inner)
-                    val hasWildcard = inner.contains(".*") || inner.contains(".+")
+                    val (innerHasQuantifier, hasWildcard) = scanGroupInnerFlags(inner)
                     if (innerHasQuantifier) return true
                     if (minRep >= 6 && hasWildcard) return true
+                    if (hasAmbiguousTopLevelAlternation(inner)) return true
                 }
             }
         }
         i++
+    }
+    return false
+}
+
+private val PRINTABLE_ASCII_CHARS: Set<Char> by lazy { (32..126).map { it.toChar() }.toSet() }
+private val DIGIT_CHARS: Set<Char> by lazy { ('0'..'9').toSet() }
+private val WORD_CHARS: Set<Char> by lazy { (('0'..'9') + ('a'..'z') + ('A'..'Z') + '_').toSet() }
+private val SPACE_CHARS: Set<Char> = setOf(' ', '\t', '\n', '\r')
+
+private fun escapeCharSet(e: Char): Set<Char> = when (e) {
+    'd' -> DIGIT_CHARS
+    'w' -> WORD_CHARS
+    's' -> SPACE_CHARS
+    else -> setOf(e)
+}
+
+private fun scanGroupInnerFlags(inner: String): Pair<Boolean, Boolean> {
+    var hasQuant = false
+    var hasWild = false
+    val cls = ArrayList<Int>()
+    var i = 0
+    while (i < inner.length) {
+        val ch = inner[i]
+        if (ch == '\\') {
+            i += 2
+            continue
+        }
+        if (cls.isNotEmpty()) {
+            val t = cls.size - 1
+            val st = cls[t]
+            when {
+                ch == '[' -> cls.add(0)
+                ch == ']' -> {
+                    if (st >= 2) cls.removeAt(t) else cls[t] = 2
+                }
+                ch == '^' && st == 0 -> cls[t] = 1
+                else -> cls[t] = 2
+            }
+            i++
+            continue
+        }
+        if (ch == '[') {
+            cls.add(0)
+            i++
+            continue
+        }
+        when (ch) {
+            '+' , '*' -> hasQuant = true
+            '{' -> if (i + 1 < inner.length && inner[i + 1].isDigit()) hasQuant = true
+            '.' -> {
+                val next = inner.getOrNull(i + 1)
+                if (next == '*' || next == '+') hasWild = true
+            }
+        }
+        i++
+    }
+    return hasQuant to hasWild
+}
+
+private fun parseClassElement(s: String, idx: Int): Pair<Set<Char>, Int>? {
+    if (idx >= s.length) return null
+    val ch = s[idx]
+    if (ch == '\\') {
+        if (idx + 1 >= s.length) return null
+        return escapeCharSet(s[idx + 1]) to (idx + 2)
+    }
+    return setOf(ch) to (idx + 1)
+}
+
+private fun parseSimplePositiveClass(s: String, openIdx: Int): Pair<Set<Char>, Int>? {
+    var i = openIdx + 1
+    if (i < s.length && s[i] == '^') return null
+    var first = true
+    val chars = LinkedHashSet<Char>()
+    while (i < s.length) {
+        val ch = s[i]
+        if (ch == ']' && !first) return chars to (i + 1)
+        if (ch == '[') return null
+        val (elemSet, nextI) = parseClassElement(s, i) ?: return null
+        if (elemSet.size == 1 && nextI < s.length && s[nextI] == '-' && nextI + 1 < s.length && s[nextI + 1] != ']') {
+            val (endSet, afterEnd) = parseClassElement(s, nextI + 1) ?: return null
+            if (endSet.size != 1) return null
+            val a = elemSet.first().code
+            val b = endSet.first().code
+            if (a > 0xFFFF || b > 0xFFFF) return null
+            val lo = minOf(a, b)
+            val hi = maxOf(a, b)
+            if (hi - lo > 128) return null
+            for (c in lo..hi) chars.add(c.toChar())
+            i = afterEnd
+        } else {
+            chars.addAll(elemSet)
+            i = nextI
+        }
+        if (chars.size > 128) return null
+        first = false
+    }
+    return null
+}
+
+private fun branchCharPositions(branch: String): List<Set<Char>>? {
+    val out = ArrayList<Set<Char>>()
+    var i = 0
+    while (i < branch.length) {
+        val ch = branch[i]
+        when (ch) {
+            '(', ')', '*', '+', '?', '{', '}', '|' -> return null
+            '\\' -> {
+                val (set, nextI) = parseClassElement(branch, i) ?: return null
+                out.add(set)
+                i = nextI
+            }
+            '[' -> {
+                val (set, nextI) = parseSimplePositiveClass(branch, i) ?: return null
+                out.add(set)
+                i = nextI
+            }
+            '.' -> {
+                out.add(PRINTABLE_ASCII_CHARS)
+                i++
+            }
+            else -> {
+                out.add(setOf(ch))
+                i++
+            }
+        }
+    }
+    return out
+}
+
+private fun splitTopLevelAlternation(inner: String): List<String> {
+    val out = ArrayList<String>()
+    val cls = ArrayList<Int>()
+    var depth = 0
+    var lastCut = 0
+    var i = 0
+    while (i < inner.length) {
+        val ch = inner[i]
+        if (ch == '\\') {
+            i += 2
+            continue
+        }
+        if (cls.isNotEmpty()) {
+            val t = cls.size - 1
+            val st = cls[t]
+            when {
+                ch == '[' -> cls.add(0)
+                ch == ']' -> {
+                    if (st >= 2) cls.removeAt(t) else cls[t] = 2
+                }
+                ch == '^' && st == 0 -> cls[t] = 1
+                else -> cls[t] = 2
+            }
+            i++
+            continue
+        }
+        when (ch) {
+            '[' -> cls.add(0)
+            '(' -> depth++
+            ')' -> if (depth > 0) depth--
+            '|' -> if (depth == 0) {
+                out.add(inner.substring(lastCut, i))
+                lastCut = i + 1
+            }
+        }
+        i++
+    }
+    out.add(inner.substring(lastCut))
+    return out
+}
+
+private fun hasAmbiguousTopLevelAlternation(inner: String): Boolean {
+    val branches = splitTopLevelAlternation(inner)
+    if (branches.size < 2) return false
+    for (i in branches.indices) {
+        for (j in i + 1 until branches.size) {
+            val b1 = branches[i]
+            val b2 = branches[j]
+            if (b1 == b2 && b1.isNotEmpty()) return true
+            val p1 = branchCharPositions(b1) ?: continue
+            val p2 = branchCharPositions(b2) ?: continue
+            val k = minOf(p1.size, p2.size)
+            if (k == 0) continue
+            var common = true
+            for (pos in 0 until k) {
+                if (p1[pos].none { it in p2[pos] }) {
+                    common = false
+                    break
+                }
+            }
+            if (common) return true
+        }
     }
     return false
 }
