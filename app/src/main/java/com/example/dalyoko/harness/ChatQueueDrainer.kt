@@ -46,6 +46,8 @@ data class ManualSnapshotDiffItem(
     val label: String,
     val before: String,
     val after: String,
+    val beforeFingerprint: String? = null,
+    val afterFingerprint: String? = null,
 )
 
 data class ManualSnapshotDiffReview(
@@ -132,11 +134,18 @@ class ChatQueueDrainer(
      * or stopping any currently running task. Confirmed diffs are executed via confirmManualSnapshotDiffAndSend.
      */
     suspend fun sendSnapshotNow(snapshotId: String, coordinator: TaskCoordinator): Boolean =
-        sendManualInternal(snapshotId, coordinator, confirmedReviewId = null)
+        sendManualInternal(snapshotId, coordinator, confirmedReviewId = null, useOriginalBranch = true)
 
-    suspend fun confirmManualSnapshotDiffAndSend(coordinator: TaskCoordinator): Boolean {
+    suspend fun confirmManualSnapshotDiffAndSend(
+        coordinator: TaskCoordinator,
+        expectedConversationId: String? = null,
+        expectedReviewId: String? = null,
+        useOriginalBranch: Boolean = true,
+    ): Boolean {
         val review = _pendingManualDiffReview.value ?: return false
-        return sendManualInternal(review.snapshotId, coordinator, confirmedReviewId = review.reviewId)
+        if (expectedConversationId != null && review.conversationId != expectedConversationId) return false
+        if (expectedReviewId != null && review.reviewId != expectedReviewId) return false
+        return sendManualInternal(review.snapshotId, coordinator, confirmedReviewId = review.reviewId, useOriginalBranch = useOriginalBranch)
     }
 
     fun cancelManualSnapshotDiff() {
@@ -147,6 +156,7 @@ class ChatQueueDrainer(
         snapshotId: String,
         coordinator: TaskCoordinator,
         confirmedReviewId: String?,
+        useOriginalBranch: Boolean = true,
     ): Boolean {
         val initial = db.sendSnapshotDao().get(snapshotId) ?: return false
         if (initial.status !in MANUAL_SENDABLE_STATUSES) return false
@@ -183,7 +193,8 @@ class ChatQueueDrainer(
                     if (review == null || review.reviewId != confirmedReviewId || review.snapshotId != snap.id) {
                         return@withContext false
                     }
-                    val sameDiffs = review.diffs.map { it.field to it.after }.toSet() == currentDiffs.map { it.field to it.after }.toSet()
+                    val sameDiffs = review.diffs.map { Triple(it.field, it.after, it.afterFingerprint) }.toSet() ==
+                        currentDiffs.map { Triple(it.field, it.after, it.afterFingerprint) }.toSet()
                     if (!sameDiffs) {
                         _pendingManualDiffReview.value = review.copy(
                             reviewId = UUID.randomUUID().toString(),
@@ -196,9 +207,22 @@ class ChatQueueDrainer(
                 }
 
                 val qRow = db.queuedSendDao().getBySnapshot(snapshotId)
-                val basePlan = snapshotManager.buildPlanForSnapshot(snap)
-                snapshotManager.updateFromPlan(snap.id, basePlan.copy(sendSnapshotId = snap.id), clearPreviousRun = true)
-                val admit = snapshotManager.admitForManualQueue(snap.id)
+                val targetBranchLeaf = snapshotManager.expectedBranchLeafForSnapshot(snap)
+                val currentLeafNow = db.conversationDao().get(conversationId)?.currentLeafId
+                val branchMismatch = targetBranchLeaf != currentLeafNow
+                val branchOverride = when {
+                    !branchMismatch -> null
+                    useOriginalBranch -> targetBranchLeaf
+                    else -> null
+                }
+                val basePlanRaw = snapshotManager.buildPlanForSnapshot(snap, branchLeafOverride = branchOverride)
+                val basePlan = if (branchOverride != null) basePlanRaw.copy(preserveBrowserLeaf = true, fixedBranchAnchor = true) else basePlanRaw
+                if (basePlan.tooLarge) {
+                    snapshotManager.markPaused(snap.id, "内容超出单次请求预算，已在停止原任务前拦截（草稿与队列项保留）")
+                    return@withContext false
+                }
+                snapshotManager.updateFromPlan(snap.id, basePlan.copy(sendSnapshotId = snap.id), clearPreviousRun = branchOverride == null)
+                val admit = snapshotManager.admitForManualQueue(snap.id, fixedBranchAnchor = branchOverride != null)
                 if (!admit.ok) return@withContext false
 
                 if (coordinator.busy(conversationId)) {
@@ -213,7 +237,11 @@ class ChatQueueDrainer(
                 }
                 val freshSnap = db.sendSnapshotDao().get(snap.id) ?: return@withContext false
                 if (freshSnap.status != SendSnapshotStatuses.ADMITTED) return@withContext false
-                val execPlan = snapshotManager.buildPlanForSnapshot(freshSnap)
+                val execPlan = if (branchOverride != null) {
+                    basePlan.copy(sendSnapshotId = snap.id, preserveBrowserLeaf = true, fixedBranchAnchor = true)
+                } else {
+                    snapshotManager.buildPlanForSnapshot(freshSnap)
+                }
                 val started = coordinator.start(execPlan)
                 if (!started) {
                     if (qRow != null && db.queuedSendDao().getBySnapshot(snap.id) == null &&
@@ -235,13 +263,15 @@ class ChatQueueDrainer(
     }
 
     private suspend fun manualHardPrecheckError(snap: SendSnapshotEntity): String? {
-        if (container.profileForIdOrNull(snap.providerProfileId) == null) {
-            return "服务商配置已删除或不可用，请重新选择服务商"
-        }
+        val profile = container.profileForIdOrNull(snap.providerProfileId)
+            ?: return "服务商配置已删除或不可用，请重新选择服务商"
         val stamps = try {
             decodeAttachmentStampsOrThrow(snap.attachmentManifestJson)
         } catch (e: Exception) {
             return "附件清单数据损坏，已暂停发送以防漏发附件（请重新添加附件后再发送）"
+        }
+        if (!snap.demoMode && profile.type != com.example.dalyoko.data.ProviderType.DEEPSEEK && stamps.any { !it.isImage }) {
+            return "当前服务商仅支持图片附件，请移除文档附件或切换服务商后再发送"
         }
         for (stamp in stamps) {
             val path = stamp.localPath
@@ -300,15 +330,18 @@ class ChatQueueDrainer(
                 if (currentHash == null) {
                     out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件读取状态", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（读取失败，无法核对内容）")
                 } else if (currentHash != stamp.sha256) {
-                    out += ManualSnapshotDiffItem("attachment:${stamp.id}", "输入文件内容", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（内容已修改）")
+                    out += ManualSnapshotDiffItem(
+                        "attachment:${stamp.id}", "输入文件内容", "${stamp.fileName}（入队时版本）", "${stamp.fileName}（内容已修改）",
+                        beforeFingerprint = "${stamp.sha256}:${stamp.sizeBytes}",
+                        afterFingerprint = "${currentHash}:${f.length()}",
+                    )
                 }
             }
         }
-        if (snap.previousRunId == null) {
-            val conv = db.conversationDao().get(snap.conversationId)
-            if (conv != null && conv.currentLeafId != snap.expectedLeaf) {
-                out += ManualSnapshotDiffItem("branch", "分支锚点", snap.expectedLeaf ?: "根节点", conv.currentLeafId ?: "根节点")
-            }
+        val conv = db.conversationDao().get(snap.conversationId)
+        val expectedBranchLeaf = snapshotManager.expectedBranchLeafForSnapshot(snap)
+        if (conv != null && conv.currentLeafId != expectedBranchLeaf) {
+            out += ManualSnapshotDiffItem("branch", "分支锚点", expectedBranchLeaf ?: "根节点", conv.currentLeafId ?: "根节点")
         }
         return out
     }

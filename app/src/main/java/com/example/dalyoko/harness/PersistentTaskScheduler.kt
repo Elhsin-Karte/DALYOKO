@@ -68,6 +68,8 @@ class PersistentDraftStore(private val dao: PersistentDraftDao) {
     suspend fun loadStaged(conversationId: String): List<AttachmentEntity> =
         deserializeStaged(dao.get(conversationId)?.stagedJson ?: "[]")
     suspend fun clear(conversationId: String) = dao.delete(conversationId)
+    suspend fun clearIfUnchanged(expected: PersistentDraftEntity): Boolean =
+        dao.deleteIfRowMatches(expected.conversationId, expected.text, expected.stagedJson, expected.updatedAt) == 1
     fun observe(conversationId: String): Flow<PersistentDraftEntity?> = dao.observe(conversationId)
 
     companion object {

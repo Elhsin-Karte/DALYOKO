@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
+internal var afterAdmitForExecutionBeforeCommitHookForTest: (suspend () -> Unit)? = null
+
 interface SessionBackend {
     val tasks: StateFlow<Map<String, TaskState>>
     val pendingApprovals: StateFlow<List<TaskApproval>>
@@ -267,6 +269,7 @@ class TaskCoordinator(
             if (normalized.sendSnapshotId != null) {
                 container.sendSnapshotManager.admitForExecution(normalized.sendSnapshotId, normalized)
             }
+            afterAdmitForExecutionBeforeCommitHookForTest?.invoke()
             val profileId = normalized.providerProfileId
             val profile = container.profileForIdOrNull(profileId)
                 ?: throw IllegalStateException("所选服务商配置不存在或已删除，已阻止发送")
@@ -713,14 +716,11 @@ class TaskCoordinator(
     private suspend fun commit(plan: TurnPlan, run: String, policyRevision: Long = 0L): TurnPlan {
         val id = plan.conversationId
         val copied = mutableListOf<File>()
-        val draftRoot = File(container.context.cacheDir, "drafts").canonicalFile
         val output = File(container.context.filesDir, "chat-files").apply { mkdirs() }
-        val staged = mutableListOf<File>()
         try {
             val files = plan.files.map { a ->
                 if (!plan.insertUser || a.messageId != plan.user.id || a.localPath == null) return@map a
                 val source = File(a.localPath).canonicalFile
-                if (source.parentFile == draftRoot) staged += source
                 val dest = File(output, newId())
                 copied += dest
                 source.copyTo(dest)
@@ -728,6 +728,20 @@ class TaskCoordinator(
             }
             val committed = plan.copy(files = files)
             db.withTransaction {
+                val sid = plan.sendSnapshotId
+                if (sid != null) {
+                    val snapRow = db.sendSnapshotDao().get(sid)
+                    if (snapRow == null || snapRow.status == SendSnapshotStatuses.CANCELLED) {
+                        throw IllegalStateException("发送快照已取消或已被移除，本次提交已原子回滚")
+                    }
+                    val qRowInTx = db.queuedSendDao().getBySnapshot(sid)
+                    if (qRowInTx != null) {
+                        val claimed = db.sendSnapshotDao().claimQueuedSnapshotForCommit(sid, now())
+                        if (claimed != 1) throw IllegalStateException("队列快照已被取消或状态已变化，本次提交已原子回滚")
+                    } else if (snapRow.status != SendSnapshotStatuses.ADMITTED) {
+                        throw IllegalStateException("发送快照未处于已准入状态，本次提交已原子回滚")
+                    }
+                }
                 val current = repo.getConversation(id)
                 if (plan.preserveBrowserLeaf) {
                     require(current != null) { "会话已删除，无法执行后台任务" }
@@ -764,7 +778,6 @@ class TaskCoordinator(
                     .toString()
                 db.agentRunDao().addStep(RunStepEntity(newId(), run, "RUN_ENV", "运行环境快照", envJson, now()))
             }
-            staged.forEach { it.delete() }
             return committed
         } catch (t: Throwable) {
             copied.forEach { it.delete() }
