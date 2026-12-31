@@ -1,6 +1,7 @@
 package com.example.dalyoko.extension
 
 import android.content.Context
+import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -60,6 +61,16 @@ object ExtensionCatalogParser {
         "command", "description", "body", "exampleArgs", "exampleInput", "exampleOutput",
     )
     private val parserJson = Json { isLenient = false; ignoreUnknownKeys = false }
+    private fun hasReservedTemplateTag(s: String): Boolean =
+        s.contains("</extension_template", ignoreCase = true) || s.contains("<extension_template", ignoreCase = true)
+
+    private fun hasForbiddenTextChars(s: String): Boolean {
+        for (ch in s) {
+            if (Character.getType(ch) == Character.FORMAT.toInt()) return true
+            if (Character.isISOControl(ch) && ch != '\n' && ch != '\r' && ch != '\t') return true
+        }
+        return false
+    }
 
     fun parse(bytes: ByteArray): List<ExtensionItem> {
         if (bytes.size > MAX_CATALOG_BYTES) {
@@ -107,6 +118,8 @@ object ExtensionCatalogParser {
                 val s = p.content
                 if (!allowBlank && s.isBlank()) throw ExtensionCatalogException("$path.$key 不能为空字符串或纯空白")
                 if (s.length > maxLen) throw ExtensionCatalogException("$path.$key 长度 ${s.length} 超过上限 $maxLen（不截断）")
+                if (hasForbiddenTextChars(s)) throw ExtensionCatalogException("$path.$key 包含禁止的控制字符或 Unicode 双向/格式控制字符")
+                if (hasReservedTemplateTag(s)) throw ExtensionCatalogException("$path.$key 包含保留的 extension_template 标签，已拒绝以防提示词分隔符逃逸")
                 return s
             }
             fun optStr(key: String, maxLen: Int): String {
@@ -114,6 +127,8 @@ object ExtensionCatalogParser {
                 val p = obj[key] as? JsonPrimitive ?: throw ExtensionCatalogException("$path.$key 必须是字符串")
                 if (!p.isString) throw ExtensionCatalogException("$path.$key 必须是 JSON 字符串")
                 if (p.content.length > maxLen) throw ExtensionCatalogException("$path.$key 长度超过上限 $maxLen（不截断）")
+                if (hasForbiddenTextChars(p.content)) throw ExtensionCatalogException("$path.$key 包含禁止的控制字符或 Unicode 双向/格式控制字符")
+                if (hasReservedTemplateTag(p.content)) throw ExtensionCatalogException("$path.$key 包含保留的 extension_template 标签，已拒绝")
                 return p.content
             }
 
@@ -162,11 +177,30 @@ object ExtensionCatalogParser {
     }
 }
 
+internal fun readBoundedCatalogStream(input: InputStream, maxBytes: Int = MAX_CATALOG_BYTES): ByteArray {
+    require(maxBytes > 0) { "maxBytes must be positive" }
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(16 * 1024)
+    var total = 0L
+    while (true) {
+        val remainingAllowance = maxBytes.toLong() + 1L - total
+        if (remainingAllowance <= 0L) throw ExtensionCatalogException("目录流大小超过上限 ${maxBytes} 字节")
+        val toRead = minOf(buf.size.toLong(), remainingAllowance).toInt()
+        val n = input.read(buf, 0, toRead)
+        if (n < 0) break
+        if (n == 0) continue
+        total += n
+        if (total > maxBytes) throw ExtensionCatalogException("目录流大小超过上限 ${maxBytes} 字节")
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
 object BundledCatalog {
     const val ASSET_PATH: String = "extensions/bundled_extensions_v1.json"
 
     fun loadFromAssets(context: Context): List<ExtensionItem> =
         context.assets.open(ASSET_PATH).use { input ->
-            ExtensionCatalogParser.parse(input.readBytes())
+            ExtensionCatalogParser.parse(readBoundedCatalogStream(input, MAX_CATALOG_BYTES))
         }
 }

@@ -21,8 +21,12 @@ fun parseMarketCommandHead(input: String): Pair<String, String>? {
     return rawCmd.lowercase() to args
 }
 
+private fun escapeTemplateDelimiterText(s: String): String =
+    s.replace("</extension_template", "＜/extension_template", ignoreCase = true)
+
 fun renderExtensionPrompt(item: ExtensionItem, args: String): String {
-    val head = "<extension_template id=\"${item.id}\" version=\"${item.version}\">\n${item.body.trim()}\n</extension_template>"
+    val safeBody = escapeTemplateDelimiterText(item.body.trim())
+    val head = "<extension_template id=\"${item.id}\" version=\"${item.version}\">\n$safeBody\n</extension_template>"
     val supplement = args.trim()
     return if (supplement.isEmpty()) head else "$head\n\n用户补充要求：\n$supplement"
 }

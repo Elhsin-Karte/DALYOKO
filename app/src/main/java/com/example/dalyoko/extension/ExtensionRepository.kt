@@ -1,6 +1,9 @@
 package com.example.dalyoko.extension
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -106,6 +109,7 @@ class ExtensionRepository(
     private val builtInCommandNames: Set<String> = DEFAULT_BUILTIN_SLASH_COMMANDS,
     private val userSkillNamesProvider: suspend (scope: ExtensionScope) -> Set<String> = { emptySet() },
 ) {
+    private val stateMutex = Mutex()
     val items: List<ExtensionItem>
     val catalogError: String?
 
@@ -195,7 +199,7 @@ class ExtensionRepository(
             if (other.id == item.id || !other.command.equals(item.command, ignoreCase = true)) continue
             val otherStored = StoredExtensionState.decode(entries[storageKey(scope, other.id)])
             val otherSnap = deriveSnapshot(other, otherStored, entries.containsKey(storageKey(scope, other.id)) && otherStored == null)
-            if (otherSnap.enabledIntent && otherSnap.status != ExtensionStatus.NOT_ADDED) {
+            if (otherSnap.enabledEffective) {
                 return "命令 /${item.command} 与已添加扩展「${other.title}」（${other.id}）重名（不区分大小写），已保留先启用的命令，未覆盖"
             }
         }
@@ -228,31 +232,41 @@ class ExtensionRepository(
 
     suspend fun enable(id: String, scope: ExtensionScope): String? {
         val item = items.firstOrNull { it.id == id } ?: return "扩展不存在或目录不可用"
-        val entries = store.readAll()
-        val raw = entries[storageKey(scope, item.id)]
-        val stored = StoredExtensionState.decode(raw)
-        val snap = deriveSnapshot(item, stored, raw != null && stored == null)
-        if (!snap.isAdded) return "请先添加该扩展，再选择是否启用"
-        if (!snap.hostSupported) return snap.reason ?: "宿主不支持该扩展版本"
-        if (snap.needsReview) return snap.reason ?: "扩展需复核后才能启用"
-        if (snap.enabledEffective) return null
-        val userSkills = runCatching { userSkillNamesProvider(scope) }.getOrDefault(emptySet())
-        val conflict = conflictReason(item, scope, entries, userSkills)
-        if (conflict != null) return conflict
-        store.put(
-            storageKey(scope, item.id),
-            stored!!.copy(enabledIntent = true).encode(),
-        )
-        return null
+        return stateMutex.withLock {
+            val entries = store.readAll()
+            val raw = entries[storageKey(scope, item.id)]
+            val stored = StoredExtensionState.decode(raw)
+            val snap = deriveSnapshot(item, stored, raw != null && stored == null)
+            if (!snap.isAdded) return@withLock "请先添加该扩展，再选择是否启用"
+            if (!snap.hostSupported) return@withLock (snap.reason ?: "宿主不支持该扩展版本")
+            if (snap.needsReview) return@withLock (snap.reason ?: "扩展需复核后才能启用")
+            if (snap.enabledEffective) return@withLock null
+            val userSkills = try {
+                userSkillNamesProvider(scope)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                return@withLock "工作区用户技能列表读取失败（${e.message?.take(80) ?: "读取异常"}），为防止命令冲突已暂不启用，请稍后重试"
+            }
+            val conflict = conflictReason(item, scope, entries, userSkills)
+            if (conflict != null) return@withLock conflict
+            store.put(
+                storageKey(scope, item.id),
+                stored!!.copy(enabledIntent = true).encode(),
+            )
+            null
+        }
     }
 
     suspend fun disable(id: String, scope: ExtensionScope): String? {
         val item = items.firstOrNull { it.id == id } ?: return "扩展不存在"
-        val entries = store.readAll()
-        val key = storageKey(scope, item.id)
-        val stored = StoredExtensionState.decode(entries[key]) ?: return "该扩展尚未添加"
-        store.put(key, stored.copy(enabledIntent = false).encode())
-        return null
+        return stateMutex.withLock {
+            val entries = store.readAll()
+            val key = storageKey(scope, item.id)
+            val stored = StoredExtensionState.decode(entries[key]) ?: return@withLock "该扩展尚未添加"
+            store.put(key, stored.copy(enabledIntent = false).encode())
+            null
+        }
     }
 
     suspend fun acknowledgeReview(id: String, scope: ExtensionScope): String? {
@@ -278,7 +292,13 @@ class ExtensionRepository(
     /** Live authoritative list of extensions currently enabled and usable in this scope (no conflicts). */
     suspend fun enabledItems(scope: ExtensionScope): List<ExtensionItem> {
         val entries = store.readAll()
-        val userSkills = runCatching { userSkillNamesProvider(scope) }.getOrDefault(emptySet())
+        val userSkills = try {
+            userSkillNamesProvider(scope)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return emptyList()
+        }
         val out = ArrayList<ExtensionItem>()
         val usedCommands = HashSet<String>()
         for (item in items) {
