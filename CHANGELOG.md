@@ -3,6 +3,18 @@
 
 
 
+
+## Antigravity 静态审查修复 Wave 4（BUG-14 / BUG-17 / BUG-18 / BUG-19 / BUG-20 / BUG-21 与 CI 文案校准）
+
+- **试做持久副本目录原子替换（BUG-14）**：`TrialManager.persistBranchSnapshotFiles` 去掉「先 `final.deleteRecursively()` 再 `renameTo`，失败降级合并拷贝」的非原子做法，改为「新目录写齐校验 → 旧目录改名暂存为 `.bak-` 兄弟目录 → 新临时目录改名为正式目录 → 成功后再清理备份」；改名失败直接抛错不降级混拷，旧目录进入 `.bak` 后若新目录落位失败自动恢复旧目录（不在失败分支删除 `.bak` 以免丢旧版），清理备份前递归恢复可写权限（旧目录含只读子目录也可清干净，不残留旧文件混入新快照）。
+- **工作区备份恢复空目录删除校验（BUG-17）**：`WorkspaceBackupEngine.restoreEntriesFromZipToEmptyDir` 对已有空目标目录的 `delete()` 检查返回值且确认目录已消失（失败抛明确中文错误「可能被占用或无权限删除」，不进入含糊的重命名失败文案），SHA-256 十六进制格式化统一显式传 `Locale.US`。
+- **LaTeX 渲染状态键（BUG-18）**：`LatexFormula` 的 `rendered`、`failed`、`contentHeight`、`contentWidth` 的 `remember` 键全部加入 `engine`，WebView 引擎实例被替换时立即重置旧的已渲染/失败/尺寸状态。关于「多公式共用一个 WebView」建议未采用：Android 中同一个 `View` 实例同时只能拥有一个父容器，列表中同时展示的多条公式若共用同一 WebView 实例会抛 `already has a parent` 视图异常，故保留每公式独立引擎视图的正确架构。
+- **设备工具与本地备忘录（BUG-19）**：`device_open_url` scheme 统一小写后校验 `http/https` 并新增非空 `host` 检查（`https://`、`http://`、`https:///path` 在启动 Activity 前直接抛 `IllegalArgumentException` 拒绝）；`DeviceBridge.openApp` 的链接路径判断改为大小写不敏感前缀；写本地笔记的 `mkdirs()` 失败显式抛 `IOException`；读取笔记时先拒绝原始路径为符号链接的文件，并在全量读入内存前限制单文件不超过 1 MiB（canonical 包含检查仍保留）。
+- **ChatViewModel 协程取消与模型列表竞态（BUG-20）**：`addBudgetToBlockedPool` 捕获 `Exception` 时优先重抛 `CancellationException` 不吞取消；`loadModels` 在两次挂起加载前后均核对当前激活服务商 ID 与演示开关未变化，切换服务商后晚到的旧模型列表不再覆盖新服务商列表。
+- **PDF 导出宽表与 StaticLayout（BUG-21）**：`MarkdownTable` 单元格排版宽度去掉会超出窄列宽的 `20px` 下限（改为 `(colW - 12).coerceAtLeast(1)`，30 列时实测单元格 `StaticLayout.width` 不再大于列宽 `colW`，避免相邻列文字重叠越界）；`MarkdownMathBlock` 由弃用的 7 参 `StaticLayout` 构造器改为与文件其他处一致的 `staticLayout(...)` Builder 辅助函数。
+- **INAPP-2 CI 文案校准（仅改标签）**：`ci/android-ci.yml` 第 49 行步骤名由声称 `R8/lintVital` 改为如实描述 `assembleRelease, lintVital; R8 minification is disabled by project config`。按用户拍板边界不改 `app/build.gradle.kts`（不启用 R8、不改 release 签名配置），保留 `app/build.gradle.kts` 相对基线零 diff 与桌面原签名 Release APK 覆盖升级兼容。
+- **本报告中经核对不照搬的条目与原因（诚实记录）**：①BUG-12（`exportSchema=false` 改 `true` 与 `AppDatabase.kt` 改动）不改——守住 Room v11 实体/`@Database` 文件与 `app/schemas` 相对基线零 diff 的冻结承诺；②INAPP-3（搬到 `.github/workflows/`）不改路径——推送凭据无 `workflow` scope，远端会拒绝引用 workflow 路径的 tree 写入，`ci/README.md` 已有说明；③INAPP-4 中的 `DALЁKO`（西里尔 `Ё`）为项目有意采用的双语双关展示名（对应 delёko / DALYOKO），予以保留并特此说明，`daleko_secrets`、`KEY_ALIAS` 为既有已安装用户凭据存储键名，保持不变以防丢 Key；④INAPP-5 课程报告封面姓名与院系为课程评分标准明确要求，本地路径文件只存本机不进 git；⑤ARCH-1 / God File 拆分（2000 行级 ViewModel 等）与 MCP 运行时属于后续专门规划，不在本轮 BUG 修复中做大拆大建；⑥第 7、8 节（手机离线技能商店「扩展中心」与插件工坊「做成技能/我的创作」）属于用户指定放在本轮修复交付之后再实现的新功能提案。
+
 ## Antigravity 静态审查修复 Wave 3（BUG-7 / BUG-8 / BUG-15 / BUG-16 与 Harness 死循环防护、生命周期 Hook）
 
 - **启动初始化顺序（BUG-7）**：`AppContainer` 启动时的 `persistentTaskScheduler.recoverOnStartup()` 与 `trialManager.recoverOnStartup()` 改为在同一协程内先 `recovered.await()`（数据库中断标记与迁移断电恢复完成）并等待首次 DataStore 配置（演示开关、服务商列表）就绪后再顺序执行，不再与库恢复并发启动，也不再在启动任务中提前触碰懒加载单例；保留 `isDemoModeActive()` 等同步读取接口并如实说明首次 DataStore 发射前的异步填充窗口（核心读写路径均通过 `Flow.first()` 取最新值）。

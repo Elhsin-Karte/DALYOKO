@@ -753,6 +753,8 @@ class TrialManager(
         val root = branchFilesRoot().apply { mkdirs() }
         val tmp = File(root, "$branchId.tmp-${UUID.randomUUID().toString().take(6)}").apply { mkdirs() }
         val final = branchSnapshotDir(branchId)
+        val backup = File(root, "$branchId.bak-${UUID.randomUUID().toString().take(6)}")
+        var oldMovedToBackup = false
         try {
             for ((rel, bytes) in files) {
                 val f = File(tmp, rel).canonicalFile
@@ -760,16 +762,41 @@ class TrialManager(
                 f.parentFile?.mkdirs()
                 f.writeBytes(bytes)
             }
-            if (final.exists()) final.deleteRecursively()
+            if (final.exists()) {
+                if (!final.renameTo(backup)) {
+                    throw java.io.IOException("无法将旧快照暂存为备份目录（原快照完整保留）：$branchId")
+                }
+                oldMovedToBackup = true
+            }
             if (!tmp.renameTo(final)) {
-                final.mkdirs()
-                for (f in tmp.listFiles().orEmpty()) f.copyRecursively(File(final, f.name), overwrite = true)
-                tmp.deleteRecursively()
+                throw java.io.IOException("无法将新快照临时目录重命名为正式目录，旧快照保留在备份目录待恢复：$branchId")
+            }
+            if (oldMovedToBackup && backup.exists()) {
+                makeTreeWritableAndDelete(backup)
+                oldMovedToBackup = false
             }
         } catch (t: Throwable) {
             tmp.deleteRecursively()
+            if (oldMovedToBackup && backup.exists() && !final.exists()) {
+                runCatching {
+                    if (!backup.renameTo(final)) {
+                        final.mkdirs()
+                        for (f in backup.listFiles().orEmpty()) f.copyRecursively(File(final, f.name), overwrite = true)
+                    }
+                }
+            }
             throw t
         }
+    }
+
+    private fun makeTreeWritableAndDelete(file: File) {
+        runCatching {
+            if (file.isDirectory) {
+                file.listFiles()?.forEach { makeTreeWritableAndDelete(it) }
+            }
+            file.setWritable(true, false)
+        }
+        runCatching { file.deleteRecursively() }
     }
 
     private fun frozenWorkspaceForGroupOrNull(baseline: TrialBaselineEntity?): WorkspaceFiles? {

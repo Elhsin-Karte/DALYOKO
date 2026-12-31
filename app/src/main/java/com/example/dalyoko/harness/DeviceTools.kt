@@ -30,8 +30,12 @@ class DeviceOpenUrlTool : Tool {
             .orEmpty()
         if (url.isBlank()) throw IllegalArgumentException("device_open_url requires a url")
         val uri = Uri.parse(url)
-        if (uri.scheme != "http" && uri.scheme != "https") {
+        val scheme = uri.scheme?.lowercase(java.util.Locale.US)
+        if (scheme != "http" && scheme != "https") {
             throw IllegalArgumentException("Only HTTP and HTTPS URLs are allowed")
+        }
+        if (uri.host.isNullOrBlank()) {
+            throw IllegalArgumentException("URL 必须包含有效主机名（host）")
         }
         val intent = Intent(Intent.ACTION_VIEW, uri)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

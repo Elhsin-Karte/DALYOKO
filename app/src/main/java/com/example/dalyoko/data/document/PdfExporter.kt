@@ -155,7 +155,7 @@ object PdfExporter {
                             val inlines = row.getOrElse(c) { emptyList() }
                             val paint = baseTextPaint(10f, bold = isHeader)
                             val sp = toSpanned(inlines, forceBold = isHeader)
-                            staticLayout(sp, paint, (colW - 12).coerceAtLeast(20), 1.2f, 2f)
+                            staticLayout(sp, paint, (colW - 12).coerceAtLeast(1), 1.2f, 2f)
                         }
                         flows += FlowItem.TableRowFlow(cellLayouts, widths, isHeader, spaceBefore = if (rIdx == 0) 4f else 0f)
                     }
@@ -169,7 +169,7 @@ object PdfExporter {
                 }
                 is MarkdownMathBlock -> {
                     val paint = baseTextPaint(10.5f).apply { typeface = Typeface.MONOSPACE }
-                    val layout = StaticLayout(SpannableString(block.latex), paint, CONTENT_W - 20, Layout.Alignment.ALIGN_NORMAL, 1.2f, 2f, false)
+                    val layout = staticLayout(SpannableString(block.latex), paint, CONTENT_W - 20, 1.2f, 2f)
                     flows += FlowItem.TextFlow(layout, leftPad = 10f, bgColor = Color.parseColor("#F8F8F8"), spaceBefore = 3f, spaceAfter = 7f)
                 }
                 MarkdownDivider -> flows += FlowItem.RuleFlow()

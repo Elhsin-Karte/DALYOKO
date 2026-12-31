@@ -904,6 +904,7 @@ class ChatViewModel(
                 budgetBlock.value = null
                 uiMessage.emit("已追加本次预算；可直接重新发送，不会自动跨服务商续跑")
             } catch (ex: Exception) {
+                if (ex is kotlinx.coroutines.CancellationException) throw ex
                 uiMessage.emit("追加预算失败：${ex.message ?: "金额格式不正确"}")
             }
         }
@@ -913,8 +914,12 @@ class ChatViewModel(
         if (demoMode.value) return@operate
         val profile = activeProfile.value
         val key = withContext(Dispatchers.IO) { container.apiKeyStore.load(profile.id) }
+        if (activeProfile.value.id != profile.id || demoMode.value) return@operate
         if (!key.isNullOrBlank()) {
-            models.value = withContext(Dispatchers.IO) { container.listModelsFor(profile, key) }
+            val loaded = withContext(Dispatchers.IO) { container.listModelsFor(profile, key) }
+            if (activeProfile.value.id == profile.id && !demoMode.value) {
+                models.value = loaded
+            }
         }
     }
     fun chooseModel(model: String) = operate {

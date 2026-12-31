@@ -156,12 +156,12 @@ internal fun LatexFormula(
 ) {
     val density = LocalDensity.current
     val maximumHeight = 360
-    var rendered by remember(latex, displayMode) { mutableStateOf(false) }
-    var failed by remember(latex, displayMode) { mutableStateOf(false) }
-    var contentHeight by remember(latex, displayMode, maximumHeight) {
+    var rendered by remember(latex, displayMode, engine) { mutableStateOf(false) }
+    var failed by remember(latex, displayMode, engine) { mutableStateOf(false) }
+    var contentHeight by remember(latex, displayMode, engine, maximumHeight) {
         mutableIntStateOf(if (displayMode) maximumHeight else 28)
     }
-    var contentWidth by remember(latex, displayMode) { mutableIntStateOf(1) }
+    var contentWidth by remember(latex, displayMode, engine) { mutableIntStateOf(1) }
     val fontSizeDp = with(density) { fontSize.toDp().value }
     val accessibleModifier = if (rendered) {
         Modifier.semantics { contentDescription = "数学公式：$latex" }

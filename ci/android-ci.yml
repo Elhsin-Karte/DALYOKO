@@ -46,7 +46,7 @@ jobs:
       - name: Assemble formal Debug APK (package com.example.dalyoko)
         run: ./gradlew :app:assembleDebug --console=plain --stacktrace
 
-      - name: Verify release build & signing wiring (assembleRelease, R8/lintVital)
+      - name: Verify release build assembly (assembleRelease, lintVital; R8 minification is disabled by project config)
         run: ./gradlew :app:assembleRelease --console=plain --stacktrace
 
       - name: Upload lint and test reports on failure

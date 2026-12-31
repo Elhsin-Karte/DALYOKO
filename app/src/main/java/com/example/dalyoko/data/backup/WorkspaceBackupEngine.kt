@@ -348,7 +348,7 @@ object WorkspaceBackupEngine {
                     if (n > 0) { digest.update(buf, 0, n); readTotal += n }
                 }
             }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(java.util.Locale.US, it) }
             if (actualSha != fe.sha256 || readTotal != fe.size) {
                 return WorkspaceBackupResult(false, "文件哈希或大小不一致（疑似损坏）：${fe.path}")
             }
@@ -395,11 +395,13 @@ object WorkspaceBackupEngine {
                             }
                         }
                     }
-                    val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                    val hex = digest.digest().joinToString("") { "%02x".format(java.util.Locale.US, it) }
                     if (hex != fe.sha256 || written != fe.size) throw IOException("落盘校验失败：${fe.path}")
                 }
             }
-            if (targetExisted) targetDir.delete()
+            if (targetExisted && !targetDir.delete() && targetDir.exists()) {
+                throw IOException("无法清理目标空目录（可能被占用或无权限删除），已取消替换并保留原目录")
+            }
             if (!staging.renameTo(targetDir)) throw IOException("无法将恢复临时目录重命名为目标目录")
             WorkspaceBackupResult(true, "工作区文件已安全恢复到空目录", entries.size, entries.sumOf { it.size }, entries)
         } catch (ce: CancellationException) {

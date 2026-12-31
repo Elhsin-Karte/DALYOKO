@@ -132,7 +132,7 @@ open class DeviceBridge(
         }
         val cleanPath = path?.trim()?.takeIf { it.isNotEmpty() }
 
-        if (cleanPath != null && (cleanPath.startsWith("https://") || cleanPath.startsWith("http://"))) {
+        if (cleanPath != null && (cleanPath.startsWith("https://", ignoreCase = true) || cleanPath.startsWith("http://", ignoreCase = true))) {
             val targeted = Intent(Intent.ACTION_VIEW, cleanPath.toUri()).setPackage(resolved.packageName)
             if (canResolve(targeted)) {
                 launchOnMain(targeted)
@@ -202,7 +202,8 @@ open class DeviceBridge(
         raw.replace(Regex("[^A-Za-z0-9_\\u4e00-\\u9fa5.-]+"), "_").trim('_').take(32).ifBlank { "note" }
 
     private fun writeLocalNote(title: String, content: String): File {
-        val dir = memoDirProvider().apply { mkdirs() }
+        val dir = memoDirProvider()
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw IOException("无法创建本地备忘录目录")
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         var file = File(dir, "$stamp-${safeFileSegment(title)}.txt")
         if (file.exists()) file = File(dir, "$stamp-${safeFileSegment(title)}-${UUID.randomUUID().toString().take(4)}.txt")
@@ -220,8 +221,11 @@ open class DeviceBridge(
 
     suspend fun readLocalNoteText(absolutePath: String): String = withContext(Dispatchers.IO) {
         val dir = memoDirProvider().canonicalFile
-        val f = File(absolutePath).canonicalFile
+        val raw = File(absolutePath)
+        require(!java.nio.file.Files.isSymbolicLink(raw.toPath())) { "笔记文件不允许是符号链接" }
+        val f = raw.canonicalFile
         require(f.parentFile == dir && f.isFile) { "笔记文件不在本地备忘录目录内" }
+        require(f.length() <= MAX_LOCAL_NOTE_BYTES) { "笔记文件过大（超过 ${MAX_LOCAL_NOTE_BYTES / 1024} KiB 读取上限）" }
         f.readText(Charsets.UTF_8)
     }
 
@@ -318,3 +322,5 @@ open class DeviceBridge(
         return "文案已复制到剪贴板，并已打开 ${resolved.label} 首页。请找到联系人 $who 进入聊天，长按输入框粘贴并发送。"
     }
 }
+
+private const val MAX_LOCAL_NOTE_BYTES = 1024L * 1024L
