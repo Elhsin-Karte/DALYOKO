@@ -59,6 +59,7 @@ fun DalyokoApp(container: AppContainer) {
                 composable("history") { HomeScreen(container, { nav.popBackStack() }, openChat) }
                 composable("import") { ImportScreen(container, { nav.popBackStack() }, openChat) }
                 composable("files") { FilesScreen(container, { nav.popBackStack() }) }
+                composable("extensions") { com.example.dalyoko.ui.extensions.ExtensionCenterScreen(container, { nav.popBackStack() }) }
                 composable("tasks") {
                     TaskScreen(
                         container, { nav.popBackStack() }, openChat, { open("files") },

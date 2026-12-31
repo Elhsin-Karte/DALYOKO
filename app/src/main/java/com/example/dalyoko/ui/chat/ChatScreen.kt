@@ -70,6 +70,7 @@ fun ChatScreen(
     val pendingApprovals by container.taskCoordinator.pendingApprovals.collectAsStateWithLifecycle()
     val currentPendingApprovals = pendingApprovals.filter { it.conversationId == (chat?.id ?: conversationId) }
     val skills by vm.skills.collectAsStateWithLifecycle()
+    val enabledExtensions by vm.enabledExtensionItems.collectAsStateWithLifecycle()
     val activeProfile by vm.activeProfile.collectAsStateWithLifecycle()
     val contextRatio by vm.contextRatio.collectAsStateWithLifecycle()
     val showContextBanner by vm.showContextBanner.collectAsStateWithLifecycle()
@@ -81,7 +82,7 @@ fun ChatScreen(
     val allScheduledTasks by vm.allScheduledTasks.collectAsStateWithLifecycle()
     val maxOutputBudget by container.settingsStore.maxOutputTokensBudget.collectAsState(initial = 4096)
     val todos = remember(messages) { TodoPlanCodec.latestFromPath(messages) }
-    val slashMatches = remember(draft, skills) { SlashCommandCatalog.matching(draft, skills) }
+    val slashMatches = remember(draft, skills, enabledExtensions) { SlashCommandCatalog.matching(draft, skills, enabledExtensions) }
     val running = task?.running == true
     val idle = !running && !loading
     val focus = remember { FocusRequester() }
@@ -130,6 +131,10 @@ fun ChatScreen(
     LifecycleResumeEffect(vm) { vm.refreshKey(); vm.refreshSkills(); onPauseOrDispose { } }
     LaunchedEffect(draft.startsWith("/")) { if (draft.startsWith("/")) vm.refreshSkills() }
     fun runSlash(cmd: SlashCommand, args: String) {
+        cmd.extensionId?.let { extId ->
+            vm.runExtensionCommand(extId, args)
+            return
+        }
         vm.draft.value = ""
         cmd.skillName?.let { skill ->
             vm.runSkillCommand(skill, args)
@@ -629,7 +634,11 @@ fun ChatScreen(
                             ) { Icon(Icons.AutoMirrored.Filled.Send, "排队发送", Modifier.size(18.dp)) }
                         } else {
                             FilledIconButton(onClick = {
-                                val slash = SlashCommandCatalog.parse(draft, skills)
+                                if (com.example.dalyoko.extension.isReservedMarketInput(draft)) {
+                                    vm.runExtensionSlashText(draft)
+                                    return@FilledIconButton
+                                }
+                                val slash = SlashCommandCatalog.parse(draft, skills, enabledExtensions)
                                 if (slash != null) runSlash(slash.first, slash.second)
                                 else if (!key) onNavigate("settings") else vm.prepare()
                             }, enabled = idle && !compacting && (draft.isNotBlank() || staged.isNotEmpty()), shape = CircleShape) {
@@ -779,8 +788,13 @@ fun ChatScreen(
         RunAcceptanceSheet(container, conversationId, task?.runId, onClose = { sheet = "" })
     }
     val pendingReviewState by vm.pendingReview.collectAsStateWithLifecycle()
+    val pendingExtPrompt by vm.pendingExtensionPrompt.collectAsStateWithLifecycle()
     pendingReviewState?.let { review ->
-        SendReviewDialog(review = review, onConfirm = { vm.confirmPendingReview() }, onDismiss = { vm.cancelPendingReview() })
+        SendReviewDialog(
+            review = review,
+            onConfirm = { if (pendingExtPrompt != null) vm.confirmPendingExtensionReview() else vm.confirmPendingReview() },
+            onDismiss = { if (pendingExtPrompt != null) vm.cancelPendingExtensionReview() else vm.cancelPendingReview() },
+        )
     }
     if (showContinueConfirm) {
         var estimateText by remember { mutableStateOf("正在计算新增预计费用…") }

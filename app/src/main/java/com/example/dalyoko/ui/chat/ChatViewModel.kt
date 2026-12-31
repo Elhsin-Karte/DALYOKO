@@ -10,6 +10,7 @@ import com.example.dalyoko.data.local.isConversationMarkedDeletedForDrafts
 import com.example.dalyoko.data.ProviderProfile
 import com.example.dalyoko.data.budget.BudgetExceededException
 import com.example.dalyoko.data.budget.CostEstimatePreview
+import com.example.dalyoko.extension.*
 import java.math.BigDecimal
 import java.math.RoundingMode
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -51,6 +52,7 @@ class ChatViewModel(
     coordinatorOverride: TaskCoordinator? = null,
     private val draftStoreOverride: com.example.dalyoko.harness.PersistentDraftStore? = null,
     private val workspaceProviderOverride: (() -> WorkspaceFiles)? = null,
+    private val extensionRepositoryOverride: ExtensionRepository? = null,
 ) : ViewModel() {
     private val draftStore get() = draftStoreOverride ?: container.persistentDraftStore
     private val draftRestoreDone = MutableStateFlow(false)
@@ -633,7 +635,12 @@ class ChatViewModel(
         historyLimit: Int? = null,
         reviewConfirmed: Boolean = false,
         recoveredSource: String? = null,
-    ) = operate {
+    ) {
+        if (edit == null && retry == null && isReservedMarketInput(draft.value)) {
+            runExtensionSlashText(draft.value)
+            return
+        }
+        operate {
         require(!compacting.value) { "正在压缩上下文，请稍候" }
         val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
         hasKey.value = container.apiKeyStore.hasKey(activeProfile.value.id) || demo
@@ -690,6 +697,7 @@ class ChatViewModel(
             if (draft.value == content) draft.value = ""
             if (staged.value == drafts) staged.value = emptyList()
         }
+        }
     }
 
     fun confirmPendingReview() {
@@ -705,6 +713,348 @@ class ChatViewModel(
     }
 
     fun cancelPendingReview() {
+        pendingExtensionPrompt.value = null
+        val review = pendingReview.value ?: return
+        pendingReview.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { container.database.sendSnapshotDao().delete(review.snapshotId) }
+        }
+    }
+
+    // --- Bundled Extension Center (pure-text prompt templates) ---
+
+    private val extensionRepo: ExtensionRepository
+        get() = extensionRepositoryOverride ?: container.extensionRepository
+
+    private fun extensionWorkspaceKey(demo: Boolean): String = runCatching {
+        (workspaceProviderOverride?.invoke() ?: container.resolveWorkspaceFor(demo)).root.canonicalPath
+    }.getOrElse { "workspace-$demo" }
+
+    private val extensionScopeFlow: Flow<ExtensionScope> = container.settingsStore.demoModeEnabled
+        .map { demo -> ExtensionScope.of(demo, extensionWorkspaceKey(demo)) }
+        .distinctUntilChanged()
+
+    val extensionStates: StateFlow<Map<String, ExtensionStateSnapshot>> =
+        extensionRepo.observeStates(extensionScopeFlow)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val enabledExtensionItems: StateFlow<List<ExtensionItem>> =
+        combine(extensionStates, skills) { states, userSkills ->
+            val skillNamesLow = userSkills.mapTo(hashSetOf()) { it.name.lowercase() }
+            val builtinLow = SlashCommandCatalog.all.mapTo(hashSetOf()) { it.name.lowercase() }
+            val seen = HashSet<String>()
+            extensionRepo.items.filter { item ->
+                val st = states[item.id]
+                val cmdLow = item.command.lowercase()
+                st?.enabledEffective == true && item.hostSupported &&
+                    cmdLow !in skillNamesLow && cmdLow !in builtinLow && seen.add(cmdLow)
+            }
+        }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val extensionCatalogItems: List<ExtensionItem> get() = extensionRepo.items
+    val extensionCatalogError: String? get() = extensionRepo.catalogError
+    val pendingExtensionPrompt = MutableStateFlow<PreparedPrompt?>(null)
+    private val extensionConfirming = AtomicBoolean(false)
+
+    private data class ExtensionPlanDraft(
+        val plan: TurnPlan?,
+        val crossRefCount: Int,
+        val error: String?,
+    )
+
+    private suspend fun currentExtensionScopeNow(): ExtensionScope {
+        val demo = container.settingsStore.demoModeEnabled.first()
+        return ExtensionScope.of(demo, extensionWorkspaceKey(demo))
+    }
+
+    private fun launchExtensionTask(block: suspend () -> Unit) {
+        if (busy.value || coordinator.busy(id)) {
+            localError.value = "当前会话正在运行或准备中，扩展预览未启动，原输入已保留。"
+            return
+        }
+        busy.value = true
+        clearError()
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                localError.value = e.message?.take(280) ?: "扩展预览失败（原输入已保留）"
+            } finally {
+                busy.value = false
+            }
+        }
+    }
+
+    fun runExtensionCommand(extensionId: String, args: String = "") {
+        if (busy.value || coordinator.busy(id)) {
+            localError.value = "当前会话正在运行，市场模板本轮不支持排队、插话或打断，原输入已保留。"
+            return
+        }
+        launchExtensionTask { previewExtensionInternal(extensionId, args) }
+    }
+
+    fun runExtensionSlashText(rawInput: String) {
+        val head = parseMarketCommandHead(rawInput)
+        if (head == null || !head.first.startsWith("dk-")) {
+            localError.value = "无效的扩展命令格式，已保留原输入，未作为普通消息发送。"
+            return
+        }
+        if (busy.value || coordinator.busy(id)) {
+            localError.value = "当前会话正在运行，市场模板本轮不支持排队、插话或打断，原输入已保留。"
+            return
+        }
+        launchExtensionTask {
+            val scope = currentExtensionScopeNow()
+            val enabled = extensionRepo.enabledItems(scope)
+            val match = enabled.firstOrNull { it.command.lowercase() == head.first }
+            if (match != null) {
+                previewExtensionInternal(match.id, head.second)
+            } else {
+                val allStates = extensionRepo.snapshotFor(scope).values
+                val candidate = allStates.firstOrNull { it.item.command.equals(head.first, ignoreCase = true) }
+                val reason = when {
+                    candidate == null -> "扩展命令 /${head.first} 不存在（可能拼写有误或目录已变更）"
+                    !candidate.isAdded -> "扩展 /${candidate.item.command} 尚未添加"
+                    !candidate.enabledEffective -> (candidate.reason ?: "扩展 /${candidate.item.command} 未启用、需复核或存在命令冲突")
+                    else -> "扩展 /${candidate.item.command} 当前不可用"
+                }
+                localError.value = "$reason。已保留在输入框，未作为普通消息发送或排队。"
+            }
+        }
+    }
+
+    private suspend fun previewExtensionInternal(extensionId: String, args: String) {
+        val scope = currentExtensionScopeNow()
+        val demoNow = scope.environment == "demo"
+        val state = extensionRepo.snapshotFor(scope)[extensionId] ?: run {
+            localError.value = "扩展不存在（目录不可用或已移除），原输入已保留。"
+            return
+        }
+        if (!state.enabledEffective) {
+            localError.value = (state.reason ?: "该扩展当前未启用或需复核，不可运行") + "。已保留原输入，未发送任何请求。"
+            return
+        }
+        if (extensionRepo.enabledItems(scope).none { it.id == extensionId }) {
+            localError.value = "扩展 /${state.item.command} 与当前工作区技能或其他已启用扩展存在命令重名，已保留原命令与草稿。"
+            return
+        }
+        val item = state.item
+        if (!demoNow && !container.apiKeyStore.hasKey(activeProfile.value.id)) {
+            localError.value = "请先到设置中为当前服务商保存 API key（原输入已保留，未发起任何模型请求）"
+            return
+        }
+        val planDraft = withContext(Dispatchers.IO) {
+            container.recovered.await()
+            val chat = repo.getConversation(id)
+            if (created && chat == null) {
+                return@withContext ExtensionPlanDraft(null, 0, "会话已删除")
+            }
+            if (container.database.trialBranchDao().getByTrialConversationId(id) != null) {
+                return@withContext ExtensionPlanDraft(null, 0, "试做会话不支持市场扩展模板（首版仅限普通空闲纯文字聊天）")
+            }
+            val allRows = repo.getAllMessages(id)
+            val pathIds = reconstructPath(allRows, chat?.currentLeafId).mapTo(hashSetOf()) { it.id }
+            val crossRefs = container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE)
+                .count { it.targetId !in pathIds }
+            val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
+            val expanded = renderExtensionPrompt(item, args)
+            val rawPlan = planTurn(
+                id, chat, allRows, emptyList(), expanded, emptyList(),
+                model, thinking.value, false, null, null, AgentPermissionMode.CHAT, activeProfile.value.id,
+            )
+            ExtensionPlanDraft(toExtensionTurnPlan(rawPlan), crossRefs, null)
+        }
+        val plan = planDraft.plan ?: run {
+            localError.value = (planDraft.error ?: "无法生成扩展预览") + "（已保留原输入，未发送）"
+            return
+        }
+        if (plan.tooLarge) {
+            localError.value = "展开后的内容超出单次请求长度上限，请缩短补充要求或历史范围（原输入已保留）"
+            return
+        }
+        val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan, ensureBudgetPool = false) }
+        val budgetBundle = computeExtensionBudgetBundle(plan, snap.endpointHost)
+        val budgetCheck = budgetBundle.check
+        val blockReasons = mutableListOf<String>()
+        if (staged.value.isNotEmpty()) blockReasons += "输入框当前有 ${staged.value.size} 个附件，首版模板不支持附件（附件与原输入已保留）"
+        if (planDraft.crossRefCount > 0) blockReasons += "当前会话包含 ${planDraft.crossRefCount} 处跨分支引用，首版模板不支持跨分支引用（引用与草稿已保留）"
+        if (queued.value.any { it.status == "QUEUED" }) blockReasons += "当前会话存在排队消息，首版模板不支持在排队状态下发送"
+        if (!budgetCheck.allowed) blockReasons += (budgetCheck.reason ?: "当前预算不足")
+
+        val prepared = PreparedPrompt(
+            extensionId = item.id,
+            command = item.command,
+            version = item.version,
+            bodySha256 = item.bodySha256,
+            minHostApi = item.minHostApi,
+            environment = scope.environment,
+            demoMode = demoNow,
+            workspaceKey = scope.workspaceKey,
+            conversationId = id,
+            branchLeafId = plan.expectedLeaf,
+            providerProfileId = plan.providerProfileId,
+            model = plan.actualModel,
+            originalDraft = draft.value,
+            args = args,
+            expandedText = renderExtensionPrompt(item, args),
+            originalDraftWasMarketCommand = isReservedMarketInput(draft.value),
+            createdAtMs = System.currentTimeMillis(),
+        )
+        val reasons = mutableListOf(
+            "用户选用的模板：${item.title}（v${item.version}，命令 /${item.command}）",
+            "来源：${item.author} · 扩展中心内置纯文本模板（不含脚本，不写入工作区技能目录）",
+            "模板本身免费，发送后可能产生模型费用；提交的模板会成为本轮聊天记录（后续可能随历史上下文再次发送）",
+            "本轮权限已封顶为纯对话 CHAT（taskMode=false，工具白名单为空，权限上限 CHAT），全局权限设置不变",
+        )
+        for (br in blockReasons) reasons += "【当前暂不可确认】$br"
+        pendingExtensionPrompt.value = prepared
+        pendingReview.value = PendingSendReview(
+            snapshotId = snap.id,
+            plan = plan,
+            reasons = reasons,
+            providerLabel = snap.providerLabel,
+            endpointHost = snap.endpointHost,
+            budgetLimitCnyMicros = snap.budgetLimitMicros,
+            estimatedHighCnyMicros = budgetBundle.preview?.highCnyMicros ?: snap.estimatedCostMicros,
+            demoMode = demoNow,
+            clearDraftAfterSend = prepared.originalDraftWasMarketCommand,
+            draftTextSnapshot = prepared.originalDraft,
+            stagedSnapshot = staged.value,
+        )
+    }
+
+    private data class ExtensionBudgetBundle(
+        val check: ExtensionBudgetCheck,
+        val preview: CostEstimatePreview?,
+        val projectedMessagesCount: Int,
+        val projectedToolCount: Int,
+    )
+
+    private suspend fun computeExtensionBudgetBundle(plan: TurnPlan, endpointHost: String): ExtensionBudgetBundle {
+        val cfg = container.settingsStore.budgetConfigSnapshot()
+        val profile = container.profileForIdOrNull(plan.providerProfileId)
+        val providerType = profile?.type?.name ?: "DEEPSEEK"
+        val proj = withContext(Dispatchers.IO) { buildReadOnlyRequestProjection(container, plan) }
+        val msgs = proj.first
+        val specs = proj.second
+        val prev = withContext(Dispatchers.IO) {
+            container.budgetGate.previewEstimate(
+                messages = msgs, tools = specs, model = plan.actualModel,
+                providerProfileId = plan.providerProfileId, host = endpointHost, providerType = providerType,
+                defaultMaxTokens = cfg.limits.maxOutputTokens, poolKey = plan.budgetPoolKey,
+            )
+        }
+        val poolSummary = withContext(Dispatchers.IO) {
+            container.budgetGate.getPoolSummary(
+                plan.budgetPoolKey ?: "task:user:${plan.user.id}",
+                defaultLimitMicros = cfg.limits.taskLimitMicros,
+                defaultMaxRequests = cfg.limits.taskMaxRequests,
+            )
+        }
+        val inputUpper = prev.rule?.let { rule ->
+            com.example.dalyoko.data.budget.PriceCalculator.inputUpperCnyMicros(rule, prev.estimate.upperInputTokens)
+        }
+        val check = evaluateExtensionBudget(
+            inputUpperCnyMicros = inputUpper,
+            ruleFound = prev.rule != null,
+            poolRemainingMicros = poolSummary.remainingMicros,
+            dailyRemainingMicros = prev.remainingDailyMicros,
+            poolRequestCount = poolSummary.requestCount,
+            poolMaxRequests = poolSummary.maxRequests,
+            strictMode = cfg.limits.strictMode,
+        )
+        return ExtensionBudgetBundle(check, prev, msgs.size, specs.size)
+    }
+
+    fun confirmPendingExtensionReview() {
+        val prepared = pendingExtensionPrompt.value ?: return
+        val review = pendingReview.value ?: return
+        if (!extensionConfirming.compareAndSet(false, true)) return
+        pendingExtensionPrompt.value = null
+        pendingReview.value = null
+        viewModelScope.launch {
+            suspend fun discardUnsentSnapshot() {
+                runCatching { withContext(Dispatchers.IO) { container.database.sendSnapshotDao().delete(review.snapshotId) } }
+            }
+            try {
+                val scope = currentExtensionScopeNow()
+                val st = extensionRepo.snapshotFor(scope)[prepared.extensionId]
+                val enabledNow = extensionRepo.enabledItems(scope).any { it.id == prepared.extensionId }
+                val chatNow = withContext(Dispatchers.IO) { repo.getConversation(id) }
+                val modelNow = chatNow?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
+                val demoNow = scope.environment == "demo"
+                val ctx = ExtensionPromptSnapshotContext(
+                    extensionExists = st != null,
+                    currentVersion = st?.item?.version.orEmpty(),
+                    currentBodySha256 = st?.item?.bodySha256.orEmpty(),
+                    currentMinHostApi = st?.item?.minHostApi ?: 0,
+                    extensionEnabledEffective = st?.enabledEffective == true && enabledNow,
+                    stateReason = st?.reason ?: if (st != null && !enabledNow) "扩展未通过当前环境可用性或重名检查" else null,
+                    environment = scope.environment,
+                    demoMode = demoNow,
+                    workspaceKey = scope.workspaceKey,
+                    conversationId = id,
+                    branchLeafId = chatNow?.currentLeafId,
+                    providerProfileId = activeProfile.value.id,
+                    model = modelNow,
+                    draftNow = draft.value,
+                    stagedAttachmentCount = staged.value.size,
+                    busyOrRunning = coordinator.busy(id),
+                )
+                val invalid = extensionPreviewInvalidReason(prepared, ctx)
+                if (invalid != null) {
+                    discardUnsentSnapshot()
+                    localError.value = "$invalid（未发出任何请求，原输入已保留）"
+                    return@launch
+                }
+                if (!demoNow && !container.apiKeyStore.hasKey(prepared.providerProfileId)) {
+                    discardUnsentSnapshot()
+                    localError.value = "当前服务商 API Key 已移除或未保存，已停止发送（草稿保留，未发出请求）"
+                    return@launch
+                }
+                val extraBlock: String? = withContext(Dispatchers.IO) {
+                    if (container.database.trialBranchDao().getByTrialConversationId(id) != null) "试做会话不支持市场扩展模板" else null
+                } ?: run {
+                    val allRows = withContext(Dispatchers.IO) { repo.getAllMessages(id) }
+                    val pathIds = reconstructPath(allRows, chatNow?.currentLeafId).mapTo(hashSetOf()) { it.id }
+                    val cross = withContext(Dispatchers.IO) {
+                        container.database.contextReferenceDao().getByKind(id, ContextReferenceKinds.MESSAGE).count { it.targetId !in pathIds }
+                    }
+                    when {
+                        cross > 0 -> "当前会话存在跨分支引用（$cross 处），首版模板不支持跨分支引用"
+                        queued.value.any { it.status == "QUEUED" } -> "当前会话存在排队消息，首版模板不支持在排队状态下发送"
+                        else -> null
+                    }
+                }
+                if (extraBlock != null) {
+                    discardUnsentSnapshot()
+                    localError.value = "$extraBlock（未发出任何请求，草稿与状态已保留）"
+                    return@launch
+                }
+                val budgetRecheck = computeExtensionBudgetBundle(review.plan, review.endpointHost).check
+                if (!budgetRecheck.allowed) {
+                    discardUnsentSnapshot()
+                    localError.value = budgetRecheck.reason ?: "预算校验未通过，已拦截发送（未发出模型请求，草稿保留）"
+                    return@launch
+                }
+                val started = admitAndStart(review.snapshotId, review.plan.copy(sendSnapshotId = review.snapshotId), fromQueue = false)
+                if (started && prepared.originalDraftWasMarketCommand && draft.value == prepared.originalDraft) {
+                    draft.value = ""
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                localError.value = (e.message ?: "扩展确认发送失败").take(280) + "（原输入已保留）"
+            } finally {
+                extensionConfirming.set(false)
+            }
+        }
+    }
+
+    fun cancelPendingExtensionReview() {
+        pendingExtensionPrompt.value = null
         val review = pendingReview.value ?: return
         pendingReview.value = null
         viewModelScope.launch(Dispatchers.IO) {
@@ -1243,6 +1593,10 @@ class ChatViewModel(
     }
 
     fun enqueueDraft() {
+        if (isReservedMarketInput(draft.value)) {
+            localError.value = "扩展模板命令不支持排队发送，已保留在输入框。请在空闲时发送并在复核卡确认。"
+            return
+        }
         val text = draft.value
         val files = staged.value
         if (text.isBlank() && files.isEmpty()) return
@@ -1350,6 +1704,10 @@ class ChatViewModel(
 
     /** Mid-turn steer: inject into the running turn without aborting the overall task (Codex TurnInputMode.Steer). */
     fun steerDraft() {
+        if (isReservedMarketInput(draft.value)) {
+            localError.value = "扩展模板命令不支持插话或回合内注入，已保留原输入与当前任务。"
+            return
+        }
         if (!coordinator.busy(id)) {
             prepare()
             return
@@ -1377,6 +1735,10 @@ class ChatViewModel(
     }
 
     fun interruptAndSendDraft() {
+        if (isReservedMarketInput(draft.value)) {
+            localError.value = "扩展模板命令不支持打断发送，已保留原输入与当前运行任务。"
+            return
+        }
         if (!coordinator.busy(id)) {
             prepare()
             return

@@ -60,7 +60,7 @@ fun SendReviewDialog(
                     "预算上限：${review.budgetLimitCnyMicros?.let(::yuanLabel) ?: "跟随全局任务预算"}；预估输入高档费用：${review.estimatedHighCnyMicros?.let(::yuanLabel) ?: "暂无法估算"}",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Text("本次提问：${plan.user.content.take(200)}", style = MaterialTheme.typography.bodySmall)
+                Text("本次提问：${plan.user.content}", style = MaterialTheme.typography.bodySmall)
                 Text("确认后仍会执行快照准入与环境一致性校验；点「返回编辑」不会发出任何请求，草稿与附件保留。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },

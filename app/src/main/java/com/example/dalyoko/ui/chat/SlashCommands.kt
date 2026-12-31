@@ -1,5 +1,7 @@
 package com.example.dalyoko.ui.chat
 
+import com.example.dalyoko.extension.EXTENSION_COMMAND_REGEX
+import com.example.dalyoko.extension.ExtensionItem
 import com.example.dalyoko.harness.SkillMeta
 
 data class SlashCommand(
@@ -7,6 +9,7 @@ data class SlashCommand(
     val label: String,
     val description: String,
     val skillName: String? = null,
+    val extensionId: String? = null,
 ) {
     val fullTrigger: String get() = "/$name"
 }
@@ -41,24 +44,45 @@ object SlashCommandCatalog {
             }
             .toList()
 
+    private fun extensionCommands(extensions: List<ExtensionItem>, skills: List<SkillMeta>): List<SlashCommand> {
+        val occupied = (builtInNames + skills.map { it.name }).mapTo(hashSetOf()) { it.lowercase() }
+        return extensions.asSequence()
+            .filter { it.kind == "prompt" && it.hostSupported }
+            .filter { EXTENSION_COMMAND_REGEX.matches(it.command) && it.command.length <= 40 }
+            .filter { it.command.lowercase() !in occupied }
+            .distinctBy { it.command.lowercase() }
+            .map { item ->
+                SlashCommand(
+                    name = item.command,
+                    label = "扩展模板 · ${item.title}",
+                    description = item.description.ifBlank { "使用扩展中心文字模板 /${item.command}" },
+                    extensionId = item.id,
+                )
+            }
+            .toList()
+    }
+
     private fun SkillMeta.skillNameSafe(): Boolean =
         com.example.dalyoko.harness.WorkspaceSkills.SKILL_NAME_REGEX.matches(name)
 
-    fun matching(draft: String, skills: List<SkillMeta> = emptyList()): List<SlashCommand> {
+    fun matching(draft: String, skills: List<SkillMeta> = emptyList(), extensions: List<ExtensionItem> = emptyList()): List<SlashCommand> {
         val trimmed = draft.trimStart()
         if (!trimmed.startsWith("/")) return emptyList()
         val token = trimmed.removePrefix("/")
         if ('\n' in token || ' ' in token || '\t' in token) return emptyList()
-        if (token.isEmpty()) return all + skillCommands(skills)
+        val extCmds = extensionCommands(extensions, skills)
+        if (token.isEmpty()) return all + skillCommands(skills) + extCmds
         val query = token.lowercase()
         return (all.filter {
             it.name.startsWith(query) || it.label.contains(query)
         } + skillCommands(skills).filter {
             it.name.lowercase().startsWith(query) || it.label.lowercase().contains(query)
+        } + extCmds.filter {
+            it.name.lowercase().startsWith(query) || it.label.lowercase().contains(query)
         }).sortedByDescending { it.name.startsWith(query) }
     }
 
-    fun parse(input: String, skills: List<SkillMeta> = emptyList()): Pair<SlashCommand, String>? {
+    fun parse(input: String, skills: List<SkillMeta> = emptyList(), extensions: List<ExtensionItem> = emptyList()): Pair<SlashCommand, String>? {
         val trimmed = input.trim()
         if (!trimmed.startsWith("/")) return null
         val rest = trimmed.removePrefix("/")
@@ -70,9 +94,14 @@ object SlashCommandCatalog {
             val args = rest.substring(rawName.length).trim()
             return builtIn to args
         }
-        val skill = skillCommands(skills).firstOrNull { it.name.lowercase() == name } ?: return null
+        val skill = skillCommands(skills).firstOrNull { it.name.lowercase() == name }
+        if (skill != null) {
+            val args = rest.substring(rawName.length).trim()
+            return skill to args
+        }
+        val ext = extensionCommands(extensions, skills).firstOrNull { it.name.lowercase() == name } ?: return null
         val args = rest.substring(rawName.length).trim()
-        return skill to args
+        return ext to args
     }
 
     fun expandSkillUserPrompt(name: String, body: String, args: String): String =

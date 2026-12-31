@@ -18,6 +18,7 @@ import com.example.dalyoko.data.ProviderType
 import com.example.dalyoko.data.SettingsStore
 import com.example.dalyoko.data.WireDialect
 import com.example.dalyoko.data.importer.DeepSeekExportImporter
+import com.example.dalyoko.extension.extensionDataStore
 import com.example.dalyoko.data.local.AppDatabase
 import com.example.dalyoko.data.local.HarnessRepository
 import com.example.dalyoko.harness.DemoChatModelProvider
@@ -539,6 +540,20 @@ class AppContainer(val context: Context, val database: AppDatabase = AppDatabase
 
     val sendSnapshotManager: com.example.dalyoko.harness.SendSnapshotManager by lazy {
         com.example.dalyoko.harness.SendSnapshotManager(this)
+    }
+
+    val extensionRepository: com.example.dalyoko.extension.ExtensionRepository by lazy {
+        com.example.dalyoko.extension.ExtensionRepository(
+            store = com.example.dalyoko.extension.DataStoreExtensionStateStore(
+                context.extensionDataStore,
+            ),
+            catalogLoader = { com.example.dalyoko.extension.BundledCatalog.loadFromAssets(context) },
+            builtInCommandNames = com.example.dalyoko.ui.chat.SlashCommandCatalog.all.map { it.name }.toSet(),
+            userSkillNamesProvider = { scope ->
+                val demo = scope.environment == "demo"
+                com.example.dalyoko.harness.WorkspaceSkills { resolveWorkspaceFor(demo) }.listSkills().map { it.name.lowercase() }.toSet()
+            },
+        )
     }
 
     suspend fun saveProfile(profile: ProviderProfile) {
