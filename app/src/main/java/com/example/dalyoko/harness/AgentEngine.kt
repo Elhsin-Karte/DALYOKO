@@ -210,39 +210,42 @@ class AgentEngine(
                     if (tool == null || !visible) {
                         val reason = if (tool == null) "Tool not found: ${call.name}" else "Tool unavailable in current permission mode: ${call.name}"
                         steps += AgentStep(AgentStepKind.ERROR, "工具不可用", call.name)
-                        emit(AgentMessage(AgentRole.TOOL, "ERROR: $reason", toolCallId = call.id))
+                        emit(AgentMessage(AgentRole.TOOL, "ERROR: $reason", toolCallId = call.id, toolIsError = true))
                         continue
                     }
 
                     val argValidationError = validateToolCallArguments(call, tool.spec)
                     if (argValidationError != null) {
                         steps += AgentStep(AgentStepKind.ERROR, "工具参数非法已拒绝执行", "${call.name}: $argValidationError")
-                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Invalid tool arguments (tool NOT executed): $argValidationError", toolCallId = call.id))
+                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Invalid tool arguments (tool NOT executed): $argValidationError", toolCallId = call.id, toolIsError = true))
                         continue
                     }
 
                     steps += AgentStep(AgentStepKind.TOOL_CALL, "调用工具 ${tool.spec.name}", call.argumentsJson)
                     if (!approval.approve(call, tool.spec)) {
                         steps += AgentStep(AgentStepKind.APPROVAL, "审批拒绝", tool.spec.name)
-                        emit(AgentMessage(AgentRole.TOOL, deniedToolResult(call), toolCallId = call.id))
+                        emit(AgentMessage(AgentRole.TOOL, deniedToolResult(call), toolCallId = call.id, toolIsError = true))
                         continue
                     }
                     currentCoroutineContext().ensureActive()
                     steps += AgentStep(AgentStepKind.APPROVAL, "审批通过", tool.spec.name)
 
+                    val toolStartMs = System.currentTimeMillis()
                     val result = try {
                         tool.execute(call.argumentsJson)
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
                         val detail = error.message ?: "未知错误"
+                        val errMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
                         steps += AgentStep(AgentStepKind.ERROR, "工具执行失败", detail)
-                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool execution failed: $detail", toolCallId = call.id))
+                        emit(AgentMessage(AgentRole.TOOL, "ERROR: Tool execution failed: $detail", toolCallId = call.id, toolIsError = true, toolDurationMs = errMs))
                         steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具错误 ${tool.spec.name}", detail)
                         continue
                     }
                     // A persistence error after a successful side effect must abort the turn, not trigger a retry.
-                    emit(AgentMessage(AgentRole.TOOL, result, toolCallId = call.id))
+                    val okMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
+                    emit(AgentMessage(AgentRole.TOOL, result, toolCallId = call.id, toolIsError = false, toolDurationMs = okMs))
                     steps += AgentStep(AgentStepKind.TOOL_RESULT, "工具结果 ${tool.spec.name}", result)
                 }
             }

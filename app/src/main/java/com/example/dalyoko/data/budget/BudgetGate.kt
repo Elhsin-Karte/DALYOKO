@@ -38,6 +38,8 @@ class BudgetGate(
     private val store: BudgetStore,
     private val configProvider: suspend () -> BudgetGateConfig,
     private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    // Daily budget uses the device local calendar day (device default timezone, documented semantics;
+    // inject dayKeyProvider explicitly for fixed-timezone daily budgets). Kept unchanged for ledger day-key compatibility.
     private val dayKeyProvider: () -> String = { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis())) },
 ) {
     private val mutex = Mutex()
@@ -108,20 +110,24 @@ class BudgetGate(
         val maxTokens = targetDefaultMaxTokens(defaultMaxTokens, thinkingBudgetTokens, config.limits)
         val estimate = InputEstimator.estimate(messages, tools, maxTokens)
         val rule = config.catalog.match(providerProfileId, host, providerType, model, day)
-        val (low, high) = if (rule != null) {
-            val inputUpperCny = PriceCalculator.inputUpperCnyMicros(rule, estimate.upperInputTokens)
-            val highOut = BigDecimal.valueOf(maxTokens.toLong()).multiply(PriceCalculator.outputCnyMicrosPerToken(rule))
-                .setScale(0, RoundingMode.CEILING).longValueExact()
-            val halfCached = ParsedUsage(
-                cacheHitTokens = estimate.upperInputTokens / 2,
-                cacheMissTokens = estimate.upperInputTokens - estimate.upperInputTokens / 2,
-                cacheWriteTokens = 0,
-                outputTokens = (maxTokens / 3).coerceAtLeast(1).toLong(),
-                reasoningTokens = 0,
-            )
-            val lowCny = PriceCalculator.cnyMicros(rule, halfCached)
-            lowCny to (inputUpperCny + highOut)
-        } else null to null
+        val (low, high) = try {
+            if (rule != null) {
+                val inputUpperCny = PriceCalculator.inputUpperCnyMicros(rule, estimate.upperInputTokens)
+                val highOut = BigDecimal.valueOf(maxTokens.toLong()).multiply(PriceCalculator.outputCnyMicrosPerToken(rule))
+                    .setScale(0, RoundingMode.CEILING).longValueExact()
+                val halfCached = ParsedUsage(
+                    cacheHitTokens = estimate.upperInputTokens / 2,
+                    cacheMissTokens = estimate.upperInputTokens - estimate.upperInputTokens / 2,
+                    cacheWriteTokens = 0,
+                    outputTokens = (maxTokens / 3).coerceAtLeast(1).toLong(),
+                    reasoningTokens = 0,
+                )
+                val lowCny = PriceCalculator.cnyMicros(rule, halfCached)
+                lowCny to Math.addExact(inputUpperCny, highOut)
+            } else null to null
+        } catch (e: ArithmeticException) {
+            throw IllegalArgumentException("预算或模型价格数值超出可表示范围，请检查单价、汇率或预算上限设置", e)
+        }
         val remainingDaily = (config.limits.dailyLimitMicros - store.sumOccupiedByDay(day)).coerceAtLeast(0L)
         val taskLimit = poolKey?.let { store.getPool(it)?.limitMicros } ?: config.limits.taskLimitMicros
         return CostEstimatePreview(low, high, estimate, rule, taskLimit, remainingDaily)
@@ -154,7 +160,12 @@ class BudgetGate(
             store.transaction {
                 val now = nowMillis()
                 val existing = store.getPool(poolKey)
-                val newLimit = Math.addExact(existing?.limitMicros ?: defaultLimitMicros ?: config.limits.taskLimitMicros, additionalMicros)
+                val baseLimit = existing?.limitMicros ?: defaultLimitMicros ?: config.limits.taskLimitMicros
+                val newLimit = try {
+                    Math.addExact(baseLimit, additionalMicros)
+                } catch (e: ArithmeticException) {
+                    throw IllegalArgumentException("追加预算后总额超出可表示上限，请减小追加金额", e)
+                }
                 if (existing == null) {
                     store.insertPoolIgnore(BudgetPoolEntity(poolKey, newLimit, defaultMaxRequests ?: config.limits.taskMaxRequests, now, now))
                 } else {
@@ -435,30 +446,34 @@ class BudgetGate(
             var maxTokens = targetDefault
             var reservedCost = 0L
             if (rule != null) {
-                val inputUpper = PriceCalculator.inputUpperCnyMicros(rule, estimate.upperInputTokens)
-                val outPerToken = PriceCalculator.outputCnyMicrosPerToken(rule)
-                val targetDefaultBd = BigDecimal.valueOf(targetDefault.toLong())
-                val affordableBd: BigDecimal = if (outPerToken.compareTo(BigDecimal.ZERO) <= 0) {
-                    targetDefaultBd
-                } else {
-                    BigDecimal.valueOf(available).subtract(BigDecimal.valueOf(inputUpper))
-                        .divide(outPerToken, 0, RoundingMode.FLOOR)
-                        .let { if (it.compareTo(BigDecimal.ZERO) < 0) BigDecimal.ZERO else it }
+                try {
+                    val inputUpper = PriceCalculator.inputUpperCnyMicros(rule, estimate.upperInputTokens)
+                    val outPerToken = PriceCalculator.outputCnyMicrosPerToken(rule)
+                    val targetDefaultBd = BigDecimal.valueOf(targetDefault.toLong())
+                    val affordableBd: BigDecimal = if (outPerToken.compareTo(BigDecimal.ZERO) <= 0) {
+                        targetDefaultBd
+                    } else {
+                        BigDecimal.valueOf(available).subtract(BigDecimal.valueOf(inputUpper))
+                            .divide(outPerToken, 0, RoundingMode.FLOOR)
+                            .let { if (it.compareTo(BigDecimal.ZERO) < 0) BigDecimal.ZERO else it }
+                    }
+                    // Compare BigDecimal before converting to Int/Long so huge quotients never wrap around Long.
+                    val effectiveBd = if (affordableBd.compareTo(targetDefaultBd) < 0) affordableBd else targetDefaultBd
+                    maxTokens = effectiveBd.toInt()
+                    if (maxTokens < minOutputTokens || inputUpper >= available) {
+                        val code = if (dayRemaining <= poolRemaining) "DAILY_LIMIT" else "TASK_LIMIT"
+                        throw BudgetExceededException(
+                            code,
+                            "剩余预算不足以支付本轮最低输出预留，已暂停发送（未发出请求）",
+                            poolKeyFinal, if (code == "DAILY_LIMIT") limits.dailyLimitMicros else poolLimit, available,
+                        )
+                    }
+                    val outCost = BigDecimal.valueOf(maxTokens.toLong()).multiply(outPerToken)
+                        .setScale(0, RoundingMode.CEILING).longValueExact()
+                    reservedCost = Math.addExact(inputUpper, outCost)
+                } catch (e: ArithmeticException) {
+                    throw IllegalArgumentException("预算或模型价格数值超出可表示范围，请检查单价、汇率或预算上限设置", e)
                 }
-                // Compare BigDecimal before converting to Int/Long so huge quotients never wrap around Long.
-                val effectiveBd = if (affordableBd.compareTo(targetDefaultBd) < 0) affordableBd else targetDefaultBd
-                maxTokens = effectiveBd.toInt()
-                if (maxTokens < minOutputTokens || inputUpper >= available) {
-                    val code = if (dayRemaining <= poolRemaining) "DAILY_LIMIT" else "TASK_LIMIT"
-                    throw BudgetExceededException(
-                        code,
-                        "剩余预算不足以支付本轮最低输出预留，已暂停发送（未发出请求）",
-                        poolKeyFinal, if (code == "DAILY_LIMIT") limits.dailyLimitMicros else poolLimit, available,
-                    )
-                }
-                val outCost = BigDecimal.valueOf(maxTokens.toLong()).multiply(outPerToken)
-                    .setScale(0, RoundingMode.CEILING).longValueExact()
-                reservedCost = inputUpper + outCost
             } else {
                 maxTokens = targetDefault.coerceAtLeast(minOutputTokens)
             }

@@ -53,10 +53,13 @@ class WebFetchTool(
     )
 
     private val redirectSafeClient: OkHttpClient by lazy {
-        client.newBuilder()
+        val builder = client.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .build()
+        if (enforcePublicAddresses) {
+            builder.dns(safeWebFetchDns(client.dns))
+        }
+        builder.build()
     }
 
     override suspend fun execute(argumentsJson: String): String = withContext(Dispatchers.IO) {
@@ -73,7 +76,7 @@ class WebFetchTool(
             }
             val request = Request.Builder()
                 .url(currentUrl)
-                .header("User-Agent", "DALYOKO-Harness/0.1")
+                .header("User-Agent", USER_AGENT)
                 .get()
                 .build()
             val response = redirectSafeClient.newCall(request).execute()
@@ -204,7 +207,12 @@ class WebFetchTool(
         val truncated = buffer.size > MAX_BYTES
         val all = buffer.readByteArray()
         val bytes = if (truncated) all.copyOf(MAX_BYTES) else all
-        return String(bytes, charset) to truncated
+        val decoded = if (charset.name().equals("UTF-8", ignoreCase = true)) {
+            decodeUtf8PreviewSafe(bytes, truncated)
+        } else {
+            String(bytes, charset)
+        }
+        return decoded to truncated
     }
 
     private fun stripHtml(html: String): String {
@@ -217,11 +225,20 @@ class WebFetchTool(
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
+            .replace(NUMERIC_ENTITY_REGEX) { m ->
+                val body = m.groupValues[1]
+                val code = if (body.startsWith("x") || body.startsWith("X")) body.substring(1).toIntOrNull(16) else body.toIntOrNull()
+                if (code != null && code in 1..0x10FFFF && code !in 0xD800..0xDFFF) {
+                    runCatching { String(Character.toChars(code)) }.getOrDefault(m.value)
+                } else m.value
+            }
             .replace(WHITESPACE_REGEX, " ")
             .trim()
     }
 
-    private companion object {
+    companion object {
+        const val USER_AGENT = "DALYOKO/8.6.2"
+        val NUMERIC_ENTITY_REGEX = Regex("&#(x[0-9a-fA-F]+|X[0-9a-fA-F]+|[0-9]+);")
         const val MAX_BYTES = 512 * 1024
         const val MAX_TEXT_CHARS = 12_000
         const val MAX_REDIRECTS = 5
@@ -229,6 +246,18 @@ class WebFetchTool(
         val SCRIPT_STYLE_REGEX = Regex("(?is)<(script|style)[^>]*>.*?</\\1>")
         val TAG_REGEX = Regex("(?s)<[^>]+>")
         val WHITESPACE_REGEX = Regex("\\s+")
+
+        fun safeWebFetchDns(delegate: Dns): Dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val addresses = delegate.lookup(hostname)
+                if (addresses.isEmpty() || addresses.any { it.isBlockedAddress() }) {
+                    throw UnknownHostException("Blocked private or local address: $hostname")
+                }
+                return addresses
+            }
+        }
+
+        internal fun safeWebFetchDnsForTest(delegate: Dns): Dns = safeWebFetchDns(delegate)
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .followRedirects(false)

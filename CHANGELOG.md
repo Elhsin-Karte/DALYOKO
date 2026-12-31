@@ -1,6 +1,15 @@
 # 更新记录（CHANGELOG）
 
 
+
+## Antigravity 静态审查修复 Wave 2（BUG-5 / BUG-6 / BUG-9 / BUG-10 / BUG-13 协议、预算与网页抓取）
+
+- **结构化工具结果标记与 Anthropic `is_error`（BUG-5 / Section 6 #5）**：`AgentMessage` 新增默认参数 `toolIsError: Boolean? = null`、`toolDurationMs: Long? = null`、`toolTruncated: Boolean? = null`（纯内存 DTO，不进 Room 表）；`AgentEngine` 在工具成功执行（即使返回文本以 `"ERROR:"` 开头）标 `toolIsError=false` 并记录真实执行毫秒数，在工具不存在、参数非法、审批拒绝与执行异常分支显式标 `toolIsError=true`；`AnthropicApi` 改为优先读取结构化标记（未设置时保留旧前缀回退兼容历史回放），彻底消除「日志正文以 ERROR: 开头被误报工具失败」的假阳性与中文拒绝/失败提示漏标 `is_error` 的假阴性。
+- **Anthropic SSE 完整终止与预算关联（BUG-6）**：流必须在收到 `message_stop` 后才视为正常完成——即便收到 `message_delta`（含 `stop_reason`）后断连也不再静默接受，统一抛「流式连接在完成前关闭（缺少 message_stop）」（现有测试流均含 `message_stop` 全过）；`budgetGate.withAttempt` 显式对齐 DeepSeek 传入 `logicalRequestId` 与 `parentAttemptId`。
+- **DeepSeek/OpenAI 兼容流式槽位边界（BUG-13）**：当片段既无 `index` 又无 `id` 时，若上一槽位已有工具名而当前片段再次携带新工具名、或上一槽位参数已是完整 JSON 对象而当前参数以 `{` 重新起始，则分配新槽位避免背靠背两次调用参数拼接；单片续传（仅首片带 name）与带 `index` 交错多调用逻辑不变，并去掉 `lastTouchedSlotKey!!` 强解包。
+- **BudgetGate 溢出与口径说明（BUG-9）**：`previewEstimate`、`addPoolBudget` 与 `reservePermit` 中所有 `longValueExact()` / `Math.addExact` 及预留总额相加纳入 `try/catch ArithmeticException`，溢出统一转为带中文说明的 `IllegalArgumentException`（不再是裸 `ArithmeticException` 或 Long 静默回绕），不生成错误账本行；以 KDoc 明确每日预算默认按设备本地日历日划分（可注入 `dayKeyProvider` 固定时区），保持既有账本日键兼容。
+- **WebFetchTool（BUG-10）**：UTF-8 响应在 512 KiB 截断时复用 `decodeUtf8PreviewSafe` 去除不完整多字节尾字符，不再产生 U+FFFD；`stripHtml` 增加十进制与十六进制数字实体解码（含代码点范围与代理项合法性检查）；`User-Agent` 由写死的 `DALYOKO-Harness/0.1` 更新为 `DALYOKO/8.6.2`；`redirectSafeClient` 在开启公网地址防护时包装底层 `Dns` 校验真实连接解析结果，缩小自定义 `client` 下的 DNS rebinding 窗口。
+
 ## Antigravity 静态审查修复 Wave 1（BUG-1 / BUG-2 / BUG-3 / BUG-4 / BUG-11 安全与文档边界）
 
 - **ApiKeyStore（BUG-1）**：`load()` 解密/Keystore 异常时不再调用 `clear()` 静默永久删除用户已存密文与 IV，也不再改版本号；新增 `KeyLoadFailureKind` 分类与 `lastLoadFailureKind`/`lastLoadFailureMessage` 查询接口区分瞬态密钥库异常、密钥永久失效与密文校验失败；`save`/`load`/`clear`/`hasKey`/`credentialVersion` 统一共享锁串行化（版本递增不丢更新、并发首次生成密钥不触发 `KeyPermanentlyInvalidatedException`）；`hasKey()` 显式 `validatedId` 校验。`PREFS_NAME`/`KEY_ALIAS` 保持不变，已存凭据不受影响。

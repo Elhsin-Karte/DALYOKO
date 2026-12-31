@@ -248,8 +248,16 @@ class DeepSeekApi(
                                     val slotKey = when {
                                         fragment.index != null -> "idx:${fragment.index}"
                                         !fragment.id.isNullOrBlank() -> "id:${fragment.id}"
-                                        lastTouchedSlotKey != null -> lastTouchedSlotKey!!
-                                        else -> "auto:0"
+                                        else -> {
+                                            val lastKey = lastTouchedSlotKey
+                                            val lastAcc = lastKey?.let { toolBuilders[it] }
+                                            val argHead = fragment.function?.arguments.orEmpty().trimStart()
+                                            val startsFreshCall = lastAcc != null && (
+                                                (!fragment.function?.name.isNullOrBlank() && lastAcc.hasNonBlankName()) ||
+                                                    (lastAcc.isCompleteJsonObject() && argHead.startsWith("{"))
+                                            )
+                                            if (startsFreshCall) "auto:${toolBuilders.size}" else (lastKey ?: "auto:0")
+                                        }
                                     }
                                     val acc = toolBuilders.getOrPut(slotKey) { StreamingToolCallAccumulator() }
                                     acc.append(fragment)
@@ -753,6 +761,14 @@ private class StreamingToolCallAccumulator {
             conflictError = "流式工具槽位出现冲突的工具名（$name 与 $fn），已拒绝合并执行"
         }
         arguments.append(fragment.function?.arguments.orEmpty())
+    }
+
+    fun hasNonBlankName(): Boolean = name.isNotBlank()
+
+    fun isCompleteJsonObject(): Boolean {
+        val raw = arguments.toString().trim()
+        if (!raw.startsWith("{")) return false
+        return runCatching { Json.parseToJsonElement(raw) is JsonObject }.getOrDefault(false)
     }
 
     fun build(index: Int): ToolCall {

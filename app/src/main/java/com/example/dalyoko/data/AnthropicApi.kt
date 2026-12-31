@@ -209,9 +209,9 @@ class AnthropicApi(
                         }
                         if (!completed && eventLines.isNotEmpty()) dispatchEvent()
 
-                        if (!completed && stopReason == null) {
+                        if (!completed) {
                             currentCoroutineContext().ensureActive()
-                            throw AnthropicApiException(response.code, "流式连接在完成前关闭")
+                            throw AnthropicApiException(response.code, "流式连接在完成前关闭（缺少 message_stop）")
                         }
 
                         val usage = if (invalidUsage) null else com.example.dalyoko.data.budget.UsageParser.parseObject(JsonObject(usageFields))
@@ -256,6 +256,8 @@ class AnthropicApi(
                 defaultMaxTokens = 0,
                 minOutputTokens = (budgetTokens ?: 0) + 256,
                 thinkingBudgetTokens = budgetTokens ?: 0,
+                logicalRequestId = currentCoroutineContext()[com.example.dalyoko.data.budget.AttemptContextElement]?.meta?.logicalRequestId,
+                parentAttemptId = currentCoroutineContext()[com.example.dalyoko.data.budget.AttemptContextElement]?.meta?.parentAttemptId,
                 hasUnboundedInput = com.example.dalyoko.data.budget.InputEstimator.hasUnboundedInput(messages),
             ) { permit ->
                 val resp = executeHttp(permit.maxTokens)
@@ -298,7 +300,7 @@ class AnthropicApi(
                             put("type", "tool_result")
                             put("tool_use_id", msg.toolCallId.orEmpty())
                             put("content", msg.content)
-                            if (msg.content.startsWith("ERROR:")) put("is_error", true)
+                            if (msg.toolIsError ?: msg.content.startsWith("ERROR:")) put("is_error", true)
                         })
                     }
                     AgentRole.USER -> {

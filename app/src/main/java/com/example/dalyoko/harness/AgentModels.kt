@@ -52,6 +52,9 @@ data class AgentMessage(
     val reasoningContent: String = "",
     val contentBlocks: JsonArray? = null,
     val usageJson: String? = null,
+    val toolIsError: Boolean? = null,
+    val toolDurationMs: Long? = null,
+    val toolTruncated: Boolean? = null,
 )
 
 data class ModelRequest(
