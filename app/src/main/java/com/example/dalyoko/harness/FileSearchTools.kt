@@ -440,7 +440,7 @@ internal fun hasHighBacktrackPattern(query: String): Boolean {
             if (ch == '(') {
                 stack.add(i)
             } else if (ch == ')' && stack.isNotEmpty()) {
-                val start = stack.removeLast()
+                val start = stack.removeAt(stack.size - 1)
                 val inner = query.substring(start + 1, i).removePrefix("?:")
                 val (isQuantified, minRep) = readGroupOuterQuantifier(query, i + 1)
                 if (isQuantified) {

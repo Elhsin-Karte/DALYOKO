@@ -4,6 +4,9 @@
 
 
 
+## 干净全量首轮 Lint 拦截闭环（NewApi 兼容修复）
+- **干净无缓存构建首轮捕获的 minSdk 兼容问题闭环（如实记录）**：第一轮对代码提交 `c59bcc453150a380ccdaaa29637deb34daae8f04` 执行干净 `git archive --no-build-cache` 构建时，`:app:testDebugUnitTest` 通过，但 `:app:lintDebug` 报 **1 个 `NewApi` Error**：`FileSearchTools.kt` 中 `ArrayList.removeLast()` 在 JDK 25 编译类路径下绑定到 Java 21 `SequencedCollection.removeLast()`（要求 API 35，项目 `minSdk = 26`），构建在 Lint 阶段中止、未进入隔离仪器全量阶段。修复改为自 API 1 即存在的 `stack.removeAt(stack.size - 1)`，本地增量 `:app:lintDebug`（0 Error）与 `AgW3RegexReDoSRedJvmTest` 均 BUILD SUCCESSFUL，随后在该修复包含在内的最终代码提交上重新从头执行完整干净构建与全新目录全量测试（不沿用首轮部分结果）。
+
 ## Antigravity 静态审查修复 Wave 4（BUG-14 / BUG-17 / BUG-18 / BUG-19 / BUG-20 / BUG-21 与 CI 文案校准）
 
 - **试做持久副本目录原子替换（BUG-14）**：`TrialManager.persistBranchSnapshotFiles` 去掉「先 `final.deleteRecursively()` 再 `renameTo`，失败降级合并拷贝」的非原子做法，改为「新目录写齐校验 → 旧目录改名暂存为 `.bak-` 兄弟目录 → 新临时目录改名为正式目录 → 成功后再清理备份」；改名失败直接抛错不降级混拷，旧目录进入 `.bak` 后若新目录落位失败自动恢复旧目录（不在失败分支删除 `.bak` 以免丢旧版），清理备份前递归恢复可写权限（旧目录含只读子目录也可清干净，不残留旧文件混入新快照）。
