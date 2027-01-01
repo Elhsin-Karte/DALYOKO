@@ -163,9 +163,18 @@ class TrialManager(
     private fun baselinesRoot(): File = File(trialResultRoot, "baselines")
     private fun branchFilesRoot(): File = File(trialResultRoot, "branch-files")
 
+    private sealed interface TrialEnvLoadResult {
+        data class Valid(val obj: kotlinx.serialization.json.JsonObject) : TrialEnvLoadResult
+        data object LegacyMissing : TrialEnvLoadResult
+        data class Corrupted(val reason: String) : TrialEnvLoadResult
+    }
+
+    private fun internalTrialEnvFile(dir: File): File = File(File(dir, ".dalyoko-internal"), "environment.json")
+
     private fun writeTrialEnvToDir(dir: File, envJson: String) {
-        val target = File(dir, ".trial-env.json")
-        val tmp = File(dir, ".trial-env.json.tmp-${UUID.randomUUID().toString().take(6)}")
+        val metaDir = File(dir, ".dalyoko-internal").apply { mkdirs() }
+        val target = File(metaDir, "environment.json")
+        val tmp = File(metaDir, "environment.json.tmp-${UUID.randomUUID().toString().take(6)}")
         tmp.writeText(envJson, Charsets.UTF_8)
         if (!tmp.renameTo(target)) {
             target.writeText(envJson, Charsets.UTF_8)
@@ -173,10 +182,34 @@ class TrialManager(
         }
     }
 
-    private fun readTrialEnvFromDir(dir: File): kotlinx.serialization.json.JsonObject? = runCatching {
-        val f = File(dir, ".trial-env.json")
-        if (!f.isFile) null else json.parseToJsonElement(f.readText(Charsets.UTF_8)).jsonObject
+    private fun parseTrialEnvObject(text: String): kotlinx.serialization.json.JsonObject? = runCatching {
+        val obj = json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject ?: return@runCatching null
+        val pid = obj["profileId"]?.jsonPrimitive?.contentOrNull
+        val mdl = obj["model"]?.jsonPrimitive?.contentOrNull
+        if (pid.isNullOrBlank() || mdl.isNullOrBlank() || obj["demoMode"] == null || obj["demoMode"] is kotlinx.serialization.json.JsonNull) {
+            return@runCatching null
+        }
+        obj
     }.getOrNull()
+
+    private fun readTrialEnvironment(dir: File, isUserBaselinePath: (String) -> Boolean): TrialEnvLoadResult {
+        val newFile = internalTrialEnvFile(dir)
+        val newMetaDir = File(dir, ".dalyoko-internal")
+        if (newMetaDir.isDirectory || newFile.exists()) {
+            val text = runCatching { if (newFile.isFile) newFile.readText(Charsets.UTF_8) else null }.getOrNull()
+                ?: return TrialEnvLoadResult.Corrupted("内部环境配置文件缺失或不可读")
+            val obj = parseTrialEnvObject(text) ?: return TrialEnvLoadResult.Corrupted("内部环境 JSON 损坏或缺少必要字段")
+            return TrialEnvLoadResult.Valid(obj)
+        }
+        val legacy = File(dir, ".trial-env.json")
+        if (legacy.isFile && !isUserBaselinePath(".trial-env.json")) {
+            val text = runCatching { legacy.readText(Charsets.UTF_8) }.getOrNull()
+                ?: return TrialEnvLoadResult.Corrupted("旧版环境文件不可读")
+            val obj = parseTrialEnvObject(text) ?: return TrialEnvLoadResult.Corrupted("旧版环境 JSON 损坏")
+            return TrialEnvLoadResult.Valid(obj)
+        }
+        return TrialEnvLoadResult.LegacyMissing
+    }
 
     suspend fun createTrialGroup(
         sourceConversationId: String,
@@ -294,7 +327,16 @@ class TrialManager(
                     }
                 }
             }
-            if (envJson != null) writeTrialEnvToDir(tmpDir, envJson)
+            if (envJson != null) {
+                writeTrialEnvToDir(tmpDir, envJson)
+                for (r in rows) {
+                    if (!r.included) continue
+                    val chk = tmpWs.readBytesIfExists(r.relativePath, MAX_BASELINE_FILE_BYTES)
+                    if (chk == null || com.example.dalyoko.harness.sha256HexBytes(chk) != r.sha256) {
+                        throw java.io.IOException("写入内部元数据后冻结用户文件哈希不一致，拒绝提交损坏基准：${r.relativePath}")
+                    }
+                }
+            }
             val finalCanonical = finalDir.canonicalFile
             if (!tmpDir.renameTo(finalCanonical)) {
                 throw java.io.IOException("冻结基准目录落盘重命名失败：$groupId")
@@ -412,20 +454,29 @@ class TrialManager(
         val baselineFiles = db.trialBaselineFileDao().getByGroup(groupId)
         val includedBaselineFiles = baselineFiles.filter { it.included }
 
-        var envObj = readTrialEnvFromDir(frozenDir)
-        if (envObj == null) {
-            val legacyPid = profileIdProvider()
-            val legacyJson = buildJsonObject {
-                put("profileId", legacyPid)
-                put("model", modelProvider())
-                put("baseUrl", baseUrlProvider(legacyPid))
-                put("credentialVersion", credentialVersionProvider(legacyPid))
-                put("demoMode", demoModeProvider())
-                put("budgetLimitMicros", group.sharedBudgetLimitMicros)
-                put("maxRequests", group.sharedMaxRequests)
-            }.toString()
-            runCatching { writeTrialEnvToDir(frozenDir, legacyJson) }
-            envObj = readTrialEnvFromDir(frozenDir)
+        var envObj: kotlinx.serialization.json.JsonObject? = null
+        when (val loaded = readTrialEnvironment(frozenDir) { rel -> includedBaselineFiles.any { it.relativePath == rel } }) {
+            is TrialEnvLoadResult.Valid -> envObj = loaded.obj
+            is TrialEnvLoadResult.Corrupted -> {
+                return@withContext failBeforeAttemptWithoutSandbox(
+                    group, branch,
+                    "试做环境配置损坏：${loaded.reason}，已停止运行且未发起模型请求（不会自动采用当前环境）",
+                )
+            }
+            TrialEnvLoadResult.LegacyMissing -> {
+                val legacyPid = profileIdProvider()
+                val legacyJson = buildJsonObject {
+                    put("profileId", legacyPid)
+                    put("model", modelProvider())
+                    put("baseUrl", baseUrlProvider(legacyPid))
+                    put("credentialVersion", credentialVersionProvider(legacyPid))
+                    put("demoMode", demoModeProvider())
+                    put("budgetLimitMicros", group.sharedBudgetLimitMicros)
+                    put("maxRequests", group.sharedMaxRequests)
+                }.toString()
+                runCatching { writeTrialEnvToDir(frozenDir, legacyJson) }
+                envObj = parseTrialEnvObject(legacyJson)
+            }
         }
         val envProfileId = envObj?.get("profileId")?.jsonPrimitive?.contentOrNull ?: profileIdProvider()
         val envModel = envObj?.get("model")?.jsonPrimitive?.contentOrNull ?: modelProvider()
@@ -587,6 +638,17 @@ class TrialManager(
         var stagedSnapshotDir: File? = null
         val newChanges = ArrayList<TrialFileChangeEntity>()
         val persistedRows = ArrayList<Pair<String, ByteArray>>()
+        val maxSnapshotBytes = 32L * 1024 * 1024
+        var persistedSnapshotBytes = 0L
+
+        fun addSnapshotFile(rel: String, bytes: ByteArray) {
+            if (persistedSnapshotBytes + bytes.size <= maxSnapshotBytes) {
+                persistedRows += rel to bytes
+                persistedSnapshotBytes += bytes.size
+            } else {
+                runtimeSkipped[rel] = "超出试做持久快照 32 MiB 累计容量上限，已保留差异记录但未纳入全量持久副本以限制内存占用"
+            }
+        }
 
         try {
             val includedSet = includedBaselineFiles.map { it.relativePath }.toSet()
@@ -622,7 +684,7 @@ class TrialManager(
                             segmentsJson = "[]", updatedAt = now,
                         )
                     }
-                    persistedRows += rel to trialBytes
+                    addSnapshotFile(rel, trialBytes)
                 }
             }
             // Files newly created inside this exclusive sandbox that are not part of the included baseline set
@@ -652,7 +714,7 @@ class TrialManager(
                         segmentsJson = "[]", updatedAt = now,
                     )
                 }
-                persistedRows += rel to trialBytes
+                addSnapshotFile(rel, trialBytes)
             }
 
                 snapshotSwapHookForTest?.invoke("beforeDeltaDbCommit")
@@ -669,6 +731,7 @@ class TrialManager(
             writeBranchFileJournal(
                 journalFile, originalBranch.id, stagedDir.name, plannedBackupDir.name,
                 newHashes, newChanges.map { it.id }, oldRowsForJournal,
+                oldHashes = collectDirHashes(branchSnapshotDir(originalBranch.id)),
             )
             // Atomic replacement of branch deltas: either all new deltas persist or old persisted deltas roll back intact.
             db.withTransaction {
@@ -841,6 +904,7 @@ class TrialManager(
         val newRowIds: Set<String>,
         val oldRowIds: Set<String>,
         val oldRows: List<TrialFileChangeEntity>,
+        val oldHashes: Map<String, String>? = null,
     )
 
     private fun branchFilesJournalDir(): File = File(trialResultRoot, "branch-file-journals")
@@ -869,6 +933,7 @@ class TrialManager(
         newHashes: Map<String, String>,
         newRowIds: List<String>,
         oldRows: List<TrialFileChangeEntity>,
+        oldHashes: Map<String, String> = emptyMap(),
     ) {
         val obj = buildJsonObject {
             put("v", JsonPrimitive(1))
@@ -876,6 +941,7 @@ class TrialManager(
             put("tmpDirName", JsonPrimitive(tmpDirName))
             put("backupDirName", JsonPrimitive(backupDirName))
             put("newFiles", buildJsonObject { for ((k, v) in newHashes) put(k, JsonPrimitive(v)) })
+            put("oldFiles", buildJsonObject { for ((k, v) in oldHashes) put(k, JsonPrimitive(v)) })
             put("newRowIds", buildJsonArray { for (id in newRowIds) add(JsonPrimitive(id)) })
             put("oldRowIds", buildJsonArray { for (r in oldRows) add(JsonPrimitive(r.id)) })
             put("oldRows", buildJsonArray {
@@ -930,7 +996,12 @@ class TrialManager(
                     updatedAt = o["updatedAt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
                 )
             }
-            BranchFileJournalInfo(branchId, tmpName, bakName, newHashes, newRowIds, oldRowIds, oldRows)
+            val oldHashes: Map<String, String>? = (obj["oldFiles"] as? JsonObject)?.let { oo ->
+                val m = LinkedHashMap<String, String>()
+                for ((k, v) in oo) m[k] = (v as? JsonPrimitive)?.contentOrNull ?: return@runCatching null
+                m
+            }
+            BranchFileJournalInfo(branchId, tmpName, bakName, newHashes, newRowIds, oldRowIds, oldRows, oldHashes)
         }.getOrNull()
     }
 
@@ -947,6 +1018,20 @@ class TrialManager(
         if (!dirMatchesManifest(targetDir, expectedHashes)) {
             throw java.io.IOException("暂存快照目录内容校验失败（文件缺失、数量不符或哈希不一致）")
         }
+    }
+
+    private fun collectDirHashes(dir: File): Map<String, String> {
+        if (!dir.isDirectory) return emptyMap()
+        val rootCanon = runCatching { dir.canonicalFile }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (f in dir.walkTopDown().filter { it.isFile }.toList().sortedBy { it.absolutePath }) {
+            val canon = runCatching { f.canonicalFile }.getOrNull() ?: continue
+            if (!canon.path.startsWith(rootCanon.path + File.separator)) continue
+            val rel = canon.path.removePrefix(rootCanon.path + File.separator).replace(File.separatorChar, '/')
+            val sha = runCatching { com.example.dalyoko.harness.sha256Hex(canon) }.getOrNull() ?: continue
+            out[rel] = sha
+        }
+        return out
     }
 
     private fun dirMatchesManifest(dir: File, expectedHashes: Map<String, String>): Boolean {
@@ -1005,19 +1090,61 @@ class TrialManager(
         }
     }
 
-    private suspend fun restoreOldDirectoryToFinal(branchId: String, oldCandidates: List<File>): Boolean {
+    private suspend fun restoreOldDirectoryToFinal(
+        branchId: String,
+        oldCandidates: List<File>,
+        expectedOld: Map<String, String>? = null,
+    ): Boolean {
         val finalDir = branchSnapshotDir(branchId)
-        val cand = oldCandidates.firstOrNull { it.isDirectory && it.canonicalFile != finalDir.canonicalFile }
-        if (cand != null) {
-            if (finalDir.exists()) makeTreeWritableAndDelete(finalDir)
-            if (!cand.renameTo(finalDir)) {
-                finalDir.mkdirs()
-                for (child in cand.listFiles().orEmpty()) child.copyRecursively(File(finalDir, child.name), overwrite = true)
+        val canonFinal = runCatching { finalDir.canonicalFile }.getOrNull() ?: return false
+        if (expectedOld != null && dirMatchesManifest(finalDir, expectedOld)) return true
+        val validCand = oldCandidates.firstOrNull { cand ->
+            cand.isDirectory && runCatching { cand.canonicalFile != canonFinal }.getOrDefault(false) && when {
+                expectedOld != null -> dirMatchesManifest(cand, expectedOld)
+                else -> collectDirHashes(cand).isNotEmpty()
             }
-            return finalDir.isDirectory
+        } ?: return false
+        val expectedForCand = expectedOld ?: collectDirHashes(validCand)
+        if (expectedOld == null && expectedForCand.isEmpty()) return false
+        val root = branchFilesRoot().apply { mkdirs() }
+        val stage = File(root, "$branchId.restore-${UUID.randomUUID().toString().take(8)}")
+        val quarantine = File(root, "$branchId.bak-quarantine-${UUID.randomUUID().toString().take(8)}")
+        return try {
+            stage.mkdirs()
+            for (child in validCand.listFiles().orEmpty()) child.copyRecursively(File(stage, child.name), overwrite = true)
+            if (!dirMatchesManifest(stage, expectedForCand)) {
+                runCatching { makeTreeWritableAndDelete(stage) }
+                false
+            } else {
+                val movedAside = !finalDir.exists() || finalDir.renameTo(quarantine)
+                if (!movedAside) {
+                    runCatching { makeTreeWritableAndDelete(stage) }
+                    false
+                } else {
+                    val moved = stage.renameTo(finalDir)
+                    if (!moved && stage.isDirectory) {
+                        finalDir.mkdirs()
+                        for (child in stage.listFiles().orEmpty()) child.copyRecursively(File(finalDir, child.name), overwrite = true)
+                    }
+                    if (dirMatchesManifest(finalDir, expectedForCand)) {
+                        if (quarantine.exists()) runCatching { makeTreeWritableAndDelete(quarantine) }
+                        runCatching { if (stage.exists()) makeTreeWritableAndDelete(stage) }
+                        true
+                    } else {
+                        if (quarantine.exists()) {
+                            runCatching { makeTreeWritableAndDelete(finalDir) }
+                            quarantine.renameTo(finalDir)
+                        }
+                        false
+                    }
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            runCatching { if (!finalDir.exists() && quarantine.exists()) quarantine.renameTo(finalDir) }
+            false
         }
-        if (!finalDir.exists()) finalDir.mkdirs()
-        return finalDir.isDirectory
     }
 
     private suspend fun reconcileBranchFileJournalFile(jf: File): Boolean = withContext(Dispatchers.IO) {
@@ -1038,13 +1165,16 @@ class TrialManager(
 
         when {
             dbNotCommitted -> {
-                val oldRestored = restoreOldDirectoryToFinal(info.branchId, listOf(backupDir))
+                val preCands = (listOfNotNull(backupDir.takeIf { it.isDirectory }) +
+                    root.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("${info.branchId}.bak-") })
+                    .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                val oldRestored = restoreOldDirectoryToFinal(info.branchId, preCands, info.oldHashes)
                 if (oldRestored && finalDir.isDirectory) {
                     cleanBranchLeftoverDirs(info.branchId)
                     runCatching { jf.delete() }
                     return@withContext true
                 }
-                markBranchResultReviewSafe(info.branchId, "试做快照未提交数据库增量且正式目录待核对，已原样保留现场与日志")
+                markBranchResultReviewSafe(info.branchId, "试做快照未提交数据库增量且旧目录无法按清单核验，已原样保留现场与日志")
                 return@withContext false
             }
             dbCommitted -> {
@@ -1077,22 +1207,29 @@ class TrialManager(
                         oldCopyBak.renameTo(finalDir)
                     }
                 }
-                // Fallback: roll back DB delta rows to oldRows AND restore old directory, never mixing versions.
+                // Fallback: restore and verify old directory by manifest FIRST, then roll back DB delta rows to match.
+                val bakDirs = root.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("${info.branchId}.bak-") }
+                val oldMoveLeftovers = bakDirs.filter { it.name.startsWith("${info.branchId}.bak-oldmove-") }
+                val oldCandidates = (listOfNotNull(backupDir.takeIf { it.isDirectory }) + oldMoveLeftovers + bakDirs)
+                    .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                val dirVerified = restoreOldDirectoryToFinal(info.branchId, oldCandidates, info.oldHashes)
+                if (!dirVerified) {
+                    markBranchResultReviewSafe(info.branchId, "无法确认完整恢复：缺少与旧版本清单匹配的可验证目录副本，未改动数据库、已原样保留恢复日志与全部现场")
+                    return@withContext false
+                }
                 db.withTransaction {
                     for (cur in db.trialFileChangeDao().getByBranch(info.branchId)) {
                         db.trialFileChangeDao().deleteForPath(info.branchId, cur.relativePath)
                     }
                     for (old in info.oldRows) db.trialFileChangeDao().upsert(old)
                 }
-                val oldMoveLeftover = root.listFiles().orEmpty().firstOrNull { it.isDirectory && it.name.startsWith("${info.branchId}.bak-oldmove-") }
-                val oldCandidates = listOfNotNull(backupDir.takeIf { it.isDirectory }, oldMoveLeftover)
-                val restoredOld = restoreOldDirectoryToFinal(info.branchId, oldCandidates)
-                if (restoredOld && finalDir.isDirectory) {
+                val stillConsistent = if (info.oldHashes != null) dirMatchesManifest(finalDir, info.oldHashes) else finalDir.isDirectory
+                if (stillConsistent) {
                     cleanBranchLeftoverDirs(info.branchId)
                     runCatching { jf.delete() }
                 }
-                markBranchResultReviewSafe(info.branchId, "试做快照替换未完成：已将数据库增量与持久目录一并回滚至上一完整版本，待人工核对")
-                return@withContext restoredOld && finalDir.isDirectory
+                markBranchResultReviewSafe(info.branchId, if (stillConsistent) "已按清单逐字节核验旧目录后将数据库与持久目录一并回滚至上一完整版本，待人工核对" else "回滚后一致性复核未通过，已保留恢复日志与现场")
+                return@withContext stillConsistent
             }
             else -> {
                 markBranchResultReviewSafe(info.branchId, "试做快照与数据库增量状态暂时无法唯一判定，已原样保留现场与日志，待人工核对")

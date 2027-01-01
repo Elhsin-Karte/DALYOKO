@@ -46,7 +46,10 @@ internal var afterRetryCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterScheduledDraftCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterPrepareSnapshotBeforeReviewHookForTest: (suspend () -> Unit)? = null
 internal var afterInterruptSnapshotBeforeStartHookForTest: (suspend () -> Unit)? = null
+internal var beforeInterruptStopHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreClearBeforeMainHookForTest: (suspend () -> Unit)? = null
+internal var afterRestoreSourceReadHookForTest: (suspend () -> Unit)? = null
+internal var beforePersistFailedDraftHookForTest: (suspend () -> Unit)? = null
 internal var afterEnqueueCopyBeforeRecheckHookForTest: (suspend (String) -> Unit)? = null
 
 class ChatViewModel(
@@ -720,6 +723,9 @@ class ChatViewModel(
                     files = review.stagedSnapshot,
                     expectedRev = expectedRev,
                     reviewConfirmed = true,
+                    frozenPlan = review.plan,
+                    frozenSnapshotId = review.snapshotId,
+                    expectedRunId = review.expectedRunIdToInterrupt,
                 )
             }
             return
@@ -1148,9 +1154,64 @@ class ChatViewModel(
     }
 
     private fun maybeRecoverUncommitted(st: TaskState) {
-        if (st.saved || st.outcome == null) return
+        if (st.saved) {
+            val done = uncommittedSends.remove(st.runId) ?: return
+            viewModelScope.launch(Dispatchers.IO) { cleanupUnreferencedDraftFiles(done.drafts) }
+            return
+        }
+        if (st.outcome == null) return
         val pending = uncommittedSends.remove(st.runId) ?: return
         viewModelScope.launch { handleUncommittedFailure(pending, st) }
+    }
+
+    private suspend fun cleanupUnreferencedDraftFiles(candidates: List<AttachmentEntity>) {
+        if (candidates.isEmpty()) return
+        draftSaveMutex.withLock {
+            val draftRoot = runCatching { File(container.context.cacheDir, "drafts").canonicalFile }.getOrNull() ?: return@withLock
+            val candidatePaths = LinkedHashSet<String>()
+            for (a in candidates) {
+                val lp = a.localPath ?: continue
+                val f = runCatching { File(lp).canonicalFile }.getOrNull() ?: continue
+                if (f.parentFile == draftRoot) candidatePaths += f.path
+            }
+            if (candidatePaths.isEmpty()) return@withLock
+
+            val referenced = HashSet<String>()
+            fun addRef(raw: String?) {
+                if (raw.isNullOrBlank()) return
+                runCatching { referenced += File(raw).canonicalPath }
+            }
+            for (p in staged.value.mapNotNull { it.localPath }) addRef(p)
+
+            val rows = runCatching { container.database.persistentDraftDao().getAll() }.getOrDefault(emptyList())
+            for (row in rows) {
+                val det = runCatching { com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson) }.getOrNull()
+                if (det != null) for (a in det.available) addRef(a.localPath)
+                if (det == null || det.corrupt) {
+                    for (p in candidatePaths) if (row.stagedJson.contains(File(p).name)) referenced += p
+                }
+            }
+
+            runCatching {
+                container.database.query(
+                    "SELECT attachmentManifestJson FROM send_snapshots WHERE status IN ('QUEUED', 'PREPARED', 'ADMITTED', 'PAUSED')",
+                    emptyArray<String>(),
+                ).use { cur ->
+                    while (cur.moveToNext()) {
+                        val j = cur.getString(0).orEmpty()
+                        val stamps = runCatching { com.example.dalyoko.harness.decodeAttachmentStampsOrThrow(j) }.getOrNull()
+                        if (stamps != null) {
+                            for (s in stamps) addRef(s.localPath)
+                        } else {
+                            for (p in candidatePaths) if (j.contains(File(p).name)) referenced += p
+                        }
+                    }
+                }
+            }
+            for (p in candidatePaths) {
+                if (p !in referenced) runCatching { File(p).delete() }
+            }
+        }
     }
 
     private suspend fun handleUncommittedFailure(pending: UncommittedSend, st: TaskState) {
@@ -1188,17 +1249,22 @@ class ChatViewModel(
                 }
             }
         }
+        var persistedSeparately = false
         if (savedSeparately) {
-            withContext(Dispatchers.IO) {
-                runCatching { persistFailedDraftRecordInDb(pending.text, pending.drafts) }
+            persistedSeparately = withContext(Dispatchers.IO) {
+                val savedKey = runCatching { persistFailedDraftRecordInDb(pending.text, pending.drafts) }.getOrNull()
+                val verified = savedKey != null && runCatching { draftStore.load(savedKey) != null }.getOrDefault(false)
                 runCatching { refreshFailedDraftsNow() }
+                verified
             }
         }
         withContext(Dispatchers.Main) {
             localError.value = if (pending.fromQueue) {
                 "排队消息未能写入会话，已退回队列并暂停自动重发（原因：$reason）"
-            } else if (savedSeparately) {
+            } else if (savedSeparately && persistedSeparately) {
                 "消息未能写入会话；输入框已有新内容，原草稿已单独保存到未入队列表避免混搭（原因：$reason）"
+            } else if (savedSeparately) {
+                "消息未能写入会话；且原草稿写入未入队列表保存失败，请立即复制保留当前草稿与附件内容（保存失败）（原因：$reason）"
             } else {
                 "消息未能写入会话，已恢复草稿与附件（原因：$reason）"
             }.take(280)
@@ -1391,6 +1457,7 @@ class ChatViewModel(
     }
 
     private suspend fun persistFailedDraftRecordInDb(text: String, files: List<AttachmentEntity>): String? {
+        beforePersistFailedDraftHookForTest?.invoke()
         if (deleted || isConversationMarkedDeletedForDrafts(id)) return null
         if (text.isBlank() && files.isEmpty()) return null
         val key = currentDraftKey
@@ -1463,6 +1530,7 @@ class ChatViewModel(
                 return@launch
             }
             val row = runCatching { draftStore.load(key) }.getOrNull() ?: return@launch
+            afterRestoreSourceReadHookForTest?.invoke()
             val det = com.example.dalyoko.harness.PersistentDraftStore.deserializeStagedDetailed(row.stagedJson)
             // N77-A: pure-attachment draft whose attachments are all invalid, or corrupt manifest: keep original row untouched.
             if (det.corrupt || (row.text.isBlank() && det.available.isEmpty())) {
@@ -1487,27 +1555,33 @@ class ChatViewModel(
                         ) {
                             "aborted"
                         } else {
-                            val saved = runCatching {
-                                draftStore.save(currentDraftKey, row.text, det.available, null)
-                                draftStore.load(currentDraftKey) != null
-                            }.getOrDefault(false)
-                            if (!saved) {
-                                "saveFailed"
+                            val latestSource = runCatching { draftStore.load(key) }.getOrNull()
+                            if (latestSource == null || latestSource != row) {
+                                "sourceChanged"
                             } else {
-                                draftStore.clear(key)
-                                afterRestoreClearBeforeMainHookForTest?.invoke()
-                                val assigned = kotlinx.coroutines.withContext(Dispatchers.Main) {
-                                    if (composerRevision.get() == revBefore && draft.value.isBlank() && staged.value.isEmpty()) {
-                                        draft.value = row.text
-                                        staged.value = det.available
-                                        true
-                                    } else false
-                                }
-                                if (assigned) {
-                                    "ok"
+                                val saved = runCatching {
+                                    draftStore.save(currentDraftKey, row.text, det.available, null)
+                                    draftStore.load(currentDraftKey) != null
+                                }.getOrDefault(false)
+                                if (!saved) {
+                                    "saveFailed"
+                                } else if (!draftStore.clearIfUnchanged(row)) {
+                                    "sourceChanged"
                                 } else {
-                                    runCatching { persistFailedDraftRecordInDb(row.text, det.available) }
-                                    "mixedSafe"
+                                    afterRestoreClearBeforeMainHookForTest?.invoke()
+                                    val assigned = kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                        if (composerRevision.get() == revBefore && draft.value.isBlank() && staged.value.isEmpty()) {
+                                            draft.value = row.text
+                                            staged.value = det.available
+                                            true
+                                        } else false
+                                    }
+                                    if (assigned) {
+                                        "ok"
+                                    } else {
+                                        runCatching { persistFailedDraftRecordInDb(row.text, det.available) }
+                                        "mixedSafe"
+                                    }
                                 }
                             }
                         }
@@ -1515,7 +1589,7 @@ class ChatViewModel(
                 }
             }
             withContext(NonCancellable + Dispatchers.IO) {
-                if (outcome == "ok" || outcome == "mixedSafe") runCatching { refreshFailedDraftsNow() }
+                if (outcome == "ok" || outcome == "mixedSafe" || outcome == "sourceChanged") runCatching { refreshFailedDraftsNow() }
             }
             kotlinx.coroutines.withContext(NonCancellable + Dispatchers.Main) {
                 when (outcome) {
@@ -1524,6 +1598,7 @@ class ChatViewModel(
                     } else "已恢复失败草稿到输入框"
                     "mixedSafe" -> localError.value = "恢复期间输入框出现了新内容，未覆盖你的新输入；原草稿已保留在失败列表中可随时查看"
                     "saveFailed" -> localError.value = "恢复草稿写入本地持久草稿失败，失败列表中的原记录已完整保留未删"
+                    "sourceChanged" -> localError.value = "恢复期间原失败草稿已被修改或替换，未删除或覆盖同键新记录；请在未入队列表核对"
                     else -> Unit
                 }
             }
@@ -1769,12 +1844,25 @@ class ChatViewModel(
         }
     }
 
-    val manualSnapshotDiffReview = container.chatQueueDrainer.pendingManualDiffReview
+    val manualSnapshotDiffReview: StateFlow<com.example.dalyoko.harness.ManualSnapshotDiffReview?> =
+        container.chatQueueDrainer.pendingManualDiffReview
+            .map { r -> if (r != null && r.conversationId == id) r else null }
+            .stateIn(
+                viewModelScope,
+                SharingStarted.Eagerly,
+                container.chatQueueDrainer.pendingManualDiffReview.value?.takeIf { it.conversationId == id },
+            )
 
-    fun confirmManualSnapshotDiffSend() {
+    fun confirmManualSnapshotDiffSend(useOriginalBranch: Boolean = true, expectedReviewId: String? = null) {
         viewModelScope.launch {
             try {
-                val ok = container.chatQueueDrainer.confirmManualSnapshotDiffAndSend(coordinator)
+                val rid = expectedReviewId ?: manualSnapshotDiffReview.value?.reviewId
+                val ok = container.chatQueueDrainer.confirmManualSnapshotDiffAndSend(
+                    coordinator,
+                    expectedConversationId = id,
+                    expectedReviewId = rid,
+                    useOriginalBranch = useOriginalBranch,
+                )
                 if (!ok) {
                     if (container.chatQueueDrainer.pendingManualDiffReview.value == null) {
                         localError.value = "差异确认后未能启动发送，队列项已保留，请检查环境或稍后重试"
@@ -1871,6 +1959,9 @@ class ChatViewModel(
         files: List<AttachmentEntity>,
         expectedRev: Long,
         reviewConfirmed: Boolean,
+        frozenPlan: TurnPlan? = null,
+        frozenSnapshotId: String? = null,
+        expectedRunId: String? = null,
     ) {
         var restoreToken = expectedRev
         sendMutex.withLock {
@@ -1878,9 +1969,11 @@ class ChatViewModel(
                 val demo = demoMode.value || container.settingsStore.demoModeEnabled.first()
                 hasKey.value = container.apiKeyStore.hasKey(activeProfile.value.id) || demo
                 require(hasKey.value) { "请先到设置中为当前服务商保存 API key" }
-                if (!reviewConfirmed && !demo) {
-                    // N78 review parity with prepare(): evaluate high-risk reasons before stopping the running task.
-                    val reviewPlan = withContext(Dispatchers.IO) {
+
+                val plan = if (frozenPlan != null) {
+                    if (frozenSnapshotId != null) frozenPlan.copy(sendSnapshotId = frozenSnapshotId) else frozenPlan
+                } else {
+                    withContext(Dispatchers.IO) {
                         container.recovered.await()
                         val chat = repo.getConversation(id)
                         require(!created || chat != null) { "会话已删除" }
@@ -1893,17 +1986,44 @@ class ChatViewModel(
                             .withCheckpointAttachmentSelection(container.database)
                             .withTrialOriginContext(container.database)
                     }
-                    if (reviewPlan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
-                    val previewSnap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(reviewPlan) }
-                    val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(previewSnap.id) }
-                    val reasons = computeHighRiskReviewReasons(reviewPlan, false, snapRow?.estimatedCostMicros, null)
+                }
+                if (plan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
+
+                val targetProfile = container.profileForIdOrNull(plan.providerProfileId)
+                    ?: throw IllegalStateException("所选服务商配置不存在或已删除（原任务未停止）")
+                if (!demo && targetProfile.type != com.example.dalyoko.data.ProviderType.DEEPSEEK && plan.selectedFiles.any { !it.isImage }) {
+                    throw IllegalArgumentException("当前服务商仅支持图片附件，请移除文档附件或切换到 DeepSeek（原任务未停止，草稿已保留）")
+                }
+                for (af in plan.selectedFiles) {
+                    val lp = af.localPath
+                    if (lp != null && !File(lp).isFile) {
+                        throw IllegalArgumentException("附件文件不存在或不可读：${af.fileName}（原任务未停止，草稿已保留）")
+                    }
+                }
+                if (!demo && plan.selectedFiles.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        container.budgetGate.precheckUnboundedAttachments(
+                            poolKey = plan.budgetPoolKey ?: "task:interrupt-precheck",
+                            count = plan.selectedFiles.size,
+                            label = "本次发送的 ${plan.selectedFiles.size} 个文档/图片附件",
+                            poolLimitMicros = null,
+                        )
+                    }
+                }
+
+                val sid = frozenSnapshotId ?: withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan).id }
+                val boundPlan = plan.copy(sendSnapshotId = sid, budgetPoolKey = plan.budgetPoolKey ?: "task:user:${plan.user.id}")
+
+                if (!reviewConfirmed) {
+                    val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(sid) }
+                    val reasons = if (demo) emptyList() else computeHighRiskReviewReasons(plan, false, snapRow?.estimatedCostMicros, null)
                     if (reasons.isNotEmpty()) {
-                        val profile = container.profileForIdOrNull(reviewPlan.providerProfileId)
+                        val profile = container.profileForIdOrNull(plan.providerProfileId)
                         pendingReview.value = PendingSendReview(
-                            snapshotId = previewSnap.id,
-                            plan = reviewPlan,
+                            snapshotId = sid,
+                            plan = boundPlan,
                             reasons = reasons,
-                            providerLabel = snapRow?.providerLabel ?: profile?.label ?: reviewPlan.providerProfileId,
+                            providerLabel = snapRow?.providerLabel ?: profile?.label ?: plan.providerProfileId,
                             endpointHost = snapRow?.endpointHost ?: "",
                             budgetLimitCnyMicros = snapRow?.budgetLimitMicros,
                             estimatedHighCnyMicros = snapRow?.estimatedCostMicros,
@@ -1913,12 +2033,69 @@ class ChatViewModel(
                             stagedSnapshot = files,
                             submitRevision = expectedRev,
                             stopRunningTaskBeforeStart = true,
+                            expectedRunIdToInterrupt = coordinator.tasks.value[id]?.runId,
                         )
+                        localError.value = null
                         return
                     }
-                    withContext(Dispatchers.IO) { runCatching { container.database.sendSnapshotDao().delete(previewSnap.id) } }
+                } else {
+                    var envErr = snapshotManager.validate(sid)
+                    if (envErr == null) {
+                        val snapBudget = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(sid)?.budgetLimitMicros }
+                        val budgetNow = container.settingsStore.budgetConfigSnapshot().limits.taskLimitMicros
+                        if (budgetNow != snapBudget) envErr = "预算上限已变化"
+                    }
+                    if (envErr != null) {
+                        withContext(Dispatchers.IO) { runCatching { container.database.sendSnapshotDao().delete(sid) } }
+                        restoreOrSaveFailedComposer(text, files, expectedRev, "打断复核期间环境/权限/分支/预算/附件已变化（${envErr.take(50)}），未执行未确认发送且未停止原任务；草稿已保留或转存")
+                        return
+                    }
+                    if (coordinator.busy(id) && expectedRunId != null && coordinator.tasks.value[id]?.runId != expectedRunId) {
+                        withContext(Dispatchers.IO) { runCatching { container.database.sendSnapshotDao().delete(sid) } }
+                        restoreOrSaveFailedComposer(text, files, expectedRev, "原运行任务已变化（可能已结束或已被新任务替代），未停止任何当前任务且未发送；请核对后重新操作")
+                        return
+                    }
                 }
 
+                val stopTarget: String? = if (coordinator.busy(id)) coordinator.tasks.value[id]?.runId else null
+                beforeInterruptStopHookForTest?.invoke()
+                if (coordinator.busy(id)) {
+                    if (stopTarget != null) coordinator.stopIfCurrent(id, stopTarget) else coordinator.stop(id)
+                    if (!awaitNotBusy()) {
+                        restoreOrSaveFailedComposer(text, files, restoreToken, "正在停止当前任务，请稍后再试（草稿与附件已保留）。")
+                        return
+                    }
+                }
+                val preStopLeaf = plan.expectedLeaf
+                val postConvLeaf = withContext(Dispatchers.IO) {
+                    val convNow = repo.getConversation(id)
+                    val curLeaf = convNow?.currentLeafId
+                    val selfOrSameLeaf = convNow != null && (curLeaf == preStopLeaf || (curLeaf != null && stopTarget != null && container.database.messageDao().get(curLeaf)?.let { m -> m.conversationId == id && m.runId == stopTarget } == true))
+                    selfOrSameLeaf to convNow
+                }
+                if (!postConvLeaf.first || postConvLeaf.second == null) {
+                    restoreOrSaveFailedComposer(text, files, restoreToken, "停止原任务期间分支已切换到其他位置，未发送；草稿已保留或转存")
+                    return
+                }
+                val postPlan = withContext(Dispatchers.IO) {
+                    val allRows = repo.getAllMessages(id)
+                    val allFiles = container.database.attachmentDao().getByConversation(id)
+                    planTurn(
+                        id, postConvLeaf.second, allRows, allFiles, text, files,
+                        plan.preferredModel, plan.thinking, plan.taskMode,
+                        permissionMode = plan.permissionMode, providerProfileId = plan.providerProfileId,
+                    )
+                        .withCheckpointAttachmentSelection(container.database)
+                        .withTrialOriginContext(container.database)
+                }
+                if (postPlan.tooLarge) {
+                    restoreOrSaveFailedComposer(text, files, restoreToken, "停止后上下文超出本机单次请求预算，未发送；草稿已保留或转存")
+                    return
+                }
+                val execPlan = postPlan.copy(sendSnapshotId = sid, budgetPoolKey = boundPlan.budgetPoolKey)
+                withContext(Dispatchers.IO) {
+                    snapshotManager.updateFromPlan(sid, execPlan, clearPreviousRun = false)
+                }
                 val clearRev = withContext(Dispatchers.Main) {
                     if (composerRevision.get() == expectedRev && !deleted) {
                         draft.value = ""
@@ -1927,31 +2104,8 @@ class ChatViewModel(
                     } else Long.MIN_VALUE
                 }
                 restoreToken = clearRev
-
-                if (coordinator.busy(id)) {
-                    coordinator.stop(id)
-                    if (!awaitNotBusy()) {
-                        restoreOrSaveFailedComposer(text, files, restoreToken, "正在停止当前任务，请稍后再试（草稿与附件已保留）。")
-                        return
-                    }
-                }
-                val plan = withContext(Dispatchers.IO) {
-                    container.recovered.await()
-                    val chat = repo.getConversation(id)
-                    require(!created || chat != null) { "会话已删除" }
-                    val allRows = repo.getAllMessages(id)
-                    val allFiles = container.database.attachmentDao().getByConversation(id)
-                    val model = chat?.modelId?.takeIf { it.isNotBlank() } ?: container.settingsStore.defaultModel.first()
-                    planTurn(id, chat, allRows, allFiles, text, files, model, thinking.value,
-                        permissionMode.value != AgentPermissionMode.CHAT,
-                        permissionMode = permissionMode.value, providerProfileId = activeProfile.value.id)
-                        .withCheckpointAttachmentSelection(container.database)
-                        .withTrialOriginContext(container.database)
-                }
-                if (plan.tooLarge) throw IllegalStateException("内容超出本机单次请求预算，请缩短历史范围或取消附件。")
-                val snap = withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan) }
                 afterInterruptSnapshotBeforeStartHookForTest?.invoke()
-                val started = admitAndStart(snap.id, plan.copy(sendSnapshotId = snap.id, budgetPoolKey = "task:user:${plan.user.id}"), fromQueue = false)
+                val started = admitAndStart(sid, execPlan, fromQueue = false)
                 if (!started) {
                     val reason = localError.value ?: "打断发送未通过准入校验，草稿与附件已保留"
                     restoreOrSaveFailedComposer(text, files, restoreToken, reason)
@@ -1977,14 +2131,18 @@ class ChatViewModel(
                 true
             } else false
         }
+        var fallbackSaved = true
         if (!restoredInComposer) {
-            withContext(Dispatchers.IO) {
-                runCatching { persistFailedDraftRecordInDb(text, files) }
+            fallbackSaved = withContext(Dispatchers.IO) {
+                val k = runCatching { persistFailedDraftRecordInDb(text, files) }.getOrNull()
+                val ok = k != null && runCatching { draftStore.load(k) != null }.getOrDefault(false)
                 runCatching { refreshFailedDraftsNow() }
+                ok
             }
         }
         withContext(Dispatchers.Main) {
-            localError.value = message.take(280)
+            val suffix = if (!restoredInComposer && !fallbackSaved) "（原草稿写入未入队列表保存失败，请立即复制保留草稿内容）" else ""
+            localError.value = (message + suffix).take(280)
         }
     }
 

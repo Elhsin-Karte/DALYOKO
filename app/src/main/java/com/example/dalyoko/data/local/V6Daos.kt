@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -94,6 +95,14 @@ interface PersistentDraftDao {
 
     @Query("DELETE FROM persistent_drafts WHERE conversationId = :conversationId")
     suspend fun delete(conversationId: String)
+
+    @Transaction
+    suspend fun deleteIfRowMatches(conversationId: String, text: String, stagedJson: String, updatedAt: Long): Int {
+        val cur = get(conversationId) ?: return 0
+        if (cur.text != text || cur.stagedJson != stagedJson || cur.updatedAt != updatedAt) return 0
+        delete(conversationId)
+        return 1
+    }
 }
 
 @Dao

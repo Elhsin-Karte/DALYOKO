@@ -345,8 +345,8 @@ class SendSnapshotManager(private val container: AppContainer) {
     internal suspend fun admitForAutoQueue(id: String): AdmitResult =
         admitInternal(id, fixedBranchAnchor = false, mode = 1)
 
-    internal suspend fun admitForManualQueue(id: String): AdmitResult =
-        admitInternal(id, fixedBranchAnchor = false, mode = 2)
+    internal suspend fun admitForManualQueue(id: String, fixedBranchAnchor: Boolean = false): AdmitResult =
+        admitInternal(id, fixedBranchAnchor = fixedBranchAnchor, mode = 2)
 
     private suspend fun admitInternal(id: String, fixedBranchAnchor: Boolean, mode: Int): AdmitResult = withContext(Dispatchers.IO) {
         val reason = validate(id, fixedBranchAnchor = fixedBranchAnchor)
@@ -386,6 +386,7 @@ class SendSnapshotManager(private val container: AppContainer) {
             db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, reason, now())
             throw IllegalStateException(reason)
         }
+        afterAdmitForExecutionBeforeCommitHookForTest?.invoke()
     }
 
     suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null, budgetPoolKeyOverride: String? = null, forceBranchLeafOverride: Boolean = false): TurnPlan = withContext(Dispatchers.IO) {
@@ -420,6 +421,14 @@ class SendSnapshotManager(private val container: AppContainer) {
             budgetPoolKey = budgetPoolKeyOverride ?: "task:user:${base.user.id}",
         ).withCheckpointAttachmentSelection(db, allowedAttachmentIds = stamps.mapTo(hashSetOf()) { it.id })
             .withTrialOriginContext(db)
+    }
+
+    internal suspend fun expectedBranchLeafForSnapshot(snap: SendSnapshotEntity): String? {
+        return if (snap.previousRunId != null) {
+            resultLeafOf(snap.conversationId, snap.previousRunId) ?: snap.expectedLeaf
+        } else {
+            snap.expectedLeaf
+        }
     }
 
     suspend fun markConsumed(id: String) {

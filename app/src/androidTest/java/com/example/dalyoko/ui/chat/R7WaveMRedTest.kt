@@ -355,37 +355,43 @@ class R7WaveMRedTest {
     }
 
     @Test
-    fun n78b_nonDemoInterruptHighRiskReviewMatchesPrepareAndConfirmStopsOriginal(): Unit = runBlocking {
+    fun n78b_nonDemoInterruptUnsupportedDocRejectedBeforeStopAndKeepsDraft(): Unit = runBlocking {
         val db = newDb()
         val c = AppContainer(context, db)
         val g = guard(c)
         c.recovered.await()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val gate = CompletableDeferred<Unit>()
-        val modelCalls = AtomicInteger(0)
+        val originalCancelled = AtomicInteger(0)
+        val interruptModelCalls = AtomicInteger(0)
+        val cid = "c-wm-n78b-neg"
         val suffix = UUID.randomUUID().toString().replace("-", "").take(8)
         val profId = "r7wmnb$suffix"
         val fakeKey = "sk-synthetic-n78b-$suffix"
-        val cid = "c-wm-n78b"
         var vm: ChatViewModel? = null
         try {
             c.settingsStore.setDemoMode(false)
-            withTimeout(5_000) { while (c.isDemoModeActive()) delay(20) }
+            withTimeoutOrNull(5_000) { while (c.isDemoModeActive()) delay(20) }
             c.settingsStore.setPermissionMode(AgentPermissionMode.CHAT)
-            val prof = ProviderProfile(id = profId, type = ProviderType.OPENAI_COMPAT, label = "N78复核测试商", baseUrl = "https://n78b-$suffix.invalid/v1/", defaultModel = "model-n78b")
+            val prof = ProviderProfile(id = profId, type = ProviderType.OPENAI_COMPAT, label = "N78负向测试商", baseUrl = "https://n78b-$suffix.invalid/v1/", defaultModel = "model-n78b")
             c.saveProfile(prof)
             c.apiKeyStore.save(fakeKey, profId)
             c.selectProfile(profId)
-            withTimeout(5_000) { while (c.activeProfile.value.id != profId) delay(20) }
+            withTimeoutOrNull(5_000) { while (c.activeProfile.value.id != profId) delay(20) }
 
             val slow = object : ModelProvider {
                 override suspend fun complete(request: ModelRequest, onDelta: suspend (ModelStreamDelta) -> Unit): ModelResponse {
-                    modelCalls.incrementAndGet()
-                    if (request.messages.none { it.content.contains("带附件打断复核正文") }) {
-                        gate.await()
-                        return ModelResponse(content = "原任务回复")
+                    if (request.messages.any { it.content.contains("带附件打断复核正文") }) {
+                        interruptModelCalls.incrementAndGet()
+                        return ModelResponse(content = "不应执行的新任务回复")
                     }
-                    return ModelResponse(content = "打断复核后回复")
+                    try {
+                        gate.await()
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        originalCancelled.incrementAndGet()
+                        throw ce
+                    }
+                    return ModelResponse(content = "原任务回复")
                 }
             }
             val coord = TaskCoordinator(
@@ -397,7 +403,8 @@ class R7WaveMRedTest {
             cleanupVms.add(viewModel)
             withContext(Dispatchers.Main) { viewModel.draft.value = "非演示纯文本原任务" }
             viewModel.prepare()
-            withTimeout(8_000) { while (modelCalls.get() == 0 || !coord.busy(cid)) delay(30) }
+            withTimeoutOrNull(8_000) { while (!coord.busy(cid)) delay(30) }
+            assertTrue("前置条件：原长任务必须正在运行", coord.busy(cid))
 
             val (_, attA) = makeAttFile(cid, "n78-att.txt", "n78-content")
             withContext(Dispatchers.Main) {
@@ -405,19 +412,22 @@ class R7WaveMRedTest {
                 viewModel.staged.value = listOf(attA)
             }
             viewModel.interruptAndSendDraft()
-            withTimeoutOrNull(5_000) { while (viewModel.pendingReview.value == null) delay(30) }
-
-            assertNotNull("非演示环境带附件打断发送应与普通 prepare 一致弹出高风险复核", viewModel.pendingReview.value)
-            assertTrue("复核弹窗确认之前原任务不得被终止", coord.busy(cid))
-
-            viewModel.confirmPendingReview()
-            withTimeoutOrNull(12_000) {
-                while (db.messageDao().getByConversation(cid).none { it.role == MessageRoles.USER && it.content == "带附件打断复核正文" }) delay(50)
+            withTimeoutOrNull(4_000) { while (viewModel.localError.value == null && viewModel.pendingReview.value == null) delay(30) }
+            if (viewModel.pendingReview.value != null) {
+                viewModel.confirmPendingReview()
             }
+            withTimeoutOrNull(2_500) { delay(2_500) }
+
             assertTrue(
-                "确认复核后打断新消息应成功提交",
-                db.messageDao().getByConversation(cid).any { it.role == MessageRoles.USER && it.content == "带附件打断复核正文" },
+                "非演示非 DeepSeek 加普通文档应在停原任务前拒绝且原任务继续运行（busy=${coord.busy(cid)}, cancelled=${originalCancelled.get()}）",
+                coord.busy(cid) && originalCancelled.get() == 0,
             )
+            assertTrue("未支持附件不得发起新模型请求，实际=${interruptModelCalls.get()}", interruptModelCalls.get() == 0)
+            val newUserCount = db.messageDao().getByConversation(cid).count { it.content == "带附件打断复核正文" }
+            assertTrue("未通过预检的任务不得写入用户消息（$newUserCount）", newUserCount == 0)
+            assertTrue("草稿正文必须原样保留，实际='${viewModel.draft.value}'", viewModel.draft.value == "带附件打断复核正文")
+            assertTrue("草稿附件引用必须保留", viewModel.staged.value.map { it.id } == listOf(attA.id))
+            assertTrue("草稿附件实体文件必须仍可读", attA.localPath != null && File(attA.localPath!!).isFile)
         } finally {
             gate.complete(Unit)
             runCatching { c.apiKeyStore.clear(profId) }

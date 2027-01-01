@@ -19,6 +19,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
+internal var afterAdmitForExecutionBeforeCommitHookForTest: (suspend () -> Unit)? = null
+internal var afterToolMessageBeforeMetaHookForTest: (suspend () -> Unit)? = null
+
 interface SessionBackend {
     val tasks: StateFlow<Map<String, TaskState>>
     val pendingApprovals: StateFlow<List<TaskApproval>>
@@ -330,9 +333,14 @@ class TaskCoordinator(
             )
             val toolErrorByMessageId: Map<String, Boolean> = runCatching {
                 val map = HashMap<String, Boolean>()
+                val msgById = db.messageDao().getByConversation(id).associateBy { it.id }
                 for (stepRow in db.agentRunDao().getStepsByKindForConversation(id, "TOOL_RESULT_META")) {
                     val obj = runCatching { org.json.JSONObject(stepRow.detail) }.getOrNull() ?: continue
+                    if (obj.optInt("v", -1) != 1) continue
                     val mid = obj.optString("messageId", "").takeIf { it.isNotBlank() } ?: continue
+                    val msg = msgById[mid] ?: continue
+                    val expectedTcId = msg.toolCallId ?: ""
+                    if (msg.role != MessageRoles.TOOL || msg.runId != stepRow.runId || obj.optString("runId", "") != stepRow.runId || expectedTcId.isBlank() || obj.optString("toolCallId", "") != expectedTcId) continue
                     if (obj.has("isError")) map[mid] = obj.optBoolean("isError", true)
                 }
                 map
@@ -543,7 +551,6 @@ class TaskCoordinator(
                     status = "COMPLETED", content = msg.content, reasoningContent = msg.reasoningContent.ifBlank { null },
                     toolCallsJson = encodeToolCalls(msg.toolCalls), toolCallId = msg.toolCallId, usageJson = msg.usageJson,
                 )
-                if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
                 if (msg.role == AgentRole.TOOL) {
                     val metaDetail = org.json.JSONObject()
                         .put("v", 1)
@@ -552,7 +559,13 @@ class TaskCoordinator(
                         .put("toolCallId", msg.toolCallId.orEmpty())
                         .put("isError", msg.toolIsError ?: msg.content.startsWith("ERROR:"))
                         .toString()
-                    db.agentRunDao().addStep(RunStepEntity(newId(), run, "TOOL_RESULT_META", "工具结果结构化状态", metaDetail, now()))
+                    db.withTransaction {
+                        if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
+                        afterToolMessageBeforeMetaHookForTest?.invoke()
+                        db.agentRunDao().addStep(RunStepEntity(newId(), run, "TOOL_RESULT_META", "工具结果结构化状态", metaDetail, now()))
+                    }
+                } else {
+                    if (partial == null) persistRunMessage(row) else db.messageDao().update(row)
                 }
                 parent = row.id
                 partial = null; lastSave = 0; text.clear(); thinking.clear()
@@ -713,14 +726,11 @@ class TaskCoordinator(
     private suspend fun commit(plan: TurnPlan, run: String, policyRevision: Long = 0L): TurnPlan {
         val id = plan.conversationId
         val copied = mutableListOf<File>()
-        val draftRoot = File(container.context.cacheDir, "drafts").canonicalFile
         val output = File(container.context.filesDir, "chat-files").apply { mkdirs() }
-        val staged = mutableListOf<File>()
         try {
             val files = plan.files.map { a ->
                 if (!plan.insertUser || a.messageId != plan.user.id || a.localPath == null) return@map a
                 val source = File(a.localPath).canonicalFile
-                if (source.parentFile == draftRoot) staged += source
                 val dest = File(output, newId())
                 copied += dest
                 source.copyTo(dest)
@@ -728,6 +738,20 @@ class TaskCoordinator(
             }
             val committed = plan.copy(files = files)
             db.withTransaction {
+                val sid = plan.sendSnapshotId
+                if (sid != null) {
+                    val snapRow = db.sendSnapshotDao().get(sid)
+                    if (snapRow == null || snapRow.status == SendSnapshotStatuses.CANCELLED) {
+                        throw IllegalStateException("发送快照已取消或已被移除，本次提交已原子回滚")
+                    }
+                    val qRowInTx = db.queuedSendDao().getBySnapshot(sid)
+                    if (qRowInTx != null) {
+                        val claimed = db.sendSnapshotDao().claimQueuedSnapshotForCommit(sid, now())
+                        if (claimed != 1) throw IllegalStateException("队列快照已被取消或状态已变化，本次提交已原子回滚")
+                    } else if (snapRow.status != SendSnapshotStatuses.ADMITTED) {
+                        throw IllegalStateException("发送快照未处于已准入状态，本次提交已原子回滚")
+                    }
+                }
                 val current = repo.getConversation(id)
                 if (plan.preserveBrowserLeaf) {
                     require(current != null) { "会话已删除，无法执行后台任务" }
@@ -764,7 +788,6 @@ class TaskCoordinator(
                     .toString()
                 db.agentRunDao().addStep(RunStepEntity(newId(), run, "RUN_ENV", "运行环境快照", envJson, now()))
             }
-            staged.forEach { it.delete() }
             return committed
         } catch (t: Throwable) {
             copied.forEach { it.delete() }

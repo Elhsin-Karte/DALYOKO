@@ -330,6 +330,9 @@ interface SendSnapshotDao {
     )
     suspend fun admitQueuedIfPresent(id: String, updatedAt: Long): Int
 
+    @Query("UPDATE send_snapshots SET status = 'CONSUMED', pauseReason = NULL, updatedAt = :updatedAt WHERE id = :id AND status = 'ADMITTED' AND EXISTS (SELECT 1 FROM queued_sends WHERE snapshotId = :id)")
+    suspend fun claimQueuedSnapshotForCommit(id: String, updatedAt: Long): Int
+
     @Query(
         """
         UPDATE send_snapshots SET previousRunId = :previousRunId, resultLeafId = :resultLeafId, expectedLeaf = :expectedLeaf, updatedAt = :updatedAt

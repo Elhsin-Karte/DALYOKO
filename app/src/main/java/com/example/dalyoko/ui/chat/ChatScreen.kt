@@ -800,8 +800,9 @@ fun ChatScreen(
     manualDiffState?.let { diffReview ->
         ManualSnapshotDiffDialog(
             review = diffReview,
-            onConfirm = { vm.confirmManualSnapshotDiffSend() },
+            onConfirm = { vm.confirmManualSnapshotDiffSend(useOriginalBranch = true, expectedReviewId = diffReview.reviewId) },
             onDismiss = { vm.cancelManualSnapshotDiffSend() },
+            onSendToCurrentBranch = { vm.confirmManualSnapshotDiffSend(useOriginalBranch = false, expectedReviewId = diffReview.reviewId) },
         )
     }
     if (showContinueConfirm) {
@@ -838,6 +839,7 @@ fun ManualSnapshotDiffDialog(
     review: com.example.dalyoko.harness.ManualSnapshotDiffReview,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    onSendToCurrentBranch: (() -> Unit)? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -863,7 +865,12 @@ fun ManualSnapshotDiffDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text("确认差异并发送") }
+            androidx.compose.foundation.layout.Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onSendToCurrentBranch != null && review.diffs.any { it.field == "branch" }) {
+                    TextButton(onClick = { onSendToCurrentBranch.invoke() }) { Text("发到当前分支") }
+                }
+                TextButton(onClick = onConfirm) { Text("确认差异并发送") }
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("保留原任务") }

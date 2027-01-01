@@ -275,13 +275,21 @@ class DeepSeekApi(
                                                 null
                                             } else {
                                                 val lastKey = lastTouchedSlotKey
-                                                val lastAcc = lastKey?.let { toolBuilders[it] }
                                                 val argHead = fragment.function?.arguments.orEmpty().trimStart()
-                                                val startsFreshCall = lastAcc != null && (
-                                                    (!fragment.function?.name.isNullOrBlank() && lastAcc.hasNonBlankName()) ||
-                                                        (argHead.startsWith("{") && lastAcc.isCompleteJsonObjectFast())
-                                                )
-                                                if (startsFreshCall) "auto:${toolBuilders.size}" else (lastKey ?: "auto:0")
+                                                val isContinuationFragment = fragment.function?.name.isNullOrBlank() && !argHead.startsWith("{")
+                                                val onlyUnfinishedKey = if (unfinishedCount == 1) {
+                                                    toolBuilders.entries.firstOrNull { !it.value.isCompleteJsonObjectFast() }?.key
+                                                } else null
+                                                if (unfinishedCount == 1 && isContinuationFragment && onlyUnfinishedKey != null) {
+                                                    onlyUnfinishedKey
+                                                } else {
+                                                    val lastAcc = lastKey?.let { toolBuilders[it] }
+                                                    val startsFreshCall = lastAcc != null && (
+                                                        (!fragment.function?.name.isNullOrBlank() && lastAcc.hasNonBlankName()) ||
+                                                            (argHead.startsWith("{") && lastAcc.isCompleteJsonObjectFast())
+                                                    )
+                                                    if (startsFreshCall) "auto:${toolBuilders.size}" else (lastKey ?: "auto:0")
+                                                }
                                             }
                                         }
                                     }

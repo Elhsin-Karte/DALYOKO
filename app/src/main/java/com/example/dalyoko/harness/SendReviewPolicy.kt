@@ -53,4 +53,5 @@ data class PendingSendReview(
     val stagedSnapshot: List<AttachmentEntity>,
     val submitRevision: Long? = null,
     val stopRunningTaskBeforeStart: Boolean = false,
+    val expectedRunIdToInterrupt: String? = null,
 )
