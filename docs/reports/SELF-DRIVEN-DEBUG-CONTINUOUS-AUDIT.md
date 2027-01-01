@@ -564,3 +564,22 @@
   - 首轮正式 RED（v1）本身干净通过（4 项运行、M1/M2/M3 共 3 项纯 java.lang.AssertionError、M4 正对照通过、0 error、生产代码 0 改动，v1 测试文件 SHA-256 = a307b2fd7e636f8b89be7446f0c6babc87b8a1323598d50e8bde1fe79e3334b0）。首次进入 green-push 定向 GREEN 时，补丁已应用后 M1/M3/M4 全部通过，M2 的代码字符串跨度已被生产补丁精确修复为期望的 STRING 跨度（实测输出 [CodeHighlightSpan(start=11, end=39, type=STRING)] 与期望字符串跨度字节一致），但 M2 因测试夹具自身的期望笔误失败：测试作者在输入行首写了普通类名 "String s = " 却期望 CodeHighlightSpan(0, 6, KEYWORD)，而 String 是 Java 类名、本来就不在 CodeHighlighter 的 JAVA_KEYWORDS 关键字表中（旧逻辑与修复后逻辑均不会把 String 高亮为 KEYWORD），修复后实际输出仅 [CodeHighlightSpan(start=11, end=39, type=STRING)] 导致 assertEquals 多出一个 KEYWORD 期望而失败（首次 GREEN 失败发生在定向测试阶段，未进入全量 JVM/设备阶段，未 commit、未 push 任何分支）。处理（严格 v1→v2 夹具修正规程，不修改生产关键字表去迎合错误测试、不削弱字符串主断言）：备份 v1 测试文件为 test-v1-string-not-java-keyword.kt（已校验 SHA-256 与记录值完全一致）、v1 verified-red-summary.json 为 verified-red-v1.json、首轮 RED 日志 red-v1-jvm-gradle.log、首次定向 GREEN 失败日志 green-targeted-jvm-gradle-v1-fixture-fail.log、驱动日志 green-push-driver-v1-fixture-fail.log 与失败 XML v1-failed-targeted-test.xml.bak；用 git checkout HEAD -- 将 CodeHighlighter.kt 生产补丁完整撤回到本轮起点干净 HEAD（git diff --quiet 通过）；仅用 Edit 把 M2 输入前缀字面量 "String s = "（11 字符）替换为 JAVA_KEYWORDS 中真实存在的关键字前缀 "public "（7 字符），未改动任何 assert 行（原 CodeHighlightSpan(0, 6, KEYWORD) 期望行原样保留，public 恰为 6 字母；字符串跨度期望 qStart/qEnd 动态计算保持不变）。脚本 diff 核对确认全文件仅该 1 行发生变化、M1/M3/M4 三个方法块 SHA-256 与 v1 完全相同。随后在生产代码 0 改动（git diff --quiet）的干净基线上重跑 precheck 与正式纯测试 RED v2：4 项运行，M1/M2/M3 共 3 项纯 AssertionError（M2 在旧生产代码上重新精确失败于字符串跨度被截断而非期望完整文本块跨度）、M4 正对照通过、0 error，verifiedRed=true；正式锁定 v2 测试文件 SHA-256 = d878e0b5c49f114145fcd87f634a1e07fcac2b4ce71af8fdcc4282ac2eec48f7，随后在未再改动的 v2 锁定测试上完成 GREEN。
 
 <!-- CONT-DEBUG-DOCS:C32 -->
+
+---
+
+## 33. 追加第三十三轮 C33 更新（本节为最新分支代码提交与测试结果）
+
+- **C33 修复提交（分支代码 tip）**：`df3eee12a4c5ca74b68bd9e1b4cc1ad14188b70c`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/df3eee12a4c5ca74b68bd9e1b4cc1ad14188b70c ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实诊断报告脱敏泄漏缺陷（C33：URL userinfo 账号密码完全未脱敏、`/storage` 与 `/Users` 含空格路径在首个空格截断致文件名后半/用户名后半与私有目录明文残留）**：
+  - 影响面：设置页导出脱敏诊断报告（`formatDiagnosticReport` → `sanitizeDiagnosticText`）及错误详情脱敏。报告文案明确承诺「已脱敏……排除 API Key……与私人文件完整路径」，以下三种情况却会把明文凭据或私有文件名后半截留给外部分享者。
+  - 根因①（URL userinfo 凭据零规则）：原代码只有 URL query 脱敏且保留问号前子串，对 `https://user:password@host/path?query` 只去 query，保留 `user:password`；无 `?` 的 `http://user:password@host` 更原样保留（RED M1 实测 `Sup3rSecretPass` 与 `AnotherPass99` 均未脱敏）。代理地址/带凭据 endpoint 进入异常文本时直接泄露密码。
+  - 根因②（`/storage` 等存储路径正则遇空格截断）：`/(?:storage|data|sdcard|mnt)/[^\\s"'<>]+` 以空白结尾，文件名含空格时只替换前半段，空格后的私有文件名后半截原样留在 `<path-redacted>` 后（RED M2 实测残留「秘密笔记.txt」）。
+  - 根因③（`/Users`、`/home` 用户名段不含空格）：`[^/\\s"'<>]+` 只匹配到空格前，后续可选段要求紧跟 `/` 匹配不到 → 含空格用户名（如 `jing yi`）的后半段与整段私有子路径全部残留（RED M3 实测残留 `yi/私有 目录/密码 清单.txt`）。
+  - 修复（只改 `sanitizeDiagnosticText` 三条正则规则）：①在 query 脱敏前先加 userinfo 规则（`scheme://` 后不含 `/`、空白、`@`、引号的非空段以 `@` 结尾 → 替换为 `<scheme>://<userinfo-redacted>@`），随后原有 query 规则继续替换 `?` 后参数，保留主机名便于诊断且不误伤普通无 userinfo URL；②存储路径正则字符集允许空格但停在换行与引号/尖括号/分号/逗号/右括号等分隔符，取 `m.value.trimEnd()` 前三段生成原有 `/storage/emulated/<path-redacted>`；③用户目录正则同样允许空格并停在分隔符，仍取 `split('/')` 下标 1 输出 `/Users/<path-redacted>` 或 `/home/<path-redacted>`。Windows 盘符规则特意不放宽空格以严守 R8Low 锁定测试「同一行多 token 不吞后续 https URL」契约。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 一次干净通过）**：
+  - 新 JVM 测试 `DiagnosticSanitizerBoundaryRedTest` 4 项：M1（带 userinfo 的 http/https URL 含 query 与不含 query 两种形态密码和用户名均消失、主机保留）、M2（安卓 Download 含空格文件名整体脱敏无残留）、M3（含空格用户名与私有子路径整体脱敏）在旧代码上失败为纯 `java.lang.AssertionError`；M4（标准引号 apiKey、普通无参 https URL 原样保留、无空格存储路径、Windows 盘符路径）正对照通过。共运行 **4 项、失败 3 项（精确 M1–M3）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `ec98fa42cf3d614438f1754ae827e54470098071329bed8c02c72d40d3be400c`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与 `AgW1DocAndSanitizerRedJvmTest`、`AgW1SecurityGreenSeamJvmTest`、`R8LowSanitizerPostSeamJvmTest`、`V832GuidesAndStopJvmTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **497 项（0 失败、0 错误、2 跳过，106 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`V832DiagnosticApprovalAndSettingsUiInstrumentedTest` 2/2、`PermissionAndCompactInstrumentedTest` 4/4、`DocumentEngineInstrumentedTest` 3/3，共 **9/9** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C33 -->
