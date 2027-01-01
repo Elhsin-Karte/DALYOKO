@@ -18,8 +18,12 @@ object SkillFrontmatter {
     fun parse(markdown: String): Parsed {
         val text = markdown.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
         val lines = text.split('\n')
-        if (lines.firstOrNull()?.trim() != "---") return Parsed(null, null, text.trim())
-        val endIndex = lines.drop(1).indexOfFirst { it.trim() == "---" }.let { idx ->
+        val firstLine = lines.firstOrNull().orEmpty()
+        val isOpeningFence = firstLine.isNotEmpty() && !firstLine.startsWith(' ') && !firstLine.startsWith('\t') && firstLine.trim() == "---"
+        if (!isOpeningFence) return Parsed(null, null, text.trim())
+        val endIndex = lines.drop(1).indexOfFirst { line ->
+            line.isNotEmpty() && !line.startsWith(' ') && !line.startsWith('\t') && line.trim() == "---"
+        }.let { idx ->
             if (idx < 0) -1 else idx + 1
         }
         if (endIndex < 0) return Parsed(null, null, text.trim())
@@ -37,19 +41,16 @@ object SkillFrontmatter {
             if (key == "name" || key == "description") {
                 val value: String
                 if (rawValue == ">" || rawValue == ">-" || rawValue == "|" || rawValue == "|-") {
-                    val folded = StringBuilder()
+                    val parts = ArrayList<String>()
                     var j = i + 1
                     while (j < endIndex) {
                         val next = lines[j]
                         if (next.isNotBlank() && !next.startsWith(' ') && !next.startsWith('\t')) break
                         val trimmed = next.trim()
-                        if (trimmed.isNotEmpty()) {
-                            if (folded.isNotEmpty()) folded.append(' ')
-                            folded.append(trimmed)
-                        }
+                        if (trimmed.isNotEmpty()) parts.add(trimmed)
                         j++
                     }
-                    value = folded.toString()
+                    value = parts.joinToString(if (rawValue.startsWith("|")) "\n" else " ")
                     i = j
                     if (key == "name") name = value.ifBlank { null } else description = value.ifBlank { null }
                     continue
@@ -68,11 +69,39 @@ object SkillFrontmatter {
         if (raw.length >= 2) {
             val first = raw.first()
             val last = raw.last()
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
-                return raw.substring(1, raw.length - 1).trim()
+            if (first == '"' && last == '"') {
+                return unescapeDoubleQuoted(raw.substring(1, raw.length - 1)).trim()
+            }
+            if (first == '\'' && last == '\'') {
+                return raw.substring(1, raw.length - 1).replace("''", "'").trim()
             }
         }
         return raw
+    }
+
+    private fun unescapeDoubleQuoted(inner: String): String {
+        val sb = StringBuilder(inner.length)
+        var i = 0
+        while (i < inner.length) {
+            val ch = inner[i]
+            if (ch == '\\' && i + 1 < inner.length) {
+                when (inner[i + 1]) {
+                    '"' -> {
+                        sb.append('"')
+                        i += 2
+                        continue
+                    }
+                    '\\' -> {
+                        sb.append('\\')
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
     }
 }
 
