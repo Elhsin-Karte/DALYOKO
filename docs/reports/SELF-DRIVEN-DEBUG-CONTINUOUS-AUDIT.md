@@ -583,3 +583,24 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C33 -->
+
+---
+
+## 34. 追加第三十四轮 C34 更新（本节为最新分支代码提交与测试结果）
+
+- **C34 修复提交（分支代码 tip）**：`84915f4290c2dac8604412dc1ab01e1fb8693e37`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/84915f4290c2dac8604412dc1ab01e1fb8693e37 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 SSE 行长度防 OOM 门禁误判缺陷（C34：`readUtf8LineLimited` 用 Okio 整个缓冲区大小 `buffer.size` 判单行超限，把预缓冲的多条短行总长与换行终止符字节也计入当前行长度）**：
+  - 影响面：`HttpBodyLimits.readUtf8LineLimited` 是 `DeepSeekApi` 与 `AnthropicApi` 流式 SSE 循环逐行读取的唯一入口（默认上限 `MAX_SSE_LINE_BYTES = 8 MiB`）。Okio `request(size + 1)` 按网络 segment（通常 8 KB）预读，缓冲区里常会同时积有多条 SSE 行；当上游发送快、应用协程短暂调度滞后或显式传入较小 `maxLineBytes` 时，多条短行总字节超过上限就会被误判为「单行超限」抛出 IOException 中止整次模型流式回复。
+  - 根因①（预缓冲多条短行被当单行超长误杀）：循环在查找换行符 `nl` 之前先判 `source.buffer.size > maxLineBytes`，而 `buffer.size` 包含第一条换行之后的后续行字节——即使第一行本身只有十几个字节也直接抛异常（RED M1 实测 10 条各 12 字节的行在 `maxLineBytes=64` 下第 1 行即抛 IOException）。
+  - 根因②（把 `\n`/`\r\n` 换行字节计入行长）：单行正文长度恰好等于 `maxLineBytes` 时，`buffer.size` 为 `maxLineBytes + 1`（LF）或 `+ 2`（CRLF）均超过上限而被误拒（RED M2 实测 32 字节正文 + LF/CRLF 均被误抛 IOException）。
+  - 修复（只改 `HttpBodyLimits.kt` 中 `readUtf8LineLimited` 循环内判长与读取块，常量、`readPreviewLimited`、`readNonStreamStrict` 与异常文案零改动）：先算 `nl = source.buffer.indexOf(newlineByte, scanFrom)`；`nl >= 0` 时按当前行正文范围求 `lineEnd`（前字节为 CR 则 `nl - 1` 否则 `nl`），仅判 `lineEnd > maxLineBytes` 并 `readUtf8(lineEnd)` + 精确 `skip(nl - lineEnd + 1L)`；仅当 `nl < 0`（缓冲区内全部为当前未完结行）时才用 `size > maxLineBytes` 判超限，原 `reachedEof`/`request(size + 1L)` 增量扫描与 EOF 分支不变——真超限行照常拒绝，预缓冲短行与恰好达上限行不再误杀。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、按实证根因用 3 测试结构：2 目标失败 + 1 正对照，不凑第 3 个假红）**：
+  - 新 JVM 测试 `HttpLineLengthBoundaryRedTest` 3 项：M1（10 条远低于上限的短行全部预缓冲在 `okio.Buffer` 中，逐行读取应完整返回且不抛异常，测试内用 `runCatching` 把旧代码抛出的 IOException 转成纯断言失败以杜绝 JUnit error 混入）、M2（32 字节正文 + LF 与 + CRLF 在 `cap=32` 下应原样返回正文）在旧代码上分别失败为纯 `java.lang.AssertionError` 与 `org.junit.ComparisonFailure`；M3（无换行超限行与带换行但首行超上限仍抛含「上限」的 IOException，常规 CRLF/空行/EOF 切分不变）正对照通过。共运行 **3 项、失败 2 项（精确 M1/M2）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `40d13df284425887f1328c4cae676a6129947e974ac364ea3767092a2a11083c`，3 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 3/3 与 `HttpBodyMemoryLimitTest`（含 2 万行 Okio 原生逐行等价/吞吐对照、MockWebServer 7 字节分片 CRLF 重组与超大行快速中止）、`ProviderProfileAndKeyTest`、`DeepSeekApiTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **500 项（0 失败、0 错误、2 跳过，107 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`AgentClosedLoopInstrumentedTest` 5/5、`HarnessAndQueueBugfixInstrumentedTest` 9/9、`StrictAttachmentBudgetInstrumentedTest` 5/5，共 **19/19** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：
+  - 正式 RED 前 precheck 首轮在 0 次构建、0 次测试执行（生产代码始终 0 改动）时拦截测试初稿源码含 
+ 与 
+ 字面反斜杠（项目测试零反斜杠规则），未产生任何编译或测试产物。处理：仅用 Edit 将测试中的 LF/CRLF 构造改为 lf = 10.toChar() 与 cr = 13.toChar() 字符拼接（拼出的实际换行字节与期望断言字符串完全一致，所有期望值与断言逻辑零改动），随后 precheck 与正式纯测试 RED 一次通过并锁定测试文件 SHA-256（正式 RED 与后续 GREEN 全程该 SHA 字节不变，正式 RED/GREEN 产品测试阶段无失败重跑事故）。
+
+<!-- CONT-DEBUG-DOCS:C34 -->
