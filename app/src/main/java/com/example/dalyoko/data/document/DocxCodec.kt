@@ -284,30 +284,38 @@ object DocxCodec {
             append("</w:body></w:document>")
         }
 
-        val relsXml = if (templateEntries != null) {
-            val existing = templateEntries["word/_rels/document.xml.rels"]?.let { String(it, Charsets.UTF_8) }
-                ?: """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"""
-            val merged = StringBuilder(existing)
-            val closeTag = "</Relationships>"
-            val closeIdx = merged.lastIndexOf(closeTag)
-            val additions = StringBuilder()
-            hyperlinks.forEach { (rid, url) ->
-                additions.append("<Relationship Id=\"").append(rid).append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"")
-                    .append(esc(url)).append("\" TargetMode=\"External\"/>")
-            }
-            if (closeIdx >= 0) merged.insert(closeIdx, additions) else merged.append(additions)
-            merged.toString()
-        } else {
-            buildString {
-                append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
-                append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+        val relsXml = buildString {
+            append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+            append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+            val seenIds = HashSet<String>()
+            if (templateEntries == null) {
                 append("<Relationship Id=\"rIdStyles\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")
-                hyperlinks.forEach { (rid, url) ->
+                seenIds.add("rIdStyles")
+            }
+            templateEntries?.get("word/_rels/document.xml.rels")?.let { relBytes ->
+                val relDoc = runCatching { parseXml(relBytes) }.getOrNull()
+                    ?: throw IllegalArgumentException("模板关系文件 word/_rels/document.xml.rels 不是合法 XML")
+                val nodes = relDoc.getElementsByTagName("*")
+                for (i in 0 until nodes.length) {
+                    val el = nodes.item(i) as? Element ?: continue
+                    if (localName(el) != "Relationship") continue
+                    val id = el.getAttribute("Id").orEmpty()
+                    if (id.isBlank() || id in hyperlinks.keys || !seenIds.add(id)) continue
+                    val type = el.getAttribute("Type").orEmpty()
+                    val target = el.getAttribute("Target").orEmpty()
+                    val mode = el.getAttribute("TargetMode").orEmpty()
+                    append("<Relationship Id=\"").append(esc(id)).append("\" Type=\"").append(esc(type)).append("\" Target=\"").append(esc(target)).append("\"")
+                    if (mode.isNotBlank()) append(" TargetMode=\"").append(esc(mode)).append("\"")
+                    append("/>")
+                }
+            }
+            hyperlinks.forEach { (rid, url) ->
+                if (seenIds.add(rid)) {
                     append("<Relationship Id=\"").append(rid).append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"")
                         .append(esc(url)).append("\" TargetMode=\"External\"/>")
                 }
-                append("</Relationships>")
             }
+            append("</Relationships>")
         }
 
         val entries = templateEntries?.toMutableMap() ?: linkedMapOf()
