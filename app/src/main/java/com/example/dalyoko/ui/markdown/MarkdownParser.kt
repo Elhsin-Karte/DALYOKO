@@ -511,17 +511,21 @@ private object MarkdownInlineParser {
 
             if (current == '\\') {
                 val slashEnd = runEnd(text, index, '\\')
-                if (slashEnd < text.length && text[slashEnd] == '$') {
-                    val slashCount = slashEnd - index
-                    plain.append("\\".repeat(slashCount / 2))
-                    if (slashCount % 2 == 1) {
-                        plain.append('$')
+                val slashCount = slashEnd - index
+                plain.append("\\".repeat(slashCount / 2))
+                if (slashCount % 2 == 1) {
+                    val nextCh = text.getOrNull(slashEnd)
+                    if (nextCh != null && (nextCh == '$' || nextCh == '`' || nextCh == '*' || nextCh == '_' || nextCh == '~')) {
+                        plain.append(nextCh)
                         index = slashEnd + 1
                     } else {
+                        plain.append('\\')
                         index = slashEnd
                     }
-                    continue
+                } else {
+                    index = slashEnd
                 }
+                continue
             }
 
             if (current == '[' && !noMoreLinkTargets && !noMoreLinkClosers &&
@@ -691,6 +695,15 @@ private object MarkdownInlineParser {
         val waiting = HashMap<Int, Int>()
         var index = 0
         while (index < text.length) {
+            if (text[index] == '\\') {
+                val slashEnd = runEnd(text, index, '\\')
+                if ((slashEnd - index) % 2 == 1 && slashEnd < text.length && text[slashEnd] == '`') {
+                    index = slashEnd + 1
+                } else {
+                    index = slashEnd
+                }
+                continue
+            }
             if (text[index] != '`') {
                 index++
                 continue
