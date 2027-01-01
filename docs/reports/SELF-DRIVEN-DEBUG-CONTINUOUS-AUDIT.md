@@ -153,3 +153,23 @@
 - **最终 GREEN 与回归实测**：新测试 4/4 与既有 `AgentEngineTest`、`AgentLoopV3Test`、`AgW3AgentLoopAndDiffRedJvmTest`、`AgW3RuntimeHooksSeamJvmTest`、`SubagentTaskToolTest` 全部通过；分支全量 JVM **418 项（0 失败、0 错误、2 跳过，86 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`AgentClosedLoopInstrumentedTest` 5/5、`StrictAttachmentBudgetInstrumentedTest` 5/5、`PermissionAndCompactInstrumentedTest` 4/4，共 **14/14** 项全过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
 
 <!-- CONT-DEBUG-DOCS:C10 -->
+
+---
+
+## 11. 追加第十一轮 C11 更新（本节为最新分支代码提交与测试结果）
+
+- **C11 修复提交（分支代码 tip）**：`0d4a195dcc24f87b11d02eb55d48446c9342dbcb`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/0d4a195dcc24f87b11d02eb55d48446c9342dbcb ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 PDF 导出排版缺陷（C11：跨页表格无表头/表头孤立页底、超高表格行溢出页底裁剪丢失、引用背景与文字向右越出边距 16px）**：
+  - 根因（`PdfExporter.kt`，文档工坊导出 PDF 与试做 PDF 结果卡 `TrialResultCardGenerator` 共用此引擎）：
+    1. `TableRowFlow` 声明了 `keepWithNext = isHeader`，但 `paginate` 的 `TableRowFlow` 分支完全不检查 `keepWithNext`，也没有跨页重复表头逻辑——表头孤立在上一页底部，后续页数据行全部无表头。
+    2. 超高表格行（窄列长文本使 `rowH` 超过整页正文高度 `842-56-56=730px`）只在 `current.isNotEmpty()` 时翻页一次，单页放不下也不按行内容分片，`Placed` 整块绘制到 `PAGE_H(842)` 页底之外：底部大量文字在 PDF 页边界被永久裁剪丢失，且表格文字与边框穿进底部边距（`y > 786`）和页脚区。
+    3. `MarkdownQuote` 传了 `leftPad = 14f` 但 `makeTextLayout` 固定用全宽 `CONTENT_W(499)` 排版，绘制平移到 `M_LEFT+14` 后背景矩形右缘到 `drawW + 2`，实测引用背景最大 X 达 **562px**，超出右边距边界 `547px`（`595-48`）达 15px（文字排版宽度也相应超出右边距）。
+  - 修复：①`makeTextLayout` 增加默认参数 `width: Int = CONTENT_W`，引用块传 `CONTENT_W - 14`；背景矩形右缘由 `drawW + 2f` 改为 `drawW`（右缘恰为 `M_LEFT + leftPad + (CONTENT_W - 14) = 547`）。②`Placed` 增加默认字段 `sliceOffsetY: Float = 0f`，`paginate` 内新增局部 `paginateTableRows` 连续处理一个表格的 `TableRowFlow` 组：表头与下一行最小高度一起预留避免孤立表头（落实 `keepWithNext`）；跨页或行内超页时按水平条带分片（每个分片严格限制在 `y <= PAGE_H - M_BOTTOM = 786` 内，`drawPage` 按 `sliceOffsetY` 平移并裁剪在单元格框内），每页放置数据分片前自动补画该表表头。
+- **正式 TDD（纯测试仪器 RED，RED 前生产代码 0 改动、无需新钩子）**：
+  - 新仪器测试 `PdfTablePaginationAndMarginRedTest` 用 Android `PdfRenderer` 把 `exportMarkdownToPdf` 输出 PDF 渲染为位图，直接读像素统计验证：M1 多页表格表头填充色 `#F2F4F7` 在含表格页上重复出现；M2 超高表格行（8 窄列首列 600 字）所有页在底边距带 `y∈[789.5,803.5]` 非白像素数为 0 且多页流动；M3 引用背景色 `#F6F7F9` 最大 X ≤ `548.5`（右边距 547 + 1.5 容差）且背景确实存在；M4 单页短表正对照。
+  - 正式 RED：M1/M2/M3 三方法纯 `java.lang.AssertionError` 失败（实测栈头：底边距带非白像素 `expected:<0> but was:<473>`；引用 `maxX=562.0`；表头 `pages with header=1, total pages=3`），M4 通过；共运行 4 项、失败 3 项、通过 1 项、0 崩溃/超时，生产代码 0 改动。
+  - 锁定测试文件 SHA-256 = `083284936ffa29b8a335acda668bf51559946774700282b95c94a3221cc5ca97`，4 个方法块 SHA-256 在 RED 与 GREEN 间逐字节不变。
+- **GREEN 与回归实测**：锁定新类 **4/4 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试文件 SHA 不变。既有设备回归：`com.example.dalyoko.data.document.DocumentEngineInstrumentedTest` 3/3、`com.example.dalyoko.harness.AgW4SeamGreenTest` 3/3、`com.example.dalyoko.harness.AgW4DeviceRedTest` 5/5、`com.example.dalyoko.harness.trial.TrialV71SafetyInstrumentedTest` 14/14，共 **25/25** 项全部通过。分支全量 JVM **418 项（0 失败、0 错误、2 跳过，86 套件）**、`lintDebug` 0 Error、隔离构建全部通过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 零失败尝试（`disclosures = []`）；GREEN 前用脚本预检全部补丁锚点次数（初稿发现 2 处锚点文本/循环变量名问题，未执行任何构建即修正并验证 8 锚点各恰好匹配 1 次）。
+
+<!-- CONT-DEBUG-DOCS:C11 -->
