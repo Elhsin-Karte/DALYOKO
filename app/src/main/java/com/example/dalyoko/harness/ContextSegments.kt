@@ -2,9 +2,10 @@ package com.example.dalyoko.harness
 
 import com.example.dalyoko.data.local.MessageEntity
 import com.example.dalyoko.data.local.MessageRoles
+import com.example.dalyoko.data.local.decodeToolCalls
 import java.security.MessageDigest
 
-const val CURRENT_SUMMARY_POLICY_VERSION = 2
+const val CURRENT_SUMMARY_POLICY_VERSION = 3
 
 internal fun segmentSummaryCacheKey(
     segmentKey: String,
@@ -99,6 +100,24 @@ fun buildSegments(
     val pendingGroup = ArrayList<MessageEntity>()
     var pendingChars = 0
 
+    fun bodyOf(m: MessageEntity): String {
+        if (m.role == MessageRoles.TOOL) return m.content
+        val rawTc = m.toolCallsJson
+        val toolText = if (m.role == MessageRoles.ASSISTANT && !rawTc.isNullOrBlank() && rawTc.trim() != "[]") {
+            val calls = decodeToolCalls(rawTc)
+            if (calls.isNotEmpty()) {
+                calls.joinToString("\n") { c -> "[工具调用] ${c.name} 参数：${c.argumentsJson}" }
+            } else rawTc.trim()
+        } else ""
+        val text = m.content.takeIf { it.isNotBlank() }
+        return when {
+            text != null && toolText.isNotEmpty() -> "$text\n$toolText"
+            text != null -> text
+            toolText.isNotEmpty() -> toolText
+            else -> ""
+        }
+    }
+
     fun emitGroup(group: List<MessageEntity>) {
         if (group.isEmpty()) return
         val idx = out.size
@@ -108,7 +127,8 @@ fun buildSegments(
         val rawTitle = rawTitleForText(firstUser.content, idx)
         val sb = StringBuilder()
         for (m in group) {
-            if (m.content.isNotBlank()) sb.append(roleLabel(m)).append('\n').append(m.content).append("\n\n")
+            val body = bodyOf(m)
+            if (body.isNotEmpty()) sb.append(roleLabel(m)).append('\n').append(body).append("\n\n")
         }
         val transcript = sb.toString().trim()
         out += ConversationSegment(
@@ -117,8 +137,7 @@ fun buildSegments(
             nodeKeys = nodeKeys,
             segmentKey = key,
             title = rawTitle,
-            // Unchunked window text == full message content, so keywords are identical to legacy behavior and exact to body.
-            keywords = extractKeywords(group.joinToString("\n") { it.content }),
+            keywords = extractKeywords(group.joinToString("\n") { bodyOf(it) }),
             transcript = transcript,
             charCount = transcript.length,
             sourceSpans = group.map { SegmentSourceSpan(it.id, 0, it.content.length) },
