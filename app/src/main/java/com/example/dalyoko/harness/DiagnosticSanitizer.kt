@@ -25,6 +25,9 @@ fun sanitizeDiagnosticText(raw: String, extraSecrets: List<String> = emptyList()
     for (sec in extraSecrets.sortedByDescending { it.length }) {
         if (sec.length >= 3) s = s.replace(sec, "<REDACTED_SECRET>")
     }
+    s = Regex("([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s@\"'<>]+@").replace(s) { m ->
+        m.groupValues[1] + "<userinfo-redacted>@"
+    }
     s = Regex("https?://[^\\s\"'<>?]+\\?[^\\s\"'<>]+").replace(s) { m ->
         m.value.substringBefore('?') + "?<query-redacted>"
     }
@@ -53,12 +56,12 @@ fun sanitizeDiagnosticText(raw: String, extraSecrets: List<String> = emptyList()
     s = Regex("(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^\\s\"'<>|*?]*").replace(s) { m ->
         "${m.value.substring(0, 3)}<path-redacted>"
     }
-    s = Regex("/(?:storage|data|sdcard|mnt)/[^\\s\"'<>]+").replace(s) { m ->
-        val parts = m.value.split('/')
+    s = Regex("/(?:storage|data|sdcard|mnt)/[^\\r\\n\"'<>;，,）)\\]]+").replace(s) { m ->
+        val parts = m.value.trimEnd().split('/')
         val rootPart = parts.take(minOf(3, parts.size)).joinToString("/")
         "$rootPart/<path-redacted>"
     }
-    s = Regex("/(?:Users|home)/[^/\\s\"'<>]+(?:/[^\\s\"'<>]*)?").replace(s) { m ->
+    s = Regex("/(?:Users|home)/[^\\r\\n\"'<>;，,）)\\]]+").replace(s) { m ->
         val rootName = m.value.split('/').getOrElse(1) { "" }
         "/$rootName/<path-redacted>"
     }
