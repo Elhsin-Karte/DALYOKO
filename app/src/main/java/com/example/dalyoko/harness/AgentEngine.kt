@@ -444,7 +444,7 @@ private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): 
         else -> Unit
     }
 
-    if (enumArr != null && v !in enumArr) return "$label 取值不在允许的枚举范围内"
+    if (enumArr != null && enumArr.none { jsonSchemaEnumEquals(v, it) }) return "$label 取值不在允许的枚举范围内"
 
     if (v is JsonPrimitive && v.isString) {
         val minL = sch["minLength"]?.let { (it as? JsonPrimitive)?.intOrNull }
@@ -510,10 +510,19 @@ private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): 
 
 private fun matchesBasicJsonType(v: kotlinx.serialization.json.JsonElement, type: String): Boolean = when (type) {
     "string" -> v is kotlinx.serialization.json.JsonPrimitive && v.isString
-    "integer" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && v.content.toLongOrNull() != null
+    "integer" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && runCatching { java.math.BigDecimal(v.content).toBigIntegerExact() }.isSuccess
     "number" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && v.content.toDoubleOrNull() != null
     "boolean" -> v is kotlinx.serialization.json.JsonPrimitive && !v.isString && (v.content == "true" || v.content == "false")
     "object" -> v is kotlinx.serialization.json.JsonObject
     "array" -> v is kotlinx.serialization.json.JsonArray
     else -> true
+}
+
+private fun jsonSchemaEnumEquals(a: JsonElement, b: JsonElement): Boolean {
+    if (a is JsonPrimitive && b is JsonPrimitive && !a.isString && !b.isString) {
+        val aNum = runCatching { java.math.BigDecimal(a.content) }.getOrNull()
+        val bNum = runCatching { java.math.BigDecimal(b.content) }.getOrNull()
+        if (aNum != null && bNum != null) return aNum.compareTo(bNum) == 0
+    }
+    return a == b
 }
