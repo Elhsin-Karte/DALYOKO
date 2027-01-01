@@ -27,17 +27,28 @@ fun wrapSelection(
 fun toggleLinePrefix(text: String, start: Int, end: Int, prefix: String, ordered: Boolean = false): TextEdit {
     val (s, e) = clampRange(text.length, start, end)
     val lineStart = if (s == 0) 0 else text.lastIndexOf('\n', s - 1) + 1
-    val rawEnd = if (e < text.length) text.indexOf('\n', e) else -1
+    val effEnd = if (e > s && text[e - 1] == '\n') e - 1 else e
+    val rawEnd = if (effEnd < text.length) text.indexOf('\n', effEnd) else -1
     val lineEnd = if (rawEnd < 0) text.length else rawEnd
     val block = text.substring(lineStart, lineEnd)
     val lines = block.split('\n')
 
     val numberedRegex = Regex("^\\d+\\. ")
+    val headingTargetRegex = Regex("^#{1,6} $")
+    val existingHeadingRegex = Regex("^#{1,6}[ \\t]+")
     val newLines = if (ordered) {
         if (lines.all { numberedRegex.containsMatchIn(it) }) {
             lines.map { it.replaceFirst(numberedRegex, "") }
         } else {
             lines.mapIndexed { i, line -> "${i + 1}. " + line.replaceFirst(numberedRegex, "").removePrefix("- ") }
+        }
+    } else if (headingTargetRegex.matches(prefix)) {
+        if (lines.all { it.startsWith(prefix) }) {
+            lines.map { it.removePrefix(prefix) }
+        } else {
+            lines.map { line ->
+                if (existingHeadingRegex.containsMatchIn(line)) line.replaceFirst(existingHeadingRegex, prefix) else prefix + line
+            }
         }
     } else {
         if (lines.all { it.startsWith(prefix) }) lines.map { it.removePrefix(prefix) } else lines.map { prefix + it }
