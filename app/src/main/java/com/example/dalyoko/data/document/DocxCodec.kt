@@ -40,6 +40,12 @@ object DocxCodec {
     private const val W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     private const val R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private const val MAX_ZIP_BYTES = 40L * 1024 * 1024
+    private val ORDERED_NUM_FORMATS = setOf(
+        "decimal", "lowerNumber", "decimalZero", "decimalFullWidth", "decimalHalfWidth",
+        "lowerLetter", "upperLetter", "lowerRoman", "upperRoman", "ordinal",
+        "cardinalText", "ordinalText", "hex", "chicago", "ideographDigital",
+        "japaneseCounting", "aiueo", "iroha", "koreanDigital",
+    )
 
     fun readToMarkdown(input: InputStream): String {
         val bytes = readLimited(input, MAX_ZIP_BYTES)
@@ -83,22 +89,21 @@ object DocxCodec {
             }
         }
 
-        val numFormats = mutableMapOf<String, String>()
+        val numFormats = mutableMapOf<String, Map<Int, String>>()
         entries["word/numbering.xml"]?.let { numBytes ->
             val numDoc = parseXml(numBytes)
-            val abstractFormats = mutableMapOf<String, String>()
+            val abstractFormats = mutableMapOf<String, MutableMap<Int, String>>()
             val all = numDoc.getElementsByTagName("*")
             for (i in 0 until all.length) {
                 val el = all.item(i) as? Element ?: continue
                 if (localName(el) == "abstractNum") {
                     val aid = attrW(el, "abstractNumId")
-                    val levels = el.getElementsByTagName("*")
-                    for (j in 0 until levels.length) {
-                        val lv = levels.item(j) as? Element ?: continue
-                        if (localName(lv) == "lvl" && attrW(lv, "ilvl") == "0") {
+                    val levelMap = abstractFormats.getOrPut(aid) { mutableMapOf() }
+                    forEachChildElement(el) { lv ->
+                        if (localName(lv) == "lvl") {
+                            val ilvl = attrW(lv, "ilvl").toIntOrNull() ?: 0
                             val fmt = firstChildByLocal(lv, "numFmt")?.let { attrW(it, "val") } ?: "bullet"
-                            abstractFormats[aid] = fmt
-                            break
+                            levelMap[ilvl] = fmt
                         }
                     }
                 }
@@ -108,7 +113,7 @@ object DocxCodec {
                 if (localName(el) == "num") {
                     val nid = attrW(el, "numId")
                     val ref = firstChildByLocal(el, "abstractNumId")?.let { attrW(it, "val") }.orEmpty()
-                    numFormats[nid] = abstractFormats[ref] ?: "bullet"
+                    numFormats[nid] = abstractFormats[ref].orEmpty()
                 }
             }
         }
@@ -126,7 +131,7 @@ object DocxCodec {
         return out.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
     }
 
-    private fun paragraphToMarkdown(p: Element, rels: Map<String, String>, numFormats: Map<String, String>): String {
+    private fun paragraphToMarkdown(p: Element, rels: Map<String, String>, numFormats: Map<String, Map<Int, String>>): String {
         val pPr = firstChildByLocal(p, "pPr")
         val style = pPr?.let { firstChildByLocal(it, "pStyle") }?.let { attrW(it, "val") }.orEmpty()
         val level = when (style.lowercase(Locale.US)) {
@@ -145,9 +150,18 @@ object DocxCodec {
             numPr != null -> {
                 val ilvl = firstChildByLocal(numPr, "ilvl")?.let { attrW(it, "val") }?.toIntOrNull() ?: 0
                 val numId = firstChildByLocal(numPr, "numId")?.let { attrW(it, "val") }.orEmpty()
-                val fmt = numFormats[numId] ?: "bullet"
-                val indent = "  ".repeat(ilvl.coerceIn(0, 5))
-                indent + (if (fmt == "decimal" || fmt == "lowerNumber") "1. " else "- ") + inline.trim()
+                val levelMap = numFormats[numId]
+                val fmt = levelMap?.get(ilvl) ?: levelMap?.get(0) ?: "bullet"
+                val marker = when {
+                    numId == "0" || fmt == "none" -> ""
+                    fmt in ORDERED_NUM_FORMATS -> "1. "
+                    else -> "- "
+                }
+                if (marker.isEmpty()) inline.trimEnd()
+                else {
+                    val indent = if (ilvl > 0) "  " else ""
+                    indent + marker + inline.trim()
+                }
             }
             else -> if (inline.trimStart().startsWith("• ")) "- " + inline.trimStart().removePrefix("• ") else inline.trimEnd()
         }
