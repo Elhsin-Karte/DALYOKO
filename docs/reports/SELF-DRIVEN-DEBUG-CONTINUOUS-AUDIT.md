@@ -153,3 +153,56 @@
 - **最终 GREEN 与回归实测**：新测试 4/4 与既有 `AgentEngineTest`、`AgentLoopV3Test`、`AgW3AgentLoopAndDiffRedJvmTest`、`AgW3RuntimeHooksSeamJvmTest`、`SubagentTaskToolTest` 全部通过；分支全量 JVM **418 项（0 失败、0 错误、2 跳过，86 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`AgentClosedLoopInstrumentedTest` 5/5、`StrictAttachmentBudgetInstrumentedTest` 5/5、`PermissionAndCompactInstrumentedTest` 4/4，共 **14/14** 项全过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
 
 <!-- CONT-DEBUG-DOCS:C10 -->
+
+---
+
+## 11. 追加外部审计 N131–N147、Timeline 自动滚动与 Prompt 第十一节修复更新
+
+- **分支与提交**：分支 `debug/continuous-audit`（基于 `d7489f7d1d7895e3cdad843d669fcc4d987e6de1`），代码与测试修复提交为 `f80a3e5c3acd02c63babe1ec132fab8ce6b5afa8`（本地提交，未 push、未合并 `main`、未 amend）；本报告在其后以独立纯文档提交追加，不改 `app/` 树与 C1–C10 原文。本地 `main` 保持 `7b196eaad4952e1b2e7c9f083c06c6c95c8b1669`、`origin/main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 不变。预存未提交修改 `app/src/main/res/xml/file_paths.xml` 全程未编辑、未暂存、未提交，SHA-256 保持 `168ef10db888e38f6827a984bf05dae45495c3882f708de9f9f991d82b9a43b8`。
+- **保护项核对**：相对 `origin/main`（及本轮基线 `d7489f7`），Room 实体、`AppDatabase.kt`、各 `Daos`、`app/schemas`、`app/build.gradle.kts` 零 diff，零新增 Gradle 依赖；`AndroidManifest.xml` 未新增任何权限；品牌 `DALЁKO`、包名、密钥键名、签名回退均未改。既有 JVM 与 androidTest 测试文件相对 HEAD 零 diff、零删除、零 `@Ignore`、零降低断言（含 `AgentEngineTest.failedResultPersistenceDoesNotReportToolFailureAndAskModelToRetry`、`TimelineScrollTest.kt`、`AgentToolBudgetAbortRedTest`、`DocumentStudioInstrumentedTest.kt` 及 `V8Boss`/`V81`/`V82`/`AgW3` 既有断言）；全部新测试仅放在新建文件中。未开启 `returnDefaultValues`，新增 JVM 测试与被测纯 Kotlin seam 不触碰 Android `Context`/`Toast`/`PdfRenderer`/`LruCache`/`TextFieldValue`/`org.json`/`PdfPageTool`。
+- **基线实测（`d7489f7` 干净树）**：JVM **86 套件、418 测试、0 失败、0 错误、0 跳过**（XML 备份 `/tmp/r10-baseline-xml`）；`lintDebug` **0 Error、37 Warning、3 Hint**（`/tmp/r10-baseline-lint/lint-results-debug.xml`）；`assembleDebug` 与 `assembleDebugAndroidTest` 均成功（日志 `/tmp/r10-baseline.log`）。
+- **正式 TDD RED（生产代码 0 改动时执行，测试源码编译通过）**：
+  - 全量 `:app:testDebugUnitTest` 共运行 **457 测试**（418 既有测试全部通过 + 39 新 JVM 测试），其中 **34 项失败且全部为 `java.lang.AssertionError`（0 error、0 skipped）**，非编译失败、非未捕获异常（XML `/tmp/r10-red-xml`，日志 `/tmp/r10-red.log`）。RED 时即通过的 5 个新测试均为契约/正对照：`FileSearchPaginationAuditJvmTest` 的 `n136_shortLinePagesWithinByteBudgetAndEofInvariantMatrix`、`n137_grepMultiPageReassemblyMatchesExactOriginalMatchOrder`，`TodoCompletionPromptAuditJvmTest` 的 `n146_unfinishedPlanStillGuidesModelToContinueRemainingSteps`，`TimelineAutoScrollAuditJvmTest` 的 `timeline_userNewMessageBackToBottomAndConversationSwitchResumeFollowing`，`MarkdownSingleDollarAuditJvmTest` 的 `n140_escapedDollarsAndStandardInlineMathContractUnchanged`。
+  - 各新套件 RED 失败数：`DocumentStudioAuditJvmTest` 12/12 失败；`AgentBudgetPersistenceAuditJvmTest` 6/6 失败；`FileSearchPaginationAuditJvmTest` 9 项中 7 失败（2 项正对照通过）；`MarkdownSingleDollarAuditJvmTest` 5 项中 4 失败（1 项正对照通过）；`TimelineAutoScrollAuditJvmTest` 3 项中 2 失败（1 项正对照通过）；`DocxHyperlinkCleanupJvmTest` 2/2 失败；`TodoCompletionPromptAuditJvmTest` 2 项中 1 失败（1 项正对照通过）。
+  - **诚实披露（N138 夹具修正与重锁单独 RED）**：全量正式 RED 首轮中，`n138_integralDecimalExponentNullAndMissingDefaultsRemainAccepted` 因测试夹具只创建了 1 个文件却期望整数 limit=3 返回 3 条而失败（`expected:<3> but was:<1>`），属夹具数据准备不足而非精确复现目标缺陷。仅修正夹具数据准备（创建满 `f1.txt`..`f12.txt` 共 12 个文件），**未改任何断言行或期望值**，重新计算并锁定 SHA-256 后，临时还原 HEAD 版 `FileSearchTools.kt` 对该类单独重跑正式 RED：9 测试中 **7 失败、2 通过、0 error**，7 个失败全部为 `java.lang.AssertionError`，且与全量 RED 的 7 个失败方法集合完全相同（该方法现为真实缺陷失败 `expected:<3> but was:<12>`，即旧代码错误接受 `3.0` 之类非严格整数或数量不符）。单独 RED XML 保存于 `/tmp/r10-red-fs-relock.xml`（单文件 JUnit XML）、日志 `/tmp/r10-red-fs-relock.log`。自该重锁后至最终 GREEN 与提交，7 个新 JVM 测试文件 SHA-256 全程未再变化（`sha256sum -c` 全 OK）。
+  - 锁定 SHA-256 清单（清单文件 `/tmp/r10-locked-sha.txt`，清单自身 SHA-256 `8204a977590a25c4f3f00caa04235a34f1597ed9e573446f3a11660f74b2ecc0`）：
+
+| 新 JVM 测试文件 | SHA-256 |
+| --- | --- |
+| `app/src/test/java/com/example/dalyoko/ui/studio/DocumentStudioAuditJvmTest.kt` | `2046ad559ae8d193371dd60b37df97866865424f78740e90ced8e5a39d3422c4` |
+| `app/src/test/java/com/example/dalyoko/harness/FileSearchPaginationAuditJvmTest.kt` | `2822a19f5a83cfc4752fa5816ed34f91df689dee9c78792b20a79b3cdd74760d` |
+| `app/src/test/java/com/example/dalyoko/data/document/DocxHyperlinkCleanupJvmTest.kt` | `b38c5965d9eceab5a06295492715819720713a9a64bfb22d0da0f3befb21bfdd` |
+| `app/src/test/java/com/example/dalyoko/ui/markdown/MarkdownSingleDollarAuditJvmTest.kt` | `c66ea0e4f3d49e98f2f72aebdbfc3c2d420de8fc971c64c14ce4bb6accfe6de2` |
+| `app/src/test/java/com/example/dalyoko/harness/AgentBudgetPersistenceAuditJvmTest.kt` | `6da5f53e9b102d8a632e18a1dd6027416275ed03235dd2bf4e6a73da844558ab` |
+| `app/src/test/java/com/example/dalyoko/harness/TodoCompletionPromptAuditJvmTest.kt` | `a4de976a2cb3591f3c58a954acafc8cacbbbee4928b1730e74b74f517383f976` |
+| `app/src/test/java/com/example/dalyoko/ui/chat/TimelineAutoScrollAuditJvmTest.kt` | `fd03476e9d3055542520907e19b3511862a500c6b71ea1977b5d78a4a225583f` |
+
+- **修复内容摘要（按编号）**：
+  - **N131**：`StudioEditorLogic.normalizeStudioSelection` 将反转/越界选区统一夹紧并排序后再切片替换。
+  - **N132**：文本变更经 `reduceStudioTextChange` 比较新旧正文，仅正文变化才置 dirty 并压入 undo；纯选区变化不置脏、不入撤销栈。
+  - **N133**：脏文档点「打开」先弹确认；确认后进入 SAF 选择器但保留 dirty 直至真正载入成功；取消或读取/解析失败完整保留原正文、选区、dirty、undo/redo；顺带修复顶部返回图标未实际调用 `onBack` 的问题。
+  - **N134 / N142**：`runIo` 捕获调用时 `opRev`/`opGen` 代次，过期 IO 完成不得清除并发编辑或新载入文档的 dirty；分享、插入文本页、失败 IO 一律不清 dirty，只有真实保存成功且代次匹配才清 dirty。
+  - **N135 / Prompt 15**：新建 `DocumentStudioViewModel`（模板 DOCX 字节仅驻内存 `templateDocxCache`）与 `StudioSavedState` 元数据快照；`Saver` 先把正文同步刷到工作区 `draft.txt`、模板刷到 `template.docx`，savedState JSON 只存路径/页键/选区/dirty/`loadedInitialPath`/`nonPageDirty` 等小型元数据，绝不存完整 PDF/DOCX 字节或大正文；PDF 恢复先查 `pdf-sources` 文件存在再 IO `inspectPdf` 校验页码范围，全部通过才进 `isPdfMode`，失败回文本草稿/toast；`shouldSkipInitialWorkspaceLoad` 避免重建后 `initialWorkspacePath` 覆盖恢复快照。
+  - **N136**：范围读严格 lookahead、去除 4096 假截断省略号，代理对安全的 `nextColumn`/`lineTruncated`/`resumeLine`/`resumeColumn` 游标支持超长行无损跨页续读，预算不足返回明确 `OUTPUT_BUDGET_TOO_SMALL` 而非静默丢字；保持既有 `nextStartLine`/`eof`/`partialCursor`/`fullCursor` 契约兼容 `V8Boss`/`V81`。
+  - **N137**：grep 按最终 JSON 序列化后的精确 UTF-8 字节预算分页渲染；预算满时保留 `nextOffset` 指向未返回命中，绝不返回 `matches=[]` 且 `truncated=true` 无错误地吞命中；snippet 省略号窗口不拆 UTF-16 代理对且不改动命中真实 `column`；能放进预算的完整长查询不被误截断。
+  - **N138**：`files_glob`/`files_grep`/`files_read_range` 等整数参数改用严格整数解析（拒绝字符串数字、布尔、小数、指数非整数及溢出值；兼容整数形式的小数/指数与 null/缺省回退默认）。
+  - **N139**：`DocxCodec` 在复制/清理文档关系时跳过所有 `type.substringAfterLast('/') == "hyperlink"` 关系并按新正文重建所需链接关系，替换单链接或删除全部链接不再残留孤儿 hyperlink rId，同时不触碰 styles、header 等非超链接关系及其 target。
+  - **N140**：`MarkdownParser` 单 `$` 未闭合不再计入全局 `missingMathClosers` 导致后续公式被整体禁用；`findSingleDollarClosing` 对首个候选不满足条件（如后跟数字的货币 `$`、`$$` 相邻等）直接判本次未闭合返回 `-1`，避免未闭合价格 `$` 吞掉后续 `$x$` 或 `$$...$$`，并保持大量未闭合 `$` 时线性扫描。
+  - **N141**：`classifyStudioImport` 以魔数（PDF `%PDF-`、DOCX zip/OOXML、常见图片头等）+ 严格 UTF-8 解码分类，不再只看扩展名；图片/XLSX/不支持类型明确拒绝并给出原因；PDF 先落缓存唯一文件再 `inspectPdf` 校验，DOCX 走 `DocxCodec.readToMarkdown`，纯文本用严格解码结果。
+  - **N143**：`resetPdfPagesState` 在重置页序时区分非页编辑（标题等 `nonPageDirty`）：有非页修改时重置页序仍保留 dirty；仅删页/调页后重置可恢复干净状态（兼容既有 `DocumentStudioInstrumentedTest.studioPdfModeLoadsPagesDeletesAndResets` 断言）。
+  - **N144**：`uniqueShareTarget` 每次分享使用 UUID 子目录避免 FileProvider 同路径覆盖；`cleanupExpiredShareExports` 递归清理过期子目录，分享失败清理本次子目录；FileProvider authority 仍为 `${context.packageName}.fileprovider`。
+  - **N145**：`AgentMessage.clientMessageId`（默认 null，引擎 `emit` 先生成非空 id 再调 `onMessage` 成功后才 `messages += msg`）；`TaskCoordinator.msgHandler` 首行按 `clientMessageId` 查库幂等去重，避免落库重试产生重复行。副作用工具已执行但结果落库失败时不重跑该副作用工具、不丢失剩余工具配对；`recoverUnanswered` 在 `NonCancellable` 下对每个未配对 id 用固定 `clientMessageId` 有界重试最多 3 次，普通落库异常记录 suppressed 并继续处理其他调用，`CancellationException` 立即原样 rethrow 不吞不循环；外层 catch 顺序 `BudgetExceededException` → `CancellationException` → `Exception` 均补齐配对后原样传播原异常（不被落库 ISE 替换）。
+  - **N146**：`TodoPlan` 在清单为空或全部完成时返回不带 `Continue executing...` 的完成提示，未完成时保留原继续执行引导。
+  - **N147**：`readUriToCache`/`copyImportStreamToCache` 超限或读取中途失败时删除部分写入的目标临时文件；合并 PDF 失败清理本次新建的 `src-*.pdf` 与临时拷贝，不污染后续恢复。
+  - **Timeline 自动滚动 + Prompt 12**：新建纯 Kotlin `TimelineAutoScrollState`（`FOLLOWING` / `READING_HISTORY`）与 `TimelineAutoScrollStateSaver`（`\u001F` 分隔，`restore` 异常回退非空默认实例）；`Timeline` 通过 `rememberUpdatedState` 与 `DragStarted`/`DragEnded`/`BottomVisibility`/`RunningChanged`/`InitialOrConversation`/`MessagesChanged`/`BackToBottomClicked` 派发事件：底部停留时 running 切换、新 assistant ID、工具轮次增长继续跟随；上滑阅读历史后多轮工具/流式增长/limit 窗口增长均不劫持，仅用户新发消息、点击「回到底部」（`scrollToAbsoluteBottom`）或切换会话恢复跟随。新增 Compose 多轮工具回归测试 `TimelineMultiTurnToolScrollInstrumentedTest`（2 项）。
+- **最终正式验收（四条命令逐字带既定串行参数 `--no-daemon --no-configuration-cache --max-workers=1` 等串行执行）**：
+  - `./gradlew :app:testDebugUnitTest`：退出码 **0**（`FORMAL_TEST_EXIT=0`），**93 套件、457 测试、0 失败、0 错误、0 跳过**（86 既有套件 418 测试全过 + 7 新套件 39 测试全过；7 个锁定文件 SHA-256 与 RED 锁定完全一致；XML `/tmp/r10-green-xml`，日志 `/tmp/r10-formal-test.log`）。
+  - `./gradlew :app:lintDebug`：退出码 **0**（`FORMAL_LINT_EXIT=0`），**0 Error、37 Warning、3 Hint**，与基线计数完全一致，逐项 `(id, message)` 差集为空（零新增 Lint 问题；日志 `/tmp/r10-formal-lint.log`）。
+  - `./gradlew :app:assembleDebug`：退出码 **0**（`FORMAL_ASSEMBLE_DEBUG_EXIT=0`），生成 `app-debug.apk`（26,994,213 B；日志 `/tmp/r10-formal-assemble-debug.log`）。
+  - `./gradlew :app:assembleDebugAndroidTest`：退出码 **0**（`FORMAL_ASSEMBLE_ANDROIDTEST_EXIT=0`），生成 `app-debug-androidTest.apk`（6,462,542 B；日志 `/tmp/r10-formal-assemble-androidtest.log`）。
+  - **androidTest 状态统一标注：已编译未执行**（本环境无连接设备、无 `/dev/kvm`，不声称任何仪器测试或 Compose UI 测试已在设备运行通过）。
+- **既有设备纯文件断言的 JVM 独立复演（不改动仓库测试、不提交临时脚本）**：在 `/tmp/r10-dev-contract/ContractReplay.kt` 逐字复演 `V8Boss`/`V81`/`V82`/`AgW3` 中对纯文件工具的断言，8 组全部 PASS（输出 `ALL 8 CONTRACT REPLAYS PASSED`）：V8Boss grep 分页零重叠 32 项与 2048 字节上限、V8Boss read_range 512 字节上限逐行精确重组及 20000 字符长行 `nextStartLine==2,eof==false,lines[0].length<2000`、V81 128KiB 首尾关键词、V81 第 801 列 snippet、V81 bug21 EOF/`nextStartLine` 不变量矩阵、V82 500 文件分页 `skippedSum==0` 且文件集合精确、AgW3 ReDoS 1.5 秒上限、N136 含代理对长行 `nextColumn`/`resumeColumn` 无损重组。
+- **尚未验证的设备行为（已编译未执行 / 未实机执行）**：外部审计手工场景 S01–S10（含系统「不保留活动」下 DocumentStudio 草稿/PDF/undo 恢复、SAF 打开/导出取消与授权、FileProvider 实际跨应用分享与过期清理、PdfRenderer 真实页面渲染与 PDF 页删除/合并、大文档导入导出）以及 `TimelineMultiTurnToolScrollInstrumentedTest` 和既有 `DocumentStudioInstrumentedTest`、`TimelineScrollTest` 等 Compose/仪器用例均未在真机或模拟器执行。
+- **已知剩余风险**：①上述设备专属路径（SAF、FileProvider、PdfRenderer、Activity 重建 Saver 与 `StateRestorationTester`、Compose 手势拖拽/嵌套滚动）仅有 JVM 逻辑层与编译保障，未获真机运行证据；②N145 落库幂等依赖 `clientMessageId` 字段透传及 `messageDao().get` 命中，跨进程极端时序下若首次插入已提交但查询前事务可见性或 DAO 主键映射差异仍需真机 Room 实测确认；③进程被系统直接杀死（非「不保留活动」重建）时，尚未触发 `Saver.save` 的最后一次击键若仍在 200ms 防抖窗口内可能依赖上次已刷盘草稿；④长行续读与 grep 分页的内存/耗时在超大单行（数十 MB）或超大目录下的真机表现未实测（JVM 复演已覆盖 20,000 字符长行与 500 文件目录）。
+
+<!-- CONT-DEBUG-DOCS:C11 -->
