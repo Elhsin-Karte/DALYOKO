@@ -317,3 +317,22 @@
   - 首次 GREEN 尝试编译失败（0 测试执行，不冒充产品测试失败轮，也不冒充 RED）+ 驱动脚本误读 RED 陈旧 XML（已留痕修正）：正式 RED 本身干净有效（4 项中 M1/M2/M3 共 3 项纯 org.junit.ComparisonFailure 失败、M4 正对照通过、0 error、RED 前生产 0 改动，锁定测试 SHA-256 = 618b180d8777e3250f0ee9cda772b00dbf949b7c9b9c789045641957893292f2）。首次进入 green-push 后，补丁脚本 OLD_404_FRAG 只写了原行三个连续右括号中的前两个（lower.contains("404"))），替换后原行残留的第三个右括号与 NEW_404_FRAG 末尾的右括号叠加成 status404Regex.containsMatchIn(raw)))) 共四个右括号，导致 :app:compileDebugKotlin 报 Syntax error: Expecting '->' 与 Return type mismatch 而编译失败，Gradle 在 compileDebugKotlin 任务即中止，testDebugUnitTest 从未执行（0 测试运行，非产品逻辑失败）。同时驱动脚本在 GREEN 定向测试前没有像 RED 前那样清空 app/build/test-results/testDebugUnitTest/TEST-*.xml，于是编译失败后 parse_class_xml 读到了 RED 阶段残留的同名旧 XML（内容恰为 RED 的 3 个失败），错误地向脚本抛出「修复后 4 项测试失败 3 项」的假象。核查真实 Gradle 日志确认任务停在 compileDebugKotlin FAILED、日志中无 testDebugUnitTest 执行记录；测试文件 SHA-256 与 4 个方法块 SHA-256 经断言核验与 RED 锁定值完全一致（测试代码零改动）。处理：失败真实日志与驱动输出已备份为 logs/cont-debug-c19/green-targeted-jvm-gradle-compile-fail-attempt1.log 和 green-push-driver-compile-fail-attempt1.log；用 Edit 仅删去生产第 36 行多出的一个右括号（其余补丁内容与意图零变化），并在驱动脚本中加入 GREEN 定向 Gradle 调用前清空旧 TEST-*.xml 与生产模型分支行括号数平衡断言（再次防止陈旧 XML 误读）。随后在 RED 锁定测试 SHA 原样未变下重跑完整 GREEN 全链路并全部通过。
 
 <!-- CONT-DEBUG-DOCS:C19 -->
+
+---
+
+## 20. 追加第二十轮 C20 更新（本节为最新分支代码提交与测试结果）
+
+- **C20 修复提交（分支代码 tip）**：`9e273ca730509dc300ff638eadbcfeaa6a91be8d`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/9e273ca730509dc300ff638eadbcfeaa6a91be8d ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实技能 SKILL.md frontmatter 解析错误（C20：块标量内缩进 `---` 提前截断 frontmatter 污染正文、`|` 字面块丢换行、引号内转义不还原）**：
+  - 影响面：`SkillFrontmatter.parse` 解析 `skills/<目录>/SKILL.md` 的 `---` frontmatter。`WorkspaceSkills.listSkills` 用它生成技能目录（注入任务上下文 `available-skills`），`loadSkillBody`（被 `skill_read` 工具与技能斜杠命令调用）返回其 `body` 作为模型完整技能指令。
+  - 根因①（`trim() == "---"` 把缩进块标量内的 `---` 内容行当结束线）：原代码用 `it.trim() == "---"` 找结束分隔线，要求首尾任意空白后等于 `---`——而 YAML 块标量（如 `description: >-`）内部合法的缩进内容行 `  ---` 经 `trim()` 后也等于 `---`！于是 `endIndex` 落在块标量中间：后续真正的 `name: ...` 行落到假 `endIndex` 之外不再解析（`name` 变 `null`），块内 `---` 之后的剩余描述与后续 frontmatter 键连同残留 `---` 全被算进 `body`。实测 RED：含缩进 `  ---` 行的输入 `name` 期望 `demo-skill` 实际为 `null`（M1 纯 `AssertionError`），修复前 `body` 里还会混入 `name: demo-skill` 与多余 `---`，通过 `skill_read` 直接污染喂给模型的技能说明。
+  - 根因②（`|` 字面块与 `>` 折叠块混为一谈）：`rawValue` 为 `|` 或 `|-` 时原代码和 `>`/`>-` 走同一分支用空格拼接非空行——YAML 字面块 `|` 应保留行间换行（内容行换行变空格导致多行列表/多行约束被压成一坨）。实测 RED：期望三行用换行连接，实际为单行空格连接（`ComparisonFailure`）。
+  - 根因③（`unquote` 不处理转义）：双引号值只去掉首尾 `"`，内里的 `"` 和 `\` 原样保留反斜杠（如 `description: "用于计算 \"N4\" 构型"` 解析后仍带反斜杠）；单引号值里的 `''` 转义单引号也不还原为 `'`。实测 RED：`expected` 为干净引号而 `actual` 含反斜杠 `\"`（`ComparisonFailure`）。
+  - 修复（只改 `WorkspaceSkills.kt` 内 `SkillFrontmatter`）：frontmatter 起始与结束 `---` 行都要求顶格（首字符不是空格/制表符，允许尾部空白；保留 BOM 去除与 CRLF/CR 归一），缩进块内 `  ---` 不再截断；块标量按 `rawValue.startsWith("|")` 区分连接符——`|` 族用换行符连接非空内容行、`>` 族继续用单个空格折叠（原有 `>-` 锁定测试逐字通过，块内空白行折叠方式沿用原有简化规则未扩大改动）；`unquote` 双引号用逐字符扫描把 `\"` 还原为 `"`、`\\` 还原为 `\`（顺序扫描正确处理连续反斜杠边界），单引号把 `''` 替换为 `'`。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `SkillFrontmatterBoundaryRedTest` 4 项：M1（`description: >-` 内含 `  ---` 缩进行后仍有 `name: demo-skill` 与顶格 `---`，断言 `name` 正确解析、description 含块内三段、body 仅为 `---` 后两行纯正文不含 `name:`）、M2（`|-` 与 `|` 保留三行/两行换行且 `name`/`body` 正确）与 M3（双引号 `\"`/`\\` 与单引号 `''` 正确反转义）在旧代码上分别纯 `AssertionError`/`ComparisonFailure` 失败；M4 正对照（BOM+CRLF+`>-` 折叠与引号冒号与无 frontmatter 与未闭合回退，完全对齐既有锁定测试，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `ed933d47e21b360761bd4bbd8582089bf6f6f790cd1c5ba0bada89524c249637`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `WorkspaceSkillsTest`（全部原断言逐字未动）、`V83ContextIntegrityJvmTest`、C18 锁定类 `ContextSegmentsToolCallSummaryRedTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **450 项（0 失败、0 错误、2 跳过，94 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`WorkspaceSkillsInstrumentedTest` 1/1、`PermissionAndCompactInstrumentedTest` 4/4、`V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，共 **7/7** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C20 -->
