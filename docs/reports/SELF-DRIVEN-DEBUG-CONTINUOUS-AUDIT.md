@@ -64,3 +64,17 @@
 - **正式 TDD（纯测试 RED，RED 前生产代码 0 改动）**：新 JVM 测试 `MarkdownMultiDollarBlockRedTest` 3 项中目标 2 项（含中文间隔与相邻两段）在旧代码上因返回单个 `MarkdownMathBlock` 而纯 AssertionError 失败，单公式块正对照 `$$x^2 + y^2$$` 正常通过（`productionCodeModifiedBeforeRed=false`，`assertionOnly=true`）；锁定测试文件 SHA-256 为 `d3faeccbd4189bfcf0c2e22049327fca87f0662e10d88da1dfd90d7a7f95f160`，RED 与修复后分支 HEAD 实测一致。修复后 3 项转绿，且既有 `MarkdownParserTest`、`MarkdownExtendedTest`、`MarkdownAstCacheTest` 与 C3 测试同轮全过。设备隔离包 `LatexAlignmentTest` 3/3 通过。
 - **披露（脚本包名笔误，0 测试执行）**：GREEN 首次设备回归脚本误把 `LatexAlignmentTest` 包名写为 `com.example.dalyoko.harness.LatexAlignmentTest`（实际包名 `com.example.dalyoko.ui.markdown.LatexAlignmentTest`），出现 `ClassNotFound`、0 测试执行（非产品失败）；全量 JVM 与 lint/隔离包构建当时已全过且源码未变，按正确包名重跑该类 3/3 通过，错误包名原始日志完整保留在 `logs/cont-debug-c5/device-LatexAlignmentTest.log`。
 - **当前分支代码全量 JVM 实测**：**406 项（0 失败、0 错误、2 跳过，83 套件）**，`lintDebug` 0 Error，隔离 `assembleDebug` / `assembleDebugAndroidTest` 全部通过（前文 C4 后的 403 项为 C5 新增 3 项之前的规模）。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
+
+---
+
+## 6. 追加第六轮 C6 更新（本节为最新分支 tip 与测试结果，覆盖前文对应分支指针）
+
+- **C6 修复提交（当前分支最新代码提交）**：`229f488a9c66616d64283ac7fb1c0f57322a1e7e`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/229f488a9c66616d64283ac7fb1c0f57322a1e7e ）。分支汇总文档在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实高严重度缺陷（C6：Keystore 密钥永久失效后按提示重输 API Key 永远失败）**：
+  - 应用自身的 `ApiKeyStore.lastLoadFailureMessage` 明确提示「Keystore 密钥已永久失效（如设备锁屏凭据变更），原密文已保留未删除；**请重新输入 API Key**」。但当密钥在 AndroidKeyStore 中处于永久失效状态时，`getOrCreateKey` 调用 `keyStore.getKey(alias, null)` 仍返回同一个失效 `SecretKey` 句柄（Android 不会自动清除已失效的密钥条目），`save` 中 `Cipher.init(ENCRYPT_MODE, key)` 再次抛 `KeyPermanentlyInvalidatedException` 并原样抛出，没有任何删除失效别名与重建密钥逻辑。结果是用户按提示重新输入 API Key 会**每次都保存失败**，只能清除应用数据（丢失全部聊天记录与配置）才能恢复。
+  - 修复：`save` 保持全部逻辑在 `STORE_LOCK` 内串行化，循环最多 2 次；捕获经 `cause` 链核实的 `KeyPermanentlyInvalidatedException`/`UnrecoverableKeyException` 时，在首次失败后调用 `KeyStore.deleteEntry(alias)` 删除失效条目，第二次迭代用 `generateFreshKey` 生成全新 AES-256/GCM 密钥并重新加密，在同一 `.commit()` 中原子写入密文、IV 与 `version+1`，成功后清理 `lastLoadFailures`。非永久失效的普通 `InvalidKeyException` 不进入自愈分支、原样抛出且不触碰旧密文与版本号。
+- **正式 TDD（真实 AndroidKeyStore + 默认 null 故障注入钩子，锁定测试与 RED 字节一致）**：
+  - 测试使用随机 `profileId` 与 `finally` 清理，绝不触碰默认 `deepseek` 密钥槽位；首次 `store.save` 用真实 Keystore 密钥完成加密落盘，随后注入钩子模拟下一次 `Cipher.init` 抛真实 `KeyPermanentlyInvalidatedException`。
+  - RED（仅加默认 `null` 的 `encryptCipherInitHookForTest` 字段与空调用点，业务零改动）：目标方法 `c6_resaveAfterKeyPermanentlyInvalidatedMustRebuildAliasAndSucceed` 失败为纯 AssertionError（断言栈头实测：`java.lang.AssertionError: ...实际异常=KeyPermanentlyInvalidatedException`），2 个正对照（非永久失效 `InvalidKeyException` 仍失败且不覆盖旧密文/不增版本、正常存取/清除版本递增语义）通过。锁定测试文件 SHA-256 = `1141a309702949be6b81170c83f430e718cc1c317374ad68d4e60facbf387838`，方法块 SHA-256 在 RED/GREEN 间不变（记录于 `logs/cont-debug-c6/verified-red-summary.json`）。
+  - GREEN：锁定测试类 **3/3 × 3 个独立进程（每次前 `pm clear` 隔离包）全部通过**（自愈后真实 Keystore 重新加解密读回新 Key、版本恰增 1），测试文件 SHA-256 与 RED 字节一致。既有 `AgW1ApiKeyStoreRedTest`（2/2，含并发保存版本与解密失败不删密文契约）与 `SendSnapshotInstrumentedTest`（4/4）设备回归通过；全量 JVM **406 项（0 失败、0 错误、2 跳过，83 套件）** 与 `lintDebug` 0 Error 通过。
+  - **诚实披露**：首次 GREEN 隔离构建因补丁脚本在 `generateFreshKey` 头部拼接时前缀区间未对齐，产生重复 `val alias`/`val generator` 声明导致**纯编译失败（0 测试执行）**，在跑任何 GREEN 测试前已去重修正，上述结果均来自随后干净通过的真实编译与测试运行。
