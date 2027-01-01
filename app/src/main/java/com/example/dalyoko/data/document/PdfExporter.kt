@@ -81,6 +81,7 @@ object PdfExporter {
         val topY: Float,
         val height: Float,
         val drawRule: Boolean = false,
+        val sliceOffsetY: Float = 0f,
     )
 
     fun exportMarkdownToPdf(markdown: String, title: String, output: OutputStream) {
@@ -120,7 +121,7 @@ object PdfExporter {
                     flows += FlowItem.TextFlow(makeTextLayout(block.content, 11.5f), spaceBefore = 2f, spaceAfter = 7f)
                 }
                 is MarkdownQuote -> {
-                    val layout = makeTextLayout(block.content, 11f, italic = true, color = Color.parseColor("#444444"))
+                    val layout = makeTextLayout(block.content, 11f, italic = true, color = Color.parseColor("#444444"), width = CONTENT_W - 14)
                     flows += FlowItem.TextFlow(layout, leftPad = 14f, bgColor = Color.parseColor("#F6F7F9"), spaceBefore = 3f, spaceAfter = 8f)
                 }
                 is MarkdownList -> {
@@ -181,13 +182,13 @@ object PdfExporter {
         return flows
     }
 
-    private fun makeTextLayout(inlines: List<MarkdownInline>, size: Float, italic: Boolean = false, color: Int = Color.parseColor("#1F1F1F")): StaticLayout {
+    private fun makeTextLayout(inlines: List<MarkdownInline>, size: Float, italic: Boolean = false, color: Int = Color.parseColor("#1F1F1F"), width: Int = CONTENT_W): StaticLayout {
         val paint = baseTextPaint(size).apply {
             if (italic) typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
             this.color = color
         }
         val sp = toSpanned(inlines, baseColor = color)
-        return staticLayout(sp, paint, CONTENT_W, 1.28f, 3f)
+        return staticLayout(sp, paint, width, 1.28f, 3f)
     }
 
     private fun baseTextPaint(sizePt: Float, bold: Boolean = false) = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -263,7 +264,93 @@ object PdfExporter {
             }
         }
 
-        flows.forEachIndexed { index, flow ->
+        fun paginateTableRows(group: List<FlowItem.TableRowFlow>) {
+            val bodyBottom = PAGE_H - M_BOTTOM
+            val header = group.firstOrNull()?.takeIf { it.isHeader }
+            var headerSeen = false
+            var headerOnPage = false
+
+            fun contentH(row: FlowItem.TableRowFlow): Float = row.cells.maxOf { it.height.toFloat() }.coerceAtLeast(1f)
+
+            fun placeBand(row: FlowItem.TableRowFlow, bandTop: Float, bandH: Float, sb: Float, sa: Float) {
+                val rowBoxH = bandH + 12f
+                val topY = y + sb
+                current += Placed(row, 0, 0, topY, rowBoxH, sliceOffsetY = bandTop)
+                y = topY + rowBoxH + sa
+            }
+
+            var rIdx = 0
+            while (rIdx < group.size) {
+                val row = group[rIdx]
+                if (row.isHeader && !headerSeen) {
+                    val hContent = contentH(row)
+                    val need = row.spaceBefore + hContent + 12f + row.spaceAfter
+                    val nextMin = group.getOrNull(rIdx + 1)?.let { minOf(contentH(it) + 12f + it.spaceBefore + it.spaceAfter, 36f) } ?: 0f
+                    if (y + need + nextMin > bodyBottom && current.isNotEmpty()) {
+                        flushPage()
+                        headerOnPage = false
+                    }
+                    placeBand(row, 0f, hContent, row.spaceBefore, row.spaceAfter)
+                    headerSeen = true
+                    headerOnPage = true
+                    rIdx++
+                    continue
+                }
+                var offset = 0f
+                val totalContent = contentH(row)
+                var firstPart = true
+                while (offset < totalContent) {
+                    val sb = if (firstPart) row.spaceBefore else 0f
+                    val sa = row.spaceAfter
+                    if (headerSeen && header != null && !headerOnPage) {
+                        val hContent = contentH(header)
+                        val hNeed = header.spaceBefore + hContent + 12f + header.spaceAfter
+                        val minSlice = minOf(24f, totalContent - offset)
+                        if (y + hNeed + minSlice > bodyBottom && current.isNotEmpty()) {
+                            flushPage()
+                        }
+                        placeBand(header, 0f, hContent, header.spaceBefore, header.spaceAfter)
+                        headerOnPage = true
+                    }
+                    val avail = bodyBottom - (y + sb)
+                    val remainingH = totalContent - offset
+                    val fullNeed = sb + remainingH + 12f + sa
+                    if (y + fullNeed <= bodyBottom) {
+                        placeBand(row, offset, remainingH, sb, sa)
+                        offset = totalContent
+                    } else {
+                        val minBand = minOf(24f, remainingH)
+                        val maxBandHere = avail - 12f
+                        if (maxBandHere < minBand && current.isNotEmpty()) {
+                            flushPage()
+                            headerOnPage = false
+                            continue
+                        }
+                        val bandH = if (maxBandHere >= minBand) maxBandHere.coerceAtMost(remainingH) else (maxBandHere.coerceAtLeast(minBand)).coerceAtMost(remainingH)
+                        placeBand(row, offset, bandH, sb, sa)
+                        offset += bandH
+                    }
+                    firstPart = false
+                    if (offset < totalContent) {
+                        flushPage()
+                        headerOnPage = false
+                    }
+                }
+                rIdx++
+            }
+        }
+
+        var flowIndex = 0
+        while (flowIndex < flows.size) {
+            val flow = flows[flowIndex]
+            val index = flowIndex
+            if (flow is FlowItem.TableRowFlow) {
+                var end = flowIndex
+                while (end < flows.size && flows[end] is FlowItem.TableRowFlow) end++
+                paginateTableRows(flows.subList(flowIndex, end).filterIsInstance<FlowItem.TableRowFlow>())
+                flowIndex = end
+                continue
+            }
             when (flow) {
                 is FlowItem.RuleFlow -> {
                     val need = flow.spaceBefore + 2f + flow.spaceAfter
@@ -271,13 +358,7 @@ object PdfExporter {
                     current += Placed(flow, 0, 0, y + flow.spaceBefore, 2f, drawRule = true)
                     y += need
                 }
-                is FlowItem.TableRowFlow -> {
-                    val rowH = flow.cells.maxOf { it.height.toFloat() } + 12f
-                    val need = flow.spaceBefore + rowH + flow.spaceAfter
-                    if (y + need > PAGE_H - M_BOTTOM && current.isNotEmpty()) flushPage()
-                    current += Placed(flow, 0, 0, y + flow.spaceBefore, rowH)
-                    y += need
-                }
+                is FlowItem.TableRowFlow -> Unit
                 is FlowItem.TextFlow -> {
                     val effLayout = flow.layout
                     val lineCount = effLayout.lineCount
@@ -323,6 +404,7 @@ object PdfExporter {
                     }
                 }
             }
+            flowIndex++
         }
         flushPage()
         if (pages.isEmpty()) pages += listOf(Placed(makeBlankFlow(), 0, 1, M_TOP, 20f))
@@ -376,8 +458,8 @@ object PdfExporter {
                         canvas.drawRect(x, p.topY, x + w, p.topY + p.height, borderPaint)
                         val layout = f.cells[c]
                         canvas.save()
-                        canvas.clipRect(x + 1f, p.topY + 1f, x + w - 1f, p.topY + p.height - 1f)
-                        canvas.translate(x + 6f, p.topY + 6f)
+                        canvas.clipRect(x + 1f, if (p.sliceOffsetY > 0f) p.topY + 5f else p.topY + 1f, x + w - 1f, p.topY + p.height - 1f)
+                        canvas.translate(x + 6f, p.topY + 6f - p.sliceOffsetY)
                         layout.draw(canvas)
                         canvas.restore()
                         x += w
@@ -395,7 +477,7 @@ object PdfExporter {
                     canvas.clipRect(0f, localTop, drawW + 2f, localBottom)
                     if (f.bgColor != null) {
                         fillPaint.color = f.bgColor
-                        canvas.drawRect(-4f, localTop - 2f, drawW + 2f, localBottom + 2f, fillPaint)
+                        canvas.drawRect(-4f, localTop - 2f, drawW, localBottom + 2f, fillPaint)
                     }
                     layout.draw(canvas)
                     canvas.restore()
