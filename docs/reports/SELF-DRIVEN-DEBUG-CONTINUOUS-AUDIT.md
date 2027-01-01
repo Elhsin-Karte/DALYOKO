@@ -135,3 +135,21 @@
 - **GREEN 与回归实测**：新测试 4/4 与既有 `AgentPlanFeaturesTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **414 项（0 失败、0 错误、2 跳过，85 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`PermissionAndCompactInstrumentedTest` 4/4、`CheckpointScopeTest` 4/4、`AgentClosedLoopInstrumentedTest` 5/5，共 **13/13** 项全过（含 `PermissionAndCompactInstrumentedTest` 中真实 `TaskCoordinator` 跑离线演示 `todo_write` 链的 `demoTodoChainCompletesAndPersistsFinalPlanState`）。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
 
 <!-- CONT-DEBUG-DOCS:C9 -->
+
+---
+
+## 10. 追加第十轮 C10 更新（本节为最新分支代码提交与测试结果）
+
+- **C10 修复提交（分支代码 tip）**：`4067381916627e9cb87fb45bd0c2a7df316467bd`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/4067381916627e9cb87fb45bd0c2a7df316467bd ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实高严重度预算熔断缺陷（C10：工具内部触发预算上限异常被吞为普通工具错误，预算弹窗弹出后后台仍继续执行副作用工具与模型请求）**：
+  - 根因：`AgentEngine.run` 对**模型请求**异常有明确特判 `if (error is BudgetExceededException) throw error`（第 144 行）让预算耗尽立即终止循环，`TaskCoordinator` 外层专门 `catch (e: BudgetExceededException)` 把 run 标记失败、写入格式化预算错误与「预算限制已暂停发送」步骤并暂停自动队列。但同函数内**工具执行** `tool.execute` 的 `catch (error: Exception)` 漏了这一特判——当工具内部发起受 `BudgetGate` 管理的调用（如 `task` 子代理的 `baseProvider` 走任务预算门，触发 `MAX_REQUESTS` 请求次数上限、`TASK_LIMIT`/`DAILY_LIMIT` 预算超限或严格模式 `NO_UPPER_BOUND_STRICT` 拦截）抛出 `BudgetExceededException` 时，被工具 catch 吞掉并转成普通字符串 `"ERROR: Tool execution failed: ..."`。
+  - 后果：`BudgetGate` 在拦截时已通过 `_budgetBlocks` 发射预算拦截事件（UI 弹出预算处理框），但 `AgentEngine` 在弹窗背后**继续执行同一批次后续有副作用的工具调用、继续发起后续模型请求**，把预算熔断当成一次普通工具失败让模型自行重试/绕道，违背预算硬上限语义；同时模型层的预算弹窗与后台继续执行相互矛盾。
+  - 修复：①工具 `catch (error: Exception)` 首行增加与模型请求一致的 `if (error is BudgetExceededException) throw error`，不再进入死循环计数/普通工具错误转换；②`AgentEngine.run` 外层新增 `catch (be: BudgetExceededException)`，在 `NonCancellable` 上下文中为剩余尚未作答的 `unanswered` 工具调用补发 `CANCELLED_TOOL_RESULT`（`toolIsError = true`）配对消息并尽力通过 `onMessage` 落库，然后原样重抛 `be`。这样既保证预算硬熔断立即生效（交由 `TaskCoordinator` 既有预算收尾路径处理），又保证数据库 `tool_calls` 与 `role=tool` 严格配对、后续分支上下文保持合法可用。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 0 改动）**：
+  - 新 JVM 测试 `AgentToolBudgetAbortRedTest` 共 4 项：M1（批次第 1 个工具抛预算超限即传播、同批第 2 个副作用工具不执行、模型只调用 1 次、未答 `tool_call` 全部补齐配对）与 M2（前置工具成功、第 2 个工具预算超限后补齐剩余 `CANCELLED_TOOL_RESULT` 配对行且顺序精确为 `b0,b1,b2`）在旧代码上失败为纯 `AssertionError`（实测旧代码 `outcome=Success` 继续执行副作用工具并发起第 2 次模型请求返回「不应发生的后续模型回答」）。M3（模型请求自身抛预算超限直接传播）、M4（普通 `IllegalStateException` 工具异常仍转为工具错误并继续下一轮拿到最终回答 `COMPLETED`）为正对照，RED 即通过。
+  - 锁定测试文件 SHA-256 = `4004fb297b698ca6b5d21fa3e9a2d24f07fa02ea37738822636302168c1da3f9`，4 个测试方法块 SHA-256 在 RED、失败 GREEN 尝试 1 与最终 GREEN/HEAD 间逐字节一致。
+- **诚实披露（失败尝试全程留痕，锁定测试 SHA 始终未变）**：
+  - 首次 GREEN 尝试（Gradle 日志完整保留于 logs/cont-debug-c10/green-targeted-jvm-gradle-attempt1-failed.log）：补丁脚本误用与第 144 行模型 catch 完全相同的字符串 if (error is ...BudgetExceededException) throw error 作为工具 catch 已打补丁的幂等标记，导致误判跳过第一处工具 catch 替换、只插入外层 BudgetExceededException catch；目标测试如实失败 2 项（工具 BudgetExceededException 仍被吞为工具错误并继续后续工具与第 2 次模型调用，outcome=Success 而非抛出），既有 5 个 Agent 测试类（共 29 项）全部通过。测试文件与 4 个方法块 SHA-256 全程未变（仍为正式 RED 锁定的值）。随后改用 OLD_TOOL_CATCH 完整代码块精确替换补上工具 catch 一行并重跑完整 GREEN 全部通过。
+- **最终 GREEN 与回归实测**：新测试 4/4 与既有 `AgentEngineTest`、`AgentLoopV3Test`、`AgW3AgentLoopAndDiffRedJvmTest`、`AgW3RuntimeHooksSeamJvmTest`、`SubagentTaskToolTest` 全部通过；分支全量 JVM **418 项（0 失败、0 错误、2 跳过，86 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`AgentClosedLoopInstrumentedTest` 5/5、`StrictAttachmentBudgetInstrumentedTest` 5/5、`PermissionAndCompactInstrumentedTest` 4/4，共 **14/14** 项全过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
+
+<!-- CONT-DEBUG-DOCS:C10 -->
