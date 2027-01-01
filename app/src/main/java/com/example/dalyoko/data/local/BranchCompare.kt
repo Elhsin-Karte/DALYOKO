@@ -115,8 +115,10 @@ private fun buildSummary(
 }
 
 /**
- * Finds non-TOOL, non-STREAMING leaf nodes (messages without any non-STREAMING, non-TOOL child)
- * and summarizes their full root-to-leaf path, sorted by lastUpdatedAt descending.
+ * Finds non-STREAMING graph leaf nodes (messages without any non-STREAMING child, including trailing TOOL
+ * or tool-call assistant rows when a run stops there) and summarizes their full root-to-leaf path, sorted
+ * by lastUpdatedAt descending. When [currentLeafId] is a STREAMING draft row, [BranchSummary.isCurrent]
+ * marks its non-streaming leaf ancestor when that ancestor is itself an unbranched leaf.
  */
 fun listLeafSummaries(all: List<MessageEntity>, currentLeafId: String?): List<BranchSummary> {
     if (all.isEmpty()) return emptyList()
@@ -129,11 +131,30 @@ fun listLeafSummaries(all: List<MessageEntity>, currentLeafId: String?): List<Br
         }
     }
 
+    val effectiveCurrentTipId: String? = run {
+        val cur = currentLeafId?.let { byId[it] } ?: return@run currentLeafId
+        if (cur.status != STREAMING_STATUS) {
+            cur.id
+        } else {
+            val visited = HashSet<String>()
+            var node = cur.parentId?.let { byId[it] }
+            var tip: String? = null
+            while (node != null && visited.add(node.id)) {
+                if (node.status != STREAMING_STATUS) {
+                    tip = node.id
+                    break
+                }
+                node = node.parentId?.let { byId[it] }
+            }
+            if (tip != null && tip !in parentIdsWithActiveChild) tip else null
+        }
+    }
+
     return byId.values
-        .filter { it.status != STREAMING_STATUS && it.role != MessageRoles.TOOL && it.id !in parentIdsWithActiveChild }
+        .filter { it.status != STREAMING_STATUS && it.id !in parentIdsWithActiveChild }
         .map { leaf ->
             val path = reconstructBranchPathIndexed(byId, leaf.id)
-            buildSummary(leaf, path, currentLeafId)
+            buildSummary(leaf, path, effectiveCurrentTipId)
         }
         .sortedWith(compareByDescending<BranchSummary> { it.lastUpdatedAt }.thenBy { it.leafId })
 }

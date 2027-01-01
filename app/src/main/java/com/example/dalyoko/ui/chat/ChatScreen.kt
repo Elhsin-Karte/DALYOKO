@@ -647,7 +647,7 @@ fun ChatScreen(
         "branchCompare" -> BranchCompareSheet(
             allMessages = all,
             currentLeafId = chat?.currentLeafId,
-            onSelectBranch = { target -> sheet = ""; vm.select(target) },
+            onSelectBranch = { target -> sheet = ""; vm.selectBranchLeaf(target) },
             onDismiss = { sheet = "" },
         )
         "thinking", "model" -> ModalBottomSheet(onDismissRequest = { sheet = "" }) {

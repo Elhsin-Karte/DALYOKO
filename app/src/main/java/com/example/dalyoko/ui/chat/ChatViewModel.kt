@@ -1067,6 +1067,13 @@ class ChatViewModel(
         withBranchSwitchSeq { repo.updateCurrentLeaf(id, target) }
         snapshotManager.pauseQueuedForConversation(id, "已手动切换分支，队列已暂停")
     }
+
+    fun selectBranchLeaf(target: String) = operate {
+        val row = repo.getMessage(target)
+        require(row?.conversationId == id && row.status != "STREAMING") { "所选分支末端不可用" }
+        withBranchSwitchSeq { repo.updateCurrentLeaf(id, target) }
+        snapshotManager.pauseQueuedForConversation(id, "已手动切换分支，队列已暂停")
+    }
     fun rename(title: String) = operate { if (title.isNotBlank()) repo.updateConversationTitle(id, title.trim()) }
     fun delete(onDeleted: () -> Unit) = operate {
         deleted = true

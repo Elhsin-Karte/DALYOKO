@@ -58,7 +58,7 @@ fun BranchCompareSheet(
     val leafSummaries = remember(allMessages, currentLeafId) {
         listLeafSummaries(allMessages, currentLeafId)
     }
-    val defaultLeft = leafSummaries.firstOrNull { it.leafId == currentLeafId }?.leafId
+    val defaultLeft = leafSummaries.firstOrNull { it.leafId == currentLeafId || it.isCurrent }?.leafId
         ?: leafSummaries.firstOrNull()?.leafId
     val defaultRight = leafSummaries.firstOrNull { it.leafId != defaultLeft }?.leafId
         ?: defaultLeft
