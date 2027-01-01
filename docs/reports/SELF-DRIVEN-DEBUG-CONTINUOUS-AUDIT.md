@@ -98,3 +98,23 @@
 - **GREEN 与回归实测**：目标新类 4/4 及上述 3 个既有 JVM 回归类全过（锁定测试 SHA 与方法块 SHA 与 RED v2 一致）；分支全量 JVM **410 项（0 失败、0 错误、2 跳过，84 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`DemoExperienceInstrumentedTest` 2/2、`PermissionAndCompactInstrumentedTest` 4/4、`StrictAttachmentBudgetUiAndExampleInstrumentedTest` 2/2，共 **8/8** 项全过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
 
 <!-- CONT-DEBUG-DOCS:C7 -->
+
+---
+
+## 8. 追加第八轮 C8 更新（本节为最新分支代码提交与测试结果）
+
+- **C8 修复提交（分支代码 tip）**：`2d790a5f64c537485df0ca2a9d93334fa692cb5a`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/2d790a5f64c537485df0ca2a9d93334fa692cb5a ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实权限/设置一致性缺陷（C8：检查点「零工具」选择 `[]` 在上下文编辑器中被显示并回存为全工具组，静默重新开启联网等工具）**：
+  - 根因：检查点元数据 `selectedToolGroupsJson = "[]"` 在**执行期**明确表示零工具——`TaskCoordinator.checkpointToolNames` 对 `parseToolScope` 返回的 `ToolScope.Unrestricted`（即空数组 `[]`）显式映射为 `emptySet()`，源码注释写明「Unlike scheduled task payloads, an empty checkpoint selection means no tools」；`V86LongContextAndContextInstrumentedTest` 亦明确断言无先前 meta 的分支「must NOT write `[]` that zeroes tools」并因此使用 `[\"*\"]` 哨兵表示不受限。注意定时任务 `task.toolGroupsJson` 的 `[]` 是另一种有意契约（表示不受限），本轮未改动 `ScheduledTaskPayloadCodec.parseToolScope` 本身。
+  - 但 `ChatViewModel.loadContextEditorDefaults` 用 `(parseToolScope(...) as? ToolScope.Restricted)?.groupKeys` 读取，空数组 `[]` 返回的 `ToolScope.Unrestricted` 强转为 `null`，于是回退到 `ContextToolGroups.ALL`（3 个工具组全选，含 `network` 联网检索）。真实触发链：用户在上下文编辑器取消全部工具组并生成 → 写入 `"[]"`、执行确实零工具 → 下次再打开编辑器看到全部 3 组被勾选 → 不改动直接再生成可编辑上下文 → 把全部工具组重新写回检查点，把用户明确关闭的工具（含联网）静默重新开启。
+  - 修复：仅改 `loadContextEditorDefaults` 的 `priorGroups` 计算为三态分支：`Restricted -> ts.groupKeys`；`Unrestricted`（检查点 `[]`）-> `emptySet()`；`Invalid`（含 `"*"` 哨兵与损坏 JSON）-> `null` 保持原回退逻辑（`"*"` 哨兵仍回退全部工具组，`["planning"]` 等非空受限选择仍精确加载原组集合）。
+- **正式 TDD（纯测试仪器 RED，RED 前生产代码 0 改动、无需任何新钩子）**：
+  - 新仪器测试 `C8EmptyToolSelectionRedTest`（只对隔离包 `com.example.dalyoko.validation`、离线演示模式本地摘要 0 模型付费调用）共 3 项：M1 覆盖「`[]` 检查点加载编辑器应为 0 勾选，且不改动直接 `runEditableCompact` 回存的新检查点 JSON 数组长度仍为 0」；M2 正对照 `"*"` 哨兵仍加载全部 3 组；M3 正对照 `["network"]` 仍精确加载 `network` 一组。
+  - 正式 RED：M1 纯 `java.lang.AssertionError` 失败（实测栈头：`checkpoint selectedToolGroupsJson=[] means zero tools at execution; editor must load 0 checked groups, got [workspace_files, planning, network]`），M2/M3 通过，共运行 3 项、失败 1 项、通过 2 项、0 崩溃/超时，`productionCodeModifiedBeforeRed=true` 字段为 `false`（脚本断言 `git diff --quiet`）。
+  - 锁定测试文件 SHA-256 = `80af3c6a4618c5b4602a618a697b77696525c3869894f023c7a3f2495ee3a141`，3 个方法块 SHA-256 在 RED 与 GREEN 提交间逐字节不变（记录于 `cont-debug-c8-summary.json`）。
+- **诚实披露（正式有效 RED 之前的 2 次零测试执行准备失误）**：
+  - RED 首次启动时脚本在写完测试文件后、进入任何 Gradle 构建或仪器测试执行之前，因误写 subprocess.check_output(...).returncode（bytes 无该属性）抛 AttributeError 中止，0 构建、0 测试执行；修正为 subprocess.run(..., check=True) 后重新执行正式纯测试 RED，本行即最终采用的有效 RED。
+  - 第二次 RED 尝试在隔离测试 APK 编译阶段失败（compileDebugAndroidTestKotlin：测试源码 viewModelScope.cancel() 漏写 import kotlinx.coroutines.cancel 导致 Unresolved reference 'cancel'），0 测试执行（非产品失败、不计 RED），生产代码仍未改动。补齐该 import 后重新执行正式纯测试 RED；首次编译失败日志保留于 logs/cont-debug-c8/red-inst-build-compile-fail-1.log。
+- **GREEN 与回归实测**：锁定新类 **3/3 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试文件 SHA-256 与 RED 字节一致。既有设备回归：`com.example.dalyoko.harness.V86LongContextAndContextInstrumentedTest#d02_normalAndEditableCompactInheritToolScopeAttachmentsSummarySourcesAndUnrestrictedSafe` 1/1、`com.example.dalyoko.harness.PermissionAndCompactInstrumentedTest` 4/4、`com.example.dalyoko.ui.chat.V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，全部通过。分支全量 JVM **410 项（0 失败、0 错误、2 跳过，84 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
+
+<!-- CONT-DEBUG-DOCS:C8 -->
