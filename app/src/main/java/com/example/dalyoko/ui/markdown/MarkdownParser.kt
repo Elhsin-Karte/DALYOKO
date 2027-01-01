@@ -448,6 +448,8 @@ private object MarkdownInlineParser {
     ) : Token {
         var opened: Int = 0
         var closed: Int = 0
+        val openOps = ArrayList<Int>()
+        val closeOps = ArrayList<Int>()
     }
 
     private data class OpenStyle(val token: StyleToken, val capacity: Int)
@@ -771,21 +773,24 @@ private object MarkdownInlineParser {
         for (token in tokens) {
             if (token !is StyleToken) continue
             var closingLeft = if (token.canClose) token.length else 0
-            while (closingLeft > 0 && openStyles.isNotEmpty()) {
-                val opening = openStyles.last()
-                if (opening.token.marker != token.marker) break
+            var idx = openStyles.lastIndex
+            while (closingLeft > 0 && idx >= 0) {
+                val opening = openStyles[idx]
                 val available = opening.capacity - opening.token.opened
-                if (available == 0) {
-                    openStyles.removeAt(openStyles.lastIndex)
-                    continue
+                if (opening.token.marker == token.marker && available > 0) {
+                    val used = minOf(closingLeft, available)
+                    opening.token.opened += used
+                    opening.token.openOps += used
+                    token.closed += used
+                    token.closeOps += used
+                    closingLeft -= used
+                    if (opening.token.opened >= opening.capacity) {
+                        openStyles.subList(idx, openStyles.size).clear()
+                    } else if (idx + 1 < openStyles.size) {
+                        openStyles.subList(idx + 1, openStyles.size).clear()
+                    }
                 }
-                val used = minOf(closingLeft, available)
-                opening.token.opened += used
-                token.closed += used
-                closingLeft -= used
-                if (opening.token.opened == opening.capacity) {
-                    openStyles.removeAt(openStyles.lastIndex)
-                }
+                idx--
             }
 
             val openingCapacity = token.length - token.closed
@@ -831,7 +836,7 @@ private object MarkdownInlineParser {
                         }
                         if (token.opened > 0) strikeDepth++
                     } else {
-                        if (token.closed > 0) changeEmphasisStyle(token.closed, -1)
+                        for (w in token.closeOps) changeEmphasisStyle(w, -1)
                         val unmatched = token.length - token.opened - token.closed
                         if (unmatched > 0) {
                             result += MarkdownPlainText(
@@ -841,7 +846,7 @@ private object MarkdownInlineParser {
                                 strikethrough = strikeDepth > 0,
                             )
                         }
-                        if (token.opened > 0) changeEmphasisStyle(token.opened, 1)
+                        for (w in token.openOps) changeEmphasisStyle(w, 1)
                     }
                 }
             }
