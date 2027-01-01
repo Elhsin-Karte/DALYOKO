@@ -1,31 +1,27 @@
 # DALYOKO V8.6.2 发布验收与实测报告（离线 / 模拟器口径）
 
-- 产品版本：`8.6.2`（`versionCode = 80620`），Room 数据库版本：`11`（未升版、无破坏性迁移）。
-- 代码与独立文档提交：`ef754cb95faa3d2e66bc24ef7871880a03c2b95c`（`app/` 源码树 Git SHA：`49569a002682d029254fd75579ce5884d603e381`）。
+- 产品版本：`8.6.2`（`versionCode = 80620`），Room 数据库版本：`11`（相对基线 `5b4627dc79c12608220115dba92e29a5e7f9fe92` 实体/数据库文件、`app/schemas` 与 `app/build.gradle.kts` 零 diff，未升版、无破坏性迁移、零新增 Gradle 依赖）。
+- 本轮干净验证代码提交：`6dd0ec7d35af31ed7a92ff2c4a5eb8469b7e945a`（`app/` 源码树 Git SHA：`1225656c50164352addc337dedc55b69f1b5c06b`）。最终评阅冻结提交为纯文档提交（仅改 `README.md` 与本文件），其 `app/` 树与该干净验证代码提交完全一致；完整 40 位 `FINAL_SHA` 以 GitHub `main` 与课程 PDF 报告封面为准（避免在提交内部自引用 commit SHA）。
 - 本文件所有数字均来自磁盘真实测试 XML、`summary.json`、仪器测试原始日志或 `am start -W` 原始输出，未手填、未把评审参考目标当成实测结果。
-- 测试边界：全程未调用任何真实付费模型 API，未读取或使用用户 API Key；模型交互验证均使用离线假 `ModelProvider` 或 `127.0.0.1` 回环 HTTP 服务。所有清数据测试只对隔离包 `com.example.dalyoko.validation` 执行，正式包 `com.example.dalyoko` 未被安装、覆盖或 `pm clear`。
+- 测试边界：全程未调用任何真实付费模型 API，未读取或使用用户 API Key；模型交互验证均使用离线假 `ModelProvider` 或 `127.0.0.1` 回环 HTTP 服务。所有清数据测试只对隔离包 `com.example.dalyoko.validation` 执行，正式包 `com.example.dalyoko` 未被安装、覆盖或 `pm clear`（本地桌面原签名正式 Release APK 仅生成放桌面、不装机）。
 
 ## 1. 干净树构建（无构建缓存）
 
-- **干净树构建结果（`git archive` 导出代码提交 `ef754cb95faa3d2e66bc24ef7871880a03c2b95c` 到 `D:\tmp` 独立短路径目录，禁用构建缓存）**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过（完整覆盖评审要求的 `assembleDebug` + `testDebugUnitTest` + `lintDebug` 三项，另加 `assembleRelease`），Gradle 退出码 **0**，任务执行计数实测 `105 actionable tasks: 105 executed`（非缓存跳过）。Debug APK 生成=True，Release APK 生成=True（**未安装或导出任何正式包作为交付物**）。
-- **JVM 单元测试（干净树 XML 统计）**：共 **379** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 76 个）。
+- 在第七轮最终代码提交 `6dd0ec7d35af31ed7a92ff2c4a5eb8469b7e945a` 的 `git archive` 导出树上验证（不含 `.git`、`local.properties` 与任何本机 `app/build` 缓存，禁用构建缓存执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug`）。该提交的 `app/` 目录 Git tree SHA 为 **`1225656c50164352addc337dedc55b69f1b5c06b`**；后续纯文档冻结提交（只改 `README.md` 与 `docs/reports/RELEASE-8.6.2-verification.md`）的 `app/` 树与该干净验证代码提交完全一致（脚本断言）。临时干净目录已清理（`tempDirRemoved=True`），全程未安装任何正式包。
+- **干净树构建结果**：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 全部通过，Gradle 退出码 **0**，`--no-build-cache` 实测非缓存跳过；Debug APK 生成=True，Release APK 生成=True（未安装或导出任何正式包作为验证产物）。
+- **JVM 单元测试（干净树 XML 统计）**：共 **391** 项，失败 **0**、错误 **0**、跳过 **2**（测试套件 XML 文件 78 个；`clean-jvm-xml-862/` 副本在报告生成前由脚本逐 XML 解析核对合计一致）。
 - **Android Lint（干净树）**：**0 Error** / 33 Warning / 3 Hint。
-- **验证后清理与证据副本**：`D:\tmp` 临时干净目录已用扩展路径前缀安全删除；干净树 JUnit XML 与 Lint XML 副本已复制保存到本地验收证据目录（`clean-jvm-xml-862/`、`clean-lint-results-debug-862.xml`、`clean-archive-862-build.log`）。
+- **证据副本**：干净树 JUnit XML 与 Lint XML 副本保存在本地 gitignore 证据目录（`clean-jvm-xml-862/`、`clean-lint-results-debug-862.xml`、`clean-archive-862b-build.log`）。
 
 ## 2. 全量隔离仪器测试（每类 `pm clear` + 独立进程）
 
-- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **117 个测试类**，源码 `@Test` 声明注解总数 **527**（脚本按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **527**，最终通过类内 `OK` 计数合计 **526**。
-- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **116/117** 个测试类；首轮累计执行 527 项，通过 526 项。
-- **首轮未一次通过类与独立复跑（如实记录，绝不把复跑通过写成首轮全过）**：首轮有 **1** 个类未一次通过，在全部首轮结束后对每个未通过类再次 `pm clear` 并在全新独立进程中复跑 1 次；复跑通过 **0/1** 个，最终覆盖通过 **116/117** 个测试类。
-  - `R7WaveMRedTest`：首轮 ok=False（通过 9/10，进程崩溃标记=False）→ 复跑 ok=False（通过 9/10）
-- 声明夹具方法替代口径透明说明：严格整类口径最终覆盖 116/117 类（原始 summary.json 字段未改写）；R7WaveMRedTest 仅方法 n78b_nonDemoInterruptHighRiskReviewMatchesPrepareAndConfirmStopsOriginal 在首轮 9/10、复跑 9/10 均失败（夹具给非演示 OPENAI_COMPAT 服务商配置了 text/plain 文档附件，触发产品既有门禁（非演示且非 DeepSeek 服务商仅允许图片附件）拒绝；非 DeepSeek 非演示文档不可发属既定产品规则，不削弱生产门禁；该类 firstPassAllGreenOnFinalCode=false 与原始严格统计如实保留、锁定测试文件未改，该类其余 9 项全部通过）；同轮全量内对修正夹具后的等价验证类 R7WaveMReviewParityTest 另以全新 `pm clear` 独立进程运行实测 2/2 通过。按预先声明且经脚本逐项核验（目标类首轮与复跑均只失败该单一方法、无崩溃/超时/abort、替代验证类全过）的替代规则，有效覆盖为 117/117 类。
-- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.70 0.94 0.60 1/2447 3614）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
+- **覆盖范围**：从 `app/src/androidTest` 自动枚举全部含 `@Test` 的顶层测试类，共 **124 个测试类**，源码 `@Test` 声明注解总数 **547**（按源码字符偏移归属校验未归属注解数 = 0）；最终通过类覆盖的测试方法数 **547**，最终通过类内 `OK` 计数合计 **547**。
+- **首轮结果（每类前 `pm clear com.example.dalyoko.validation` 且断言 `Success` + 独立 `am instrument` 进程，模拟器使用软件渲染 `-gpu swiftshader_indirect`）**：首轮一次通过 **124/124** 个测试类；首轮累计执行 547 项，通过 **547** 项（跳过、失败/错误分别由原始 `am instrument` 日志与 summary.json 保留）。
+- **首轮未一次通过类与独立复跑（如实记录，绝不把复跑通过写成首轮全过）**：首轮有 **0** 个类未一次通过，全部 124 个测试类均在首轮一次通过，严格整类最终覆盖 **124/124** 类。
+全部测试类均在首轮一次通过，未触发复跑。
 
-### 首轮未通过类与复跑明细表
-
-| 测试类 FQCN | 首轮 ok | 首轮通过/执行 | 首轮进程崩溃标记 | 复跑 ok | 复跑通过/执行 |
-| --- | --- | --- | --- | --- | --- |
-| `com.example.dalyoko.ui.chat.R7WaveMRedTest` | False | 9/10 | False | False | 9/10 |
+- **夹具替代口径透明说明**：本轮 `DECLARED_FIXTURE_SUBSTITUTIONS = []`，**未声明也未使用任何夹具方法替代**；严格整类最终覆盖 124/124 类与有效覆盖 124/124 类完全相等（原始 `summary.json` 字段未改写）。`R7WaveMRedTest` 首轮实测 **10/10** 全过（T80 闭环，无替代依赖）。
+- **执行环境说明**：模拟器 Pixel_7_API_36（x86_64 API 36，2 GB RAM，4 vCPU，宿主 20 核）固定使用软件渲染 -gpu swiftshader_indirect -noaudio；已关闭动画与后台自动同步并等待负载收敛（开跑前 loadavg=0.00 0.20 0.40 2/2458 5634）；每类前 pm clear 隔离包并独立 am instrument 进程，且运行器带 SystemUI ANR 弹窗自动恢复、负载保护（loadavg1>30 等待）、Popen 文件重定向、超时 taskkill /F /T 与 INSTRUMENTATION_ABORTED 识别。
 
 ## 3. 第三轮代码审查 N1–N6 与迁移边界复测闭环
 
@@ -130,10 +126,75 @@
 
 - 未做真实付费模型 API 矩阵验证（需用户自行填入自己的 Key 并明确授权后验证）。
 - 未做 ARM64 多台低内存真机 / 国产 ROM / 平板矩阵、Wi-Fi 切移动网络运营商切换、锁屏 10 分钟后台保活、系统 OTA 升级与数小时连续内存曲线测试。
-- 试做与文件快照单文件保护上限为 4 MiB，超出上限的文件明确跳过/拒绝无保护采用（设计取舍，非缺陷隐瞒）。
+- 试做与文件快照单文件保护上限为 4 MiB，超出上限的文件明确跳过/拒绝无保护采用（设计取舍，非缺陷隐瞒）；第七轮 N101 另对单次试做分支结果快照持久化累计字节设 32 MiB 上限（超额记入跳过统计并保留差异元数据，实测见第 9 节 T76）。
 - GitHub Actions 未在云端运行（PAT 缺 `workflow` scope，工作流模板保存在 `ci/android-ci.yml`）；以上结果均来自本地真实构建与测试。
 
 ---
+
+## 9. 第七轮质量审查 N85–N105 与 T61–T82 修复与验证记录（本轮最新批次）
+
+- **范围与拍板**：全修 N85–N105 共 21 项，闭环 T61–T82；按拍板不做 T83–T86 组合扩展测试与审查第 11 节大型平台新功能。四项关键取舍：①README 七节精简并附 T20 当前行为表；②N100 保 Room v11 不加索引做代码层优化；③n78b 改负向测试并披露 SHA；④N103 检查点后新增附件在后续轮次保留至建立新检查点。
+- **三波 TDD 提交与两轮全量暴露问题修复**：Wave R9-S `decaf1b00bb46cae089ca542e53c3563c0e10918`（N85–N91、N102、n78b）、Wave R9-Q `fb06f577dd77c5b3aad863d6e5076e6f98097327`（N92–N94）、Wave R9-R `c788993f08755a6ebfe6d816818e0a2ea8a90cdc`（N95–N101、N103）、全量 #1 首轮暴露的钩子位置修复 `4bb760cbd8c6a8922292ee750f660ae465772626`、全量 #2 首轮暴露的打断自致 partial 叶推进 TDD 修复 Wave R9-I `6dd0ec7d35af31ed7a92ff2c4a5eb8469b7e945a`（最终干净验证代码提交）。
+- **正式 RED 与锁定测试 SHA-256（均已脚本复核当前磁盘原始字节一致）**：
+  - Wave S 正式 RED `r7-waveS-red-official`：`R7WaveSComposerDraftRedTest` 4/4、`R7WaveSQueueRedTest` 4/4 与改写后 `n78b` 1/1 共 **9/9 纯 AssertionError**（`assertionOnly=True`、0 崩溃 0 超时；RED 时生产代码仅加 2 个默认 `null` 暂停钩子，未改业务逻辑）；文件 SHA-256：`R7WaveSComposerDraftRedTest.kt` `f4f03f81888bcd4d11d73ed631899ea565e361cb63d64c4d6e63fec1769ba359`、`R7WaveSQueueRedTest.kt` `859e5ad432e45175fea225fe2eca536b327e493f3f6e00872babc2f4d0d5107a`。
+  - Wave Q 正式 RED `r7-waveQ-red-v2`：`R7WaveQTrialRedTest` **3/3 纯 AssertionError**，文件 SHA-256 `93c6d25a5f2009b892083594d8b1fda818b5a54f5ac88911a0733cb868626114`。
+  - Wave R9-I（打断自致叶推进竞态）正式 RED：`R9InterruptLeafSelfAdvanceRedTest` 2 项中目标方法 `t79i_interruptOwnRunPartialLeafAdvanceBeforeStopMustStillSend` 纯 AssertionError（1 失败 1 正对照通过，0 崩溃 0 超时，实测断言含 `localError=分支锚点已变化，请重新确认分支位置`），RED 时 `ChatViewModel` 仅加默认 `null` 钩子声明与调用点零业务改动；修复后 GREEN 与回归 **18/18 次运行全部通过**（新类 5 个独立进程全过、`SendSnapshotInstrumentedTest` 连续 3 次全 4/4），锁定测试文件 SHA-256 在 RED 与 GREEN 间字节不变：`9743f198d3126f25fa364637c02378d3751429e7865b6a236d98e72d935debb6`。
+  - Wave R：**14 个干净 RED 方法**（`R7Review7ProtocolSchemaRedJvmTest` 8/8 JVM AssertionError + 仪器 t72、t73a、t73b、t76、t78、t79）；RED 与 GREEN 间 **14 个目标方法块 SHA-256** 经脚本逐一断言一致（逐文件记录见 `LOGS/r7-waveR/verified-red-summary.json`，四个锁定测试文件整体 SHA-256 亦未变）。
+- **n78b 测试文件 SHA-256 变更专项披露（按拍板执行，绝不隐瞒）**：文件 `app/src/androidTest/java/com/example/dalyoko/ui/chat/R7WaveMRedTest.kt` 仅将方法 `n78b_nonDemoInterruptHighRiskReviewMatchesPrepareAndConfirmStopsOriginal` 改写为负向用例 `n78b_nonDemoInterruptUnsupportedDocRejectedBeforeStopAndKeepsDraft`（非 DeepSeek 非演示传文档在停止原任务前拒绝且草稿保留）。未加 `@Ignore`、未删测试类，脚本断言其余 9 个方法字节完全一致。工作区原始字节 SHA-256 由 `a2089288f9c435ff8c165ba59888d703adc6635ba10ed974a0437d269808f421` 变为 `4a2d29120b093d4122f37cf49291ed33f1ab872d3176061a9aae845d2dd3b9e0`（自 Wave S 正式 RED 至最终代码磁盘实测一致）。故 `r7-wave-summary.json` 的 `sha256ByteIdenticalChecks` 由 11 份调整为其余 10 份（均经脚本实测与各自 RED 原始字节哈希一致），本文件单列于 `authorizedTestShaChanges`。
+
+- **N100（T79/T59）实测指标**：采用 Room QueryCallback 精确统计：T79（200 文件/2000 操作）修复前逐路径 SELECT * 查询 200 次（RED 断言实测 expected:<0> but was:<200>），修复后 0 次逐路径 SELECT，全量拉取 1 次（fullRunOpsFetchCount=1）。T59（1000 文件/10000 操作）端到端回滚耗时实测约 7705 ms（基线约 7926 ms，端到端受磁盘写入与逐文件事务哈希校验 I/O 支配，SQL 查询优化主要体现在消除 O(F·M) 扫描查询次数；Room 2.8.4 TableInfo 对索引集合做相等校验，为守住 Room v11 不加物理索引）
+- **测试规模与预期逐项差异披露（如实，不把审查建议值写成实测值）**：T71 实测连续 **30** 次短消息发送后 `uncommittedSends` 为空（审查建议 1000 次，此处为 30 次）；T79 方法实测 **200 文件/2000 操作**（逐路径 SELECT 200→0），审查建议的 **1000 文件/10000 操作**由同轮全量中的 T59 类 `R7WaveOT59RollbackBenchmarkTest` 实测覆盖；T72 断言错误提示非空且不含「原草稿已单独保存」（恢复入口为既有功能，未单独加恢复按钮断言）。
+- **非 RED、夹具修正与中间回归诚实披露**：
+  - Wave S：正式 RED 前一次 Kotlin 测试编译失败（3 处 import/作用域，0 测试执行，未计 RED）；首次 GREEN 构建前 `FakeDraftDao` 因新抽象 DAO 方法编译失败（0 执行），改为 `V6Daos` 的 `@Transaction` 接口默认方法 `deleteIfRowMatches` 解决（未改 `FakeDraftDao` 或既有测试）；首次执行 GREEN（`r7-waveS-green1`）两个新类 4/4 过但 `R7WaveMRedTest` 8/10（t40/t41 因 demo 模式也弹附件打断复核未命中），改为 `reasons = if (demo) emptyList() else ...` 后 `r7-waveS-green2` 全过——Wave S 整体 `firstPassAllGreenOnFinalCodeForWholeWaveSuite=false` 如实保留。
+  - Wave Q：T69 初版夹具基线 `doc.bin` 与 V1 字节相同导致 0 差异快照、在前置断言抛 `FileNotFoundException`（不计 RED）；仅将基线改为不同 V0 字节并加 `assertTrue` 守护，脚本断言 T68/T70 方法体字节未变，从头重跑 RED v2 得 3/3 纯断言 RED。
+  - Wave R：仪器 RED 前一次测试编译失败（`SettingsStore` 包名等 3 处笔误，0 执行不计 RED）；T76 首次触发真实 `OutOfMemoryError`（非 AssertionError 未计入纯断言 RED），改为 40 MiB 负载并以 `runCatching` 捕获 OOM 转为 JUnit `AssertionError` 后单跑取得干净 AssertionError RED；T71 与 `R7Review7SchemaPositiveJvmTest` 4 项为明确非 RED 后置正对照；设备回归批次 1 因脚本写错 `R7WaveSComposerDraftRedTest` 包名（`harness` 误写为正确包 `ui.chat` 之外的错误包名）出现 0.03s `ClassNotFound`（0 测试执行，非产品失败），批次 2 用正确包名 `ui.chat` 重跑 4/4 通过。
+- **第二次干净全量（`4bb760cbd8c6a8922292ee750f660ae465772626`）虽复跑后严格 123/123 仍未直接冻结的原因**：第二次全量严格整类最终覆盖 `123/124` 类（零替代），但首轮一次通过 `122/124` 类，唯一首轮未过类 `SendSnapshotInstrumentedTest` 首轮 `3/4`、复跑 `4/4` 通过，报错 `localError=分支锚点已变化，请重新确认分支位置`。源码与历史对比证实：这是 Wave S 为做停前预检把 `planTurn`/`createFromPlan` 移到停止原任务前引入的回归——原任务停止写入 partial 助手消息推进 `currentLeafId`，pre-stop 快照 `expectedLeaf` 停留在旧叶，自致叶变化被 `validate` 误判为外部切分支而拒绝打断。因复跑通过只掩盖竞态而未消除缺陷，选择不拿复跑通过强行冻结，按 TDD（Wave R9-I）修复后第三次从头做干净无缓存全量（即上方 5.3/5.4 数字）。
+- **干净全量首次尝试未达标与根因闭环（绝不拿未过全量强行冻结）**：第一次干净全量针对代码提交 `c788993f08755a6ebfe6d816818e0a2ea8a90cdc`：干净构建通过（JVM 391 tests, 0 failures, 0 errors, 2 skipped，Lint 0 Error / 33 Warning），隔离仪器首轮 **117/123** 类一次通过（首轮方法 537/545 通过），复跑后严格整类覆盖 **118/123**，流水线 `stage=incomplete_or_failed`。5 个停止/插话收尾类（`AgentClosedLoopInstrumentedTest`、`TaskCoordinatorTest`、`V832StopAndBenchmarkInstrumentedTest`、`V87WaveBExecRedTest`、`V87WaveGExistingApiRedTest`）在首轮与独立复跑中**同一方法 100% 确定性失败**；另 `R7EnqueueBranchRaceRedTest` 首轮 1/2（测试两次 `readSnap` 之间自动 drainer 已把 B 从插入态变为 `ADMITTED` 的观测竞态，复跑 2/2 过）。根因经进程内文件探针与 ART native 栈实证：`catch (CancellationException)` 重抛后 `finally` 未执行、线程残留 pending `JobCancellationException` 直至 `execute` 方法末尾执行解释器 `ResolveMethodType` 触发 `AssertNoPendingException`；起因是 Wave S 的挂起测试钩子 `afterAdmitForExecutionBeforeCommitHookForTest?.invoke()` 置于超大 `execute` 协程 `try` 内，使内联 `finally` 多份巨型展开（DEX code units 73,132 对去掉后 65,476）触发本机 ART 解释器对该状态机异常处理路径的缺陷。修复保持全部测试文件字节不变（T64/T72 锁定测试 SHA 未改），把该钩子调用移至 `SendSnapshotManager.admitForExecution` 末尾（同为准入后、`commit` 与 `saved=true` 前、快照仍 `ADMITTED`，异常同样回到 `execute` 的 `catch(Exception)`），先从 `execute` 去掉该挂起调用。修复提交 `6dd0ec7d35af31ed7a92ff2c4a5eb8469b7e945a` 上定向 13 类（含上述失败类与全部第七轮新锁定类）独立进程首轮 **13/13 全过**（日志目录 `r7-stopfix-targeted1`），随后对本代码提交 `6dd0ec7d35af31ed7a92ff2c4a5eb8469b7e945a` 从头重新执行干净无缓存构建与全新目录全量仪器测试（目录 `full-instrumented-r7-r9-final3`，即 5.3/5.4 结果）。
+
+### 9.1 N85–N105 与 T61–T82 逐项对照表
+
+| N / T 编号 | 审查问题 | 修复要点 | 实测验证与结论 |
+| --- | --- | --- | --- |
+| N85 / T61 | 保留草稿附件被成功发送后清理误删 | 只复制不删源草稿文件 + 引用安全清理 | R7WaveSComposerDraftRedTest#t61（RED→GREEN） |
+| N86 / T62 | 打断确认后重读环境偏离复核 | 确认核对预算/环境并冻结 plan/sid、expectedRunId 校验 | R7WaveSComposerDraftRedTest#t62（RED→GREEN） |
+| N87 / T63 + n78b | 不支持附件先停原任务再拒绝 | 停原任务前非演示非 DeepSeek 非图片附件与预算/大小预检 | t63 + 负向 n78b（RED→GREEN） |
+| N88 / T64 | 队列准入后提交前取消竞态 | commit 事务内原子 claimQueuedSnapshotForCommit 与 CANCELLED 检查 | R7WaveSQueueRedTest#t64（0 消息/0 run/0 请求） |
+| N89 / T65 | 等长附件连续修改第二次绕过确认 | before/afterFingerprint 纳入差异签名 | R7WaveSQueueRedTest#t65（RED→GREEN） |
+| N90 / T66 | 有 previousRunId 手动发送分支历史无提示 | expectedBranchLeafForSnapshot + 原分支/当前分支显式按钮 | R7WaveSQueueRedTest#t66（RED→GREEN） |
+| N91 / T67 | 恢复误删同键新草稿 | 锁内回读比对 + deleteIfRowMatches 条件删除 | R7WaveSComposerDraftRedTest#t67（RED→GREEN） |
+| N92 / T68 | 内部环境文件覆盖用户 .trial-env.json | 内部路径改 .dalyoko-internal/environment.json | R7WaveQTrialRedTest#t68（RED→GREEN） |
+| N93 / T69 | 旧目录损坏仍报恢复成功 | 暂存复制+哈希核验通过后才切换正式目录，失败留日志现场 | R7WaveQTrialRedTest#t69（RED→GREEN） |
+| N94 / T70 | 环境配置损坏被当旧版重绑 | Valid/LegacyMissing/Corrupted 三态，损坏直接失败 | R7WaveQTrialRedTest#t70（RED→GREEN） |
+| N95 / T71 | 成功提交滞留 uncommittedSends | st.saved 时移除并清理无引用草稿文件（Wave S 已提前实现） | t71（后置非 RED 正对照，实测 30 次后 size=0） |
+| N96 / T72 | 草稿保存失败仍提示已保存 | 返回 key 后回读核验，失败不称已单独保存 | R7WaveRHarnessResourceRedTest#t72（RED→GREEN） |
+| N97 / T73 | 工具消息与错误元数据分离写入/未校验读取 | 同事务写入 + 读取校验 v/runId/toolCallId/role | R7WaveRMetaAtomicRedTest#t73a、#t73b（RED→GREEN） |
+| N98 / T74 | 唯一未完成槽位收不到匿名续片 | unfinishedCount==1 非 { 开头续片归入唯一未完成槽位 | R7Review7ProtocolSchemaRedJvmTest#t74（RED→GREEN） |
+| N99 / T75 | Schema null/嵌套/Unicode/大数边界不全 | fail-closed、required 存在性、type null、码点长度、BigDecimal、additionalProperties 子 schema | JVM t75_01/03/04/05/06/07/08 共 7 个 RED 方法全过 + 4 项非 RED 正对照 |
+| N100 / T79 | 回滚逐路径 SELECT 扫描多 | 保 Room v11 一次拉取+内存分组+PRAGMA data_version 重读 | T79（200 文件）SELECT 200→0；1000 文件/10000 操作由 T59 类覆盖 |
+| N101 / T76 | 试做结果快照无累计字节上限 | 32 MiB 累计上限，超额记跳过元数据 | t76（OOM 转断言后干净 AssertionError RED→GREEN） |
+| N102 / T77 | 手动差异确认跨会话共享 | StateFlow 按会话过滤 + expectedConversationId/expectedReviewId 校验 | R7WaveSQueueRedTest#t77（Wave S 随 RED→GREEN） |
+| N103 / T78 | 检查点后新增附件后续轮次消失 | 按拍板保留检查点后新增附件至建立新检查点 | R7WaveRTrialAndRollbackRedTest#t78（RED→GREEN） |
+| N104 / T80 | 已知失败 n78b 参与全量 | 授权改负向测试并披露新旧 SHA，停用夹具替代 | R7WaveMRedTest 首轮 10/10 全过 |
+| N105 / T81 | README 与代码/T20 说明不一致 | 七节精简、历史迁入 CHANGELOG、4.6 当前表、known-issues.md | 第 1 节干净构建 JVM 391 项 0 失败、Lint 0 Error |
+| T82 | 当前 SHA 全部 Android 测试口径 | 隔离包每类 pm clear + 独立进程，首轮/复跑分开 | 第 2 节 124 类全量结果 |
+
+### 9.2 本轮新增锁定测试文件 SHA-256 清单（生成脚本实测与记录一致）
+
+- `app/src/androidTest/java/com/example/dalyoko/ui/chat/R7WaveSComposerDraftRedTest.kt`：`f4f03f81888bcd4d11d73ed631899ea565e361cb63d64c4d6e63fec1769ba359`
+- `app/src/androidTest/java/com/example/dalyoko/harness/R7WaveSQueueRedTest.kt`：`859e5ad432e45175fea225fe2eca536b327e493f3f6e00872babc2f4d0d5107a`
+- `app/src/androidTest/java/com/example/dalyoko/harness/trial/R7WaveQTrialRedTest.kt`：`93c6d25a5f2009b892083594d8b1fda818b5a54f5ac88911a0733cb868626114`
+- `app/src/androidTest/java/com/example/dalyoko/harness/R7WaveRHarnessResourceRedTest.kt`：`e2a3549c44dbb1a53f9d755e9d1db8dc1dd77ce3ddcea4c0805890345bd94642`
+- `app/src/androidTest/java/com/example/dalyoko/harness/R7WaveRMetaAtomicRedTest.kt`：`cdc7ce4a57714f0ee9a3c862469650025a8298d81666b9d72c5fb08e56cc0fc9`
+- `app/src/androidTest/java/com/example/dalyoko/harness/R7WaveRTrialAndRollbackRedTest.kt`：`8b4505b737186761634ba971a0717dc9eda4c4420d9ba1731d1a2e6c40f305b8`
+- `app/src/test/java/com/example/dalyoko/harness/R7Review7ProtocolSchemaRedJvmTest.kt`：`6f7fbe31b5c8a0def89ca3eabae2720b7570623bfc4f2b6a597d50e0d39bdef3`
+- `app/src/androidTest/java/com/example/dalyoko/ui/chat/R9InterruptLeafSelfAdvanceRedTest.kt`：`9743f198d3126f25fa364637c02378d3751429e7865b6a236d98e72d935debb6`
+
+### 9.3 T59 千文件万操作基准与 N70 复杂度查询计划补充
+
+- 第六轮 T59 基线与修复后记录（历史批次）：基线 `8022.51 ms`、GREEN `7926.50 ms`（全量拉取 1 次，查询计划 `4 0 0 SEARCH file_operations USING INDEX index_file_operations_runId (runId=?)`）；第七轮 Wave R 复测记录见上方 N100 指标段（端到端受磁盘写入与逐文件哈希校验 I/O 支配，N100 消除的是逐路径 SQL `SELECT` 扫描次数，最坏磁盘工作量仍受 I/O 约束，不虚报严格加速倍数）。
+
+---
+> **历史附录说明**：以下 `## 附：` 各节为更早批次修复与当时全量数字的历史存档，其中列出的当时提交 SHA、类数、方法数、`n78b` 9/10 与夹具替代口径均为对应历史批次事实，不替代本文件第 1、2、9 节本轮最终代码提交的真实实测结果。
 
 ## 附：8.6.2 阶段 B 全库遍历修复历史摘要（Wave 1 / Wave 2，已包含在当前代码提交中）
 
@@ -405,8 +466,8 @@
   - 定向回归与全量 JVM：JVM 回归批 5 类 37 项全过（含 `-Xmx64m`/`-Xmx96m` 子进程 Zip 炸弹内存上限测试）；设备回归第一批 10 类 51 项、第二批含密钥/诊断类 6 类全部首轮通过；最终代码全量 JVM **76 套件 379 项 0 失败 0 错误**。另写明确标注为非 RED 的后置补充验证测试 `R8LowSanitizerPostSeamJvmTest` 与 `R8LowPostSeamInstrumentedTest` 覆盖脱敏细项与导出目录占用失败分支。
   - 中间回归缺陷与闭环（如实披露）：第一轮 GREEN 中间回归 r8-jvm-reg1 捕获我初版 readZipEntryLimited 改用 ByteArrayOutputStream 倍增扩容在 -Xmx96m 模板 Zip 炸弹子 JVM 中超限检查前膨胀到 64MB 导致 OOM（AgW1DocAndSanitizerRedJvmTest 1 项失败）；立即改为 64KB 定页直读累积（每页严格按 maxBytes 剩余额度封顶）+ 达上限 1 字节探测即抛 IllegalArgumentException（累积峰值严格 ≤ maxBytes、炸弹路径零二次结果拷贝），随后 JVM 5 类与设备批从头重跑全部首轮全过（r8-jvm-reg2 5 类 38 项、r8-inst-green1 10 类 51 项、r8-inst-reg2 6 类全部通过）。本项中间回归缺陷与闭环如实披露，未计入 RED。
   - 过程准备与夹具修正记录：RED 前准备补丁仅在 TerminalTool 加默认关闭的外部 kill 工厂/活性判断参数与两个 AtomicInteger 计数器、在 ApiKeyStore 加默认 null 的 prefs/keyForLoad 测试接缝（生产默认路径与基线行为一致）。纯编译未计入 RED 的迭代：JVM 测试 cdataXml 字符串拼接 .toByteArray 优先级括号漏加（1 次）；spill 测试夹具构造非法工具名 '../evil
-ame' 被 ToolSpec 既有正则拒绝抛 IllegalArgumentException（夹具在进 SUT 前失败，修正为合法工具名后重跑正式 RED）；spill 断言预期数笔误 4 写成 5（锁 SHA 前修正后重跑正式锁定 RED r8-jvm-red-locked）；后置非 RED 测试 R8LowPostSeamInstrumentedTest 字段名 message 改为 reason（纯编译失败，属后置测试非 RED）。另有两项纯行为清理无独立 RED：DeepSeekApi 冗余 .also 去除（由 R7WaveNProtocolRedJvmTest 与全量 JVM 覆盖）与 mkdirs 结果检查（导出临时目录失败分支由后置测试 R8LowPostSeamInstrumentedTest 覆盖、迁移路径由迁移回归类覆盖）。报告模板中 Myer→Myers、超時→超时的两处错字已在报告生成脚本 build_report_final.py 直接修正，README 原文已是 Myers 无该错字。
-  - LOW 1–8 逐项处理与验证：L1：AgentHook.truncatesToolOutput 默认 false，ToolOutputSpillHook 覆写 true；AgentEngine 仅在真实截断/溢出钩子替换时标 toolTruncated=true；同时消除 doomHaltReason!!（局部不可变 haltReason 智能转换）；L2：ToolOutputSpillHook 文件名加入 call.id SHA-256 前 4 字节 hex + 实例随机 6 hex + 自增序号，safeToken 过滤 spec.name 与 call.id；L3：ApiKeyStore.load 改 catch (e: Exception)，保留 InterruptedException 中断恢复与 KeyLoadFailureKind 分类，Error 不再吞掉；L4：DiagnosticSanitizer 支持 C:/ 与 C:\ 单层路径、行尾未闭合引号 Authorization/x-api-key 脱敏、单引号保持单引号占位且 URL 不被误切；L5：ChatQueueDrainer.computeManualEnvironmentDiffs 对 sha256Hex 返回 null（读取异常）显示“读取失败，无法核对内容”而非“内容已修改”，仍 fail-closed；L6：DeepSeekApi 删除 slotKeyByIndex/slotKeyById getOrPut 后冗余 .also 回写；L7：build_report_final.py 模板两处 Myer/超時改为 Myers/超时（冻结后重新生成 PDF/DOCX/MD 生效）；L8：ChatBackupExportService 导出临时目录 mkdir 结果检查返回 ok=false；FullMigrationEngine 4 处目录创建结果检查。
+ame' 被 ToolSpec 既有正则拒绝抛 IllegalArgumentException（夹具在进 SUT 前失败，修正为合法工具名后重跑正式 RED）；spill 断言预期数笔误 4 写成 5（锁 SHA 前修正后重跑正式锁定 RED r8-jvm-red-locked）；后置非 RED 测试 R8LowPostSeamInstrumentedTest 字段名 message 改为 reason（纯编译失败，属后置测试非 RED）。另有两项纯行为清理无独立 RED：DeepSeekApi 冗余 .also 去除（由 R7WaveNProtocolRedJvmTest 与全量 JVM 覆盖）与 mkdirs 结果检查（导出临时目录失败分支由后置测试 R8LowPostSeamInstrumentedTest 覆盖、迁移路径由迁移回归类覆盖）。报告模板中 Myer→Myers、超时→超时的两处错字已在报告生成脚本 build_report_final.py 直接修正，README 原文已是 Myers 无该错字。
+  - LOW 1–8 逐项处理与验证：L1：AgentHook.truncatesToolOutput 默认 false，ToolOutputSpillHook 覆写 true；AgentEngine 仅在真实截断/溢出钩子替换时标 toolTruncated=true；同时消除 doomHaltReason!!（局部不可变 haltReason 智能转换）；L2：ToolOutputSpillHook 文件名加入 call.id SHA-256 前 4 字节 hex + 实例随机 6 hex + 自增序号，safeToken 过滤 spec.name 与 call.id；L3：ApiKeyStore.load 改 catch (e: Exception)，保留 InterruptedException 中断恢复与 KeyLoadFailureKind 分类，Error 不再吞掉；L4：DiagnosticSanitizer 支持 C:/ 与 C:\ 单层路径、行尾未闭合引号 Authorization/x-api-key 脱敏、单引号保持单引号占位且 URL 不被误切；L5：ChatQueueDrainer.computeManualEnvironmentDiffs 对 sha256Hex 返回 null（读取异常）显示“读取失败，无法核对内容”而非“内容已修改”，仍 fail-closed；L6：DeepSeekApi 删除 slotKeyByIndex/slotKeyById getOrPut 后冗余 .also 回写；L7：build_report_final.py 模板两处 Myer/超时改为 Myers/超时（冻结后重新生成 PDF/DOCX/MD 生效）；L8：ChatBackupExportService 导出临时目录 mkdir 结果检查返回 ok=false；FullMigrationEngine 4 处目录创建结果检查。
 - **本轮最终代码干净全量结果**：干净验证代码提交 `ef754cb95faa3d2e66bc24ef7871880a03c2b95c`（`app/` Git tree `49569a002682d029254fd75579ce5884d603e381`，与最终 README 冻结提交 `app/` 树逐字节一致，冻结提交仅改 `README.md` 与 `docs/reports/RELEASE-8.6.2-verification.md`）；`git archive` 独立短路径目录 `--no-build-cache` 构建（`testDebugUnitTest` + `assembleDebug` + `assembleRelease` + `lintDebug`）Gradle 退出码 `0`、JVM 共 `379` 项 0 失败 0 错误、Lint `0 Error / 33 Warning`；隔离包全量仪器测试：本轮 117 个测试类首轮一次通过 **116/117** 类（首轮执行 527 项、通过 526 项），首轮未一次通过类 1 个经独立 `pm clear` 复跑通过 0 个，最终覆盖 116/117 类（首轮与复跑严格分开记录，未把复跑写成首轮全过）。声明夹具方法替代口径透明说明：严格整类口径最终覆盖 116/117 类（原始 summary.json 字段未改写）；R7WaveMRedTest 仅方法 n78b_nonDemoInterruptHighRiskReviewMatchesPrepareAndConfirmStopsOriginal 在首轮 9/10、复跑 9/10 均失败（夹具给非演示 OPENAI_COMPAT 服务商配置了 text/plain 文档附件，触发产品既有门禁（非演示且非 DeepSeek 服务商仅允许图片附件）拒绝；非 DeepSeek 非演示文档不可发属既定产品规则，不削弱生产门禁；该类 firstPassAllGreenOnFinalCode=false 与原始严格统计如实保留、锁定测试文件未改，该类其余 9 项全部通过）；同轮全量内对修正夹具后的等价验证类 R7WaveMReviewParityTest 另以全新 `pm clear` 独立进程运行实测 2/2 通过。按预先声明且经脚本逐项核验（目标类首轮与复跑均只失败该单一方法、无崩溃/超时/abort、替代验证类全过）的替代规则，有效覆盖为 117/117 类。
 
 **T31–T60 测试清单覆盖对照表（脚本已逐行断言所引测试方法在源码中真实存在）**：
@@ -462,7 +523,7 @@ ame' 被 ToolSpec 既有正则拒绝抛 IllegalArgumentException（夹具在进 
 | R8-BUG-2 | ReDoS 预检与字符类解析 | 删除重复 if；classFirst 深度/前导 ] 状态栈；scanGroupInnerFlags 跳过转义与字符类；公共前缀交集法识别 (a|a)/(a|aa) 且不误伤 (ab|cd)/(ab|ac) 与转义量词 | R8HardeningJvmRedTest#r8Bug2*（2 项 RED→GREEN） |
 | R8-BUG-3 | Docx DTD 预扫描与解压内存 | 按 BOM/首字节识别 UTF-32LE/BE、UTF-16LE/BE、UTF-8 码元直读扫描（零 String 拷贝），跳过 CDATA 与注释；readZipEntryLimited 定页直读严格按 maxBytes 封顶+1 字节探测 | R8HardeningJvmRedTest#r8Bug3* + AgW1DocAndSanitizerRedJvmTest |
 | R8-BUG-4 | Trial 目录删除 | Files.isSymbolicLink 先判软链只删链接不跟随目标；ownerOnly=true 目录先授权再 O(N) file.delete() | R8DeviceHardeningRedTest#r8Bug4* + AgW4DeviceRedTest + V7Acceptance |
-| LOW-1..8 | 低优先级打磨与错字 | toolTruncated 由 truncatesToolOutput 钩子标记；spill 文件名哈希+实例标签+序号；ApiKeyStore catch(Exception)；脱敏路径/未闭合引号/单引号；哈希读取失败文案；去冗余 also；mkdir 结果检查；报告 Myer→Myers、超時→超时 | 锁定 RED + R8LowSanitizerPostSeamJvmTest / R8LowPostSeamInstrumentedTest（后置非 RED） |
+| LOW-1..8 | 低优先级打磨与错字 | toolTruncated 由 truncatesToolOutput 钩子标记；spill 文件名哈希+实例标签+序号；ApiKeyStore catch(Exception)；脱敏路径/未闭合引号/单引号；哈希读取失败文案；去冗余 also；mkdir 结果检查；报告 Myer→Myers、超时→超时 | 锁定 RED + R8LowSanitizerPostSeamJvmTest / R8LowPostSeamInstrumentedTest（后置非 RED） |
 
 **EXT 分支同步与 EXT-BUG-1/2 闭环（独立分支 `feature/skill-marketplace`，不并入课程评阅 `main`）**：
 
