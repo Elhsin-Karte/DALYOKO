@@ -62,7 +62,7 @@ object SlashCommandCatalog {
         val trimmed = input.trim()
         if (!trimmed.startsWith("/")) return null
         val rest = trimmed.removePrefix("/")
-        val rawName = rest.substringBefore(' ').substringBefore('\n')
+        val rawName = rest.takeWhile { !it.isWhitespace() }
         val name = rawName.lowercase()
         if (name.isBlank()) return null
         val builtIn = all.firstOrNull { it.name == name }
