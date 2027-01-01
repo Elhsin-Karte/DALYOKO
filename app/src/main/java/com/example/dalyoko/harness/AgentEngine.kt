@@ -282,6 +282,7 @@ class AgentEngine(
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
+                        if (error is com.example.dalyoko.data.budget.BudgetExceededException) throw error
                         val detail = error.message ?: "未知错误"
                         val errMs = (System.currentTimeMillis() - toolStartMs).coerceAtLeast(0L)
                         val loopReason = doomLoop.recordFailure("EXECUTION_FAILED:${tool.spec.name}\n${canonicalToolArgumentsSignature(call.argumentsJson)}", detail, ToolFailureKind.EXECUTION_FAILED)
@@ -321,6 +322,22 @@ class AgentEngine(
             steps += AgentStep(AgentStepKind.ERROR, "达到最大模型调用次数", maxSteps.toString())
             val leftoverAtMax = steerInbox?.drain().orEmpty()
             return finish(AgentResult(null, steps, AgentStopReason.MAX_STEPS, leftoverSteers = leftoverAtMax))
+        } catch (be: com.example.dalyoko.data.budget.BudgetExceededException) {
+            // Budget exhaustion must stop the loop (same as model-call budget abort) while keeping tool_calls paired.
+            withContext(NonCancellable) {
+                for (id in unanswered.toList()) {
+                    val pending = AgentMessage(
+                        role = AgentRole.TOOL,
+                        content = CANCELLED_TOOL_RESULT,
+                        toolCallId = id,
+                        toolIsError = true,
+                    )
+                    unanswered.remove(id)
+                    messages += pending
+                    runCatching { onMessage(pending) }
+                }
+            }
+            throw be
         } catch (cancel: CancellationException) {
             // Keep tool_calls and role=tool strictly paired even when the turn is aborted mid-batch.
             withContext(NonCancellable) {
