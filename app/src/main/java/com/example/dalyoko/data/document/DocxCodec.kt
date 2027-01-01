@@ -271,8 +271,7 @@ object DocxCodec {
             if (!map.containsKey("word/document.xml")) {
                 throw IllegalArgumentException("原文件不是有效的 Word（.docx）模板")
             }
-            val tplDoc = String(map.getValue("word/document.xml"), Charsets.UTF_8)
-            extractSectPr(tplDoc)?.let { sectPr = it }
+            extractSectPr(map.getValue("word/document.xml"))?.let { sectPr = it }
             map
         }
 
@@ -468,9 +467,39 @@ object DocxCodec {
         return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>DALЁKO 文档</dc:title><dc:creator>DALЁKO</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">$nowIso</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">$nowIso</dcterms:modified></cp:coreProperties>"""
     }
 
-    private fun extractSectPr(xml: String): String? {
-        val paired = Regex("<w:sectPr\\b[^>]*>[\\s\\S]*?</w:sectPr>").find(xml)?.value
-        return paired ?: Regex("<w:sectPr\\b[^>]*/>").find(xml)?.value
+    private fun extractSectPr(xmlBytes: ByteArray): String? {
+        val doc = parseXml(xmlBytes)
+        val body = findFirstByLocal(doc.documentElement, "body")
+        val directBodySectPrs = mutableListOf<Element>()
+        if (body != null) {
+            forEachChildElement(body) { el ->
+                if (localName(el) == "sectPr") directBodySectPrs.add(el)
+            }
+        }
+        val chosen: Element = directBodySectPrs.lastOrNull() ?: run {
+            val all = doc.getElementsByTagName("*")
+            var last: Element? = null
+            for (i in 0 until all.length) {
+                val el = all.item(i) as? Element ?: continue
+                if (localName(el) == "sectPr") last = el
+            }
+            last
+        } ?: return null
+        val tf = javax.xml.transform.TransformerFactory.newInstance()
+        runCatching { tf.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+        val transformer = try {
+            tf.newTransformer()
+        } catch (e: Exception) {
+            throw IllegalArgumentException("无法初始化 XML 转换器以提取模板 sectPr", e)
+        }
+        transformer.setOutputProperty(javax.xml.transform.OutputKeys.OMIT_XML_DECLARATION, "yes")
+        val sw = java.io.StringWriter()
+        try {
+            transformer.transform(javax.xml.transform.dom.DOMSource(chosen), javax.xml.transform.stream.StreamResult(sw))
+        } catch (e: Exception) {
+            throw IllegalArgumentException("无法序列化模板 sectPr：${e.message?.take(60) ?: "格式错误"}", e)
+        }
+        return sw.toString()
     }
 
     private const val MAX_ZIP_ENTRIES = 10_000
