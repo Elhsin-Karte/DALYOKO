@@ -507,3 +507,22 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C29 -->
+
+---
+
+## 30. 追加第三十轮 C30 更新（本节为最新分支代码提交与测试结果）
+
+- **C30 修复提交（分支代码 tip）**：`e0a0dca663396b8aa261f7d07af21d31a5996b7d`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/e0a0dca663396b8aa261f7d07af21d31a5996b7d ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 DOCX 导入表格边界与代码内容破坏缺陷（C30：表格后普通段落被吞成表格行/相邻两表合并、代码 run 反引号被篡改成单引号、`cleanInline` 误删代码跨度内四星号并压缩代码空格）**：
+  - 影响面：文档工坊导入 `.docx` 的 `DocxCodec.readToMarkdown`（`DocumentStudioScreen.loadPdfSource` 等打开 Word 文档转 Markdown 供编辑、预览与再次导出 DOCX/PDF）。导入后正文段落被并入表格或代码命令被改写会直接改变文档语义并在再导出时固化错误。
+  - 根因①（`p` 与 `tbl` 一律单换行拼接）：`readToMarkdown` 对 body 子元素 `out.joinToString("\n")`，表格最后一行与紧跟的普通 `<w:p>` 段落之间没有空行。App 自身 `MarkdownParser.parseTable` 会把非空且非块起始的行继续收进表格 → 「表格之后的独立段落」变成第一张表的最后一行数据（首列放段落文字、其余列补空），`MarkdownParagraph` 中消失；两个无间隔 `<w:tbl>` 也并成一张表（RED M1 实测 `paragraphs=[表前说明]`，段落文字落入表格 rows）。
+  - 根因②（代码 run 反引号篡改成单引号）：`runToMarkdown` 对等宽代码 run 执行 `` "`" + text.replace("`", "'") + "`" ``，把代码内真实反引号静默改成英文单引号（RED M2 实测 ``val s = `x` + 1`` 变成 `` `val s = 'x' + 1` ``）。
+  - 根因③（`cleanInline` 对成品 Markdown 整串无差别替换）：`s.replace("****", "").replace("** **", " ").replace(Regex("[ \\t]{3,}"), "  ")` 本为合并相邻加粗 run 边界，却在已拼好 `` `...` `` 的整串上执行，把行内代码跨度内的字面 `****` 删空、代码对齐 3 空格压成 2 空格（RED M3 实测 `` `a****b   c` `` 变 `` `ab  c` ``）。
+  - 修复（只改 `DocxCodec.kt` 三处导入内部实现；`markdownToDocx`/`appendInlines`、`parseXml`、`numbering` 零改动）：①`readToMarkdown` 用 `tableFlags` 标记非空表格块（空 `tbl` 跳过），相邻任一侧为表格块时用 `\n\n` 空行分隔，两侧均为普通 `<w:p>` 时保持单个 `\n`（严格保持 C24 锁定测试 `out.split(lf)` 连续段落/列表无空行契约）；②新增 `wrapCodeSpan(text)`：按文本内最长连续反引号串长度 `maxRun` 取 `maxRun + 1` 个反引号作定界串原样包裹，原文零删改，与 `MarkdownParser.matchBackticks` 等长配对取原始子串规则一致（无内部反引号时仍为单反引号 `` `text` ``）；③`cleanInline` 改为代码跨度感知分段：用 `codeSpanEnd` 按等长反引号串配对找到闭合跨度，跨度内（含定界反引号与内部字符）逐字拷贝，仅对跨度外普通片段执行原三条清理规则，未闭合反引号尾部按普通片段处理。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 一次干净通过）**：
+  - 新 JVM 测试 `DocxTableAndCodeImportRedTest` 4 项：M1（表格前后普通段落与相邻两张 `<w:tbl>` 经 `parseMarkdown` 结构核验不被吞/不合并）、M2（含内部反引号的代码 run 导入为双反引号定界且 `parseMarkdown` 还原为精确 `MarkdownInlineCode`）、M3（代码跨度内 `****` 与 3 空格逐字保留）在旧代码上分别失败为纯 `java.lang.AssertionError` / `org.junit.ComparisonFailure`；M4（标准标题/加粗/行内代码/列表/独立表格 `markdownToDocx`→`readToMarkdown` 往返）正对照通过。共运行 **4 项、失败 3 项（精确 M1–M3）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `4ed28157dc2bff61be40b7c93a6d421e5b15b73110944067fefb2a75493f530f`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与 `DocxAndMarkdownEditingTest`、C24 锁定 `DocxListNumberingSemanticsRedTest`、C2 锁定 `DocxTemplateRelUniqueRedJvmTest`、C16 锁定 `DocxTemplateSectPrSelectionRedTest`、C25 锁定 `MarkdownBackslashEscapeRedTest`、C29 锁定 `TrialPlainTextExportRedTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **485 项（0 失败、0 错误、2 跳过，103 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`DocumentEngineInstrumentedTest` 3/3、`AgW1DocxAndroidParserSeamTest` 2/2、`DocumentStudioInstrumentedTest` 2/2，共 **7/7** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C30 -->
