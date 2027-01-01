@@ -544,3 +544,23 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C31 -->
+
+---
+
+## 32. 追加第三十二轮 C32 更新（本节为最新分支代码提交与测试结果）
+
+- **C32 修复提交（分支代码 tip）**：`d4e348a5ba82526164faa7dd5a1e250def360013`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/d4e348a5ba82526164faa7dd5a1e250def360013 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实代码语法高亮词法边界缺陷（C32：Kotlin 嵌套块注释在内层闭合符提前断开、Java 文本块转义引号被当闭合定界、Bash 单引号把反斜杠当转义吞掉真注释）**：
+  - 影响面：聊天代码块语法高亮 `CodeHighlighter.highlight`（`MarkdownText` 渲染各语言代码块时调用）。错误的字符串/注释边界会把注释里的代码染成关键字、把字符串后半段当成代码扫描或把整行注释吞进字符串，严重误导阅读者。
+  - 根因①（Kotlin 嵌套块注释当非嵌套处理）：`blockComment` 分支对所有语言统一 `code.indexOf("*/", index + 2)` 取第一个 `*/`。Kotlin 语言规范支持块注释嵌套（常用于注释掉本身带注释的代码），外层注释在内层 `*/` 提前结束（RED M1 实测注释 span `end=28` 而正确外层闭合应为 `37`）。Java/C/C++ 按规范不嵌套。
+  - 根因②（Java 文本块 `escapeAware` 误传 `false`）：三引号分支只给 `PYTHON` 传 `escapeAware=true`，给 `JAVA` 也传了 `false`（与 Kotlin 原生字符串混为一谈）。JLS 规定 Java 文本块内反斜杠转义有效（写连续三引号需写转义引号 `\"` 开头），忽略转义会把文本块内的转义三引号当闭合定界，导致字符串提前闭合、余下正文变成伪代码/第二段假字符串（RED M2 实测 1 个完整字符串被劈成两个 STRING span `[11,27)` 与 `[36,40)`）。
+  - 根因③（Bash 单引号反斜杠被当转义）：`quotedStringEnd` 对所有语言单双引号统一跳过反斜杠加下一字符。Bash 单引号内反斜杠是纯字面字符，字符串应在下一个 `'` 即闭合；跳过该闭合引号使字符串一直吞到换行，把后面真实的 `#` Shell 注释吞进 STRING span（RED M3 实测字符串 `[2,12)` 覆盖整行且 COMMENT span 消失）。
+  - 修复（只改 `CodeHighlighter.kt` 内部私有辅助函数与 3 处调用）：①新增 `nestedBlockCommentEnd` 深度计数扫描（`/*` depth++、`*/` depth-- 至 0 或 EOF），`blockComment` 仅对 `LanguageKind.KOTLIN` 使用嵌套扫描，Java/C/CPP 保持原 `indexOf("*/")` 非嵌套行为；②三引号 `escapeAware` 改为 `kind != LanguageKind.KOTLIN`（Kotlin 原生字符串不转义，Java 文本块与 Python 转义感知）；③`quotedStringEnd` 新增 `escapeAware: Boolean = true` 参数，调用处传 `!(kind == LanguageKind.BASH && char == '\'')`——仅 Bash 单引号按字面反斜杠处理，Bash 双引号（双引号内反斜杠双引号仍转义）及其它语言引号保持转义感知不变。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、正式 RED 干净通过；GREEN 定向阶段有 1 次测试夹具期望修正已完整留痕披露）**：
+  - 新 JVM 测试 `CodeHighlighterLexerBoundaryRedTest` 4 项：M1（Kotlin 嵌套块注释 span 覆盖到外层闭合 `*/` 且外部代码正常高亮）、M2（Java 文本块内转义引号加两个引号不提前闭合）、M3（Bash 单引号内字面反斜杠不错过闭合引号、真实注释独立成 COMMENT）在旧代码上全部失败为纯 `java.lang.AssertionError`；M4（Kotlin 常规字符串+行注释、Bash 双引号内转义引号保持闭合延后、Java 非嵌套块注释契约）正对照通过。共运行 **4 项、失败 3 项（精确 M1–M3）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `d878e0b5c49f114145fcd87f634a1e07fcac2b4ce71af8fdcc4282ac2eec48f7`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与 `MarkdownExtendedTest`、`MarkdownParserTest`、C31 锁定 `MarkdownInlineEmphasisPairingRedTest`、C25 锁定 `MarkdownBackslashEscapeRedTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **493 项（0 失败、0 错误、2 跳过，105 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`LatexAlignmentTest` 3/3、`DocumentStudioInstrumentedTest` 2/2、`V87Wave2UiPolishInstrumentedTest` 11/11，共 **16/16** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：
+  - 首轮正式 RED（v1）本身干净通过（4 项运行、M1/M2/M3 共 3 项纯 java.lang.AssertionError、M4 正对照通过、0 error、生产代码 0 改动，v1 测试文件 SHA-256 = a307b2fd7e636f8b89be7446f0c6babc87b8a1323598d50e8bde1fe79e3334b0）。首次进入 green-push 定向 GREEN 时，补丁已应用后 M1/M3/M4 全部通过，M2 的代码字符串跨度已被生产补丁精确修复为期望的 STRING 跨度（实测输出 [CodeHighlightSpan(start=11, end=39, type=STRING)] 与期望字符串跨度字节一致），但 M2 因测试夹具自身的期望笔误失败：测试作者在输入行首写了普通类名 "String s = " 却期望 CodeHighlightSpan(0, 6, KEYWORD)，而 String 是 Java 类名、本来就不在 CodeHighlighter 的 JAVA_KEYWORDS 关键字表中（旧逻辑与修复后逻辑均不会把 String 高亮为 KEYWORD），修复后实际输出仅 [CodeHighlightSpan(start=11, end=39, type=STRING)] 导致 assertEquals 多出一个 KEYWORD 期望而失败（首次 GREEN 失败发生在定向测试阶段，未进入全量 JVM/设备阶段，未 commit、未 push 任何分支）。处理（严格 v1→v2 夹具修正规程，不修改生产关键字表去迎合错误测试、不削弱字符串主断言）：备份 v1 测试文件为 test-v1-string-not-java-keyword.kt（已校验 SHA-256 与记录值完全一致）、v1 verified-red-summary.json 为 verified-red-v1.json、首轮 RED 日志 red-v1-jvm-gradle.log、首次定向 GREEN 失败日志 green-targeted-jvm-gradle-v1-fixture-fail.log、驱动日志 green-push-driver-v1-fixture-fail.log 与失败 XML v1-failed-targeted-test.xml.bak；用 git checkout HEAD -- 将 CodeHighlighter.kt 生产补丁完整撤回到本轮起点干净 HEAD（git diff --quiet 通过）；仅用 Edit 把 M2 输入前缀字面量 "String s = "（11 字符）替换为 JAVA_KEYWORDS 中真实存在的关键字前缀 "public "（7 字符），未改动任何 assert 行（原 CodeHighlightSpan(0, 6, KEYWORD) 期望行原样保留，public 恰为 6 字母；字符串跨度期望 qStart/qEnd 动态计算保持不变）。脚本 diff 核对确认全文件仅该 1 行发生变化、M1/M3/M4 三个方法块 SHA-256 与 v1 完全相同。随后在生产代码 0 改动（git diff --quiet）的干净基线上重跑 precheck 与正式纯测试 RED v2：4 项运行，M1/M2/M3 共 3 项纯 AssertionError（M2 在旧生产代码上重新精确失败于字符串跨度被截断而非期望完整文本块跨度）、M4 正对照通过、0 error，verifiedRed=true；正式锁定 v2 测试文件 SHA-256 = d878e0b5c49f114145fcd87f634a1e07fcac2b4ce71af8fdcc4282ac2eec48f7，随后在未再改动的 v2 锁定测试上完成 GREEN。
+
+<!-- CONT-DEBUG-DOCS:C32 -->
