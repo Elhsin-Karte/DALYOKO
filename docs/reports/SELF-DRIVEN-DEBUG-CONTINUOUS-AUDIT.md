@@ -526,3 +526,21 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C30 -->
+
+---
+
+## 31. 追加第三十一轮 C31 更新（本节为最新分支代码提交与测试结果）
+
+- **C31 修复提交（分支代码 tip）**：`87ff23fe88a0ed0c7d6496e408c94244b487c8ff`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/87ff23fe88a0ed0c7d6496e408c94244b487c8ff ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实行内强调配对状态机缺陷（C31：`pairStyles` 遇异种 opener 直接 break 致外层斜体失效且错配内层；混合宽度部分配对累加进单一 `closed`/`opened` 致 `boldDepth` 变负、斜体泄漏到后段普通正文）**：
+  - 影响面：聊天正文、标题、引用、表格单元格共用的 `MarkdownInlineParser`（`parseMarkdownInline`）。模型输出中常见的嵌套/未闭合混合强调标记一旦配对失衡，会把后续整段普通文字错误染成斜体或加粗，或把整段渲染成一堆原始星号。
+  - 根因①（闭合符找开启符遇不同 marker 直接 `break`）：`pairStyles` 只看 `openStyles.last()`，若栈顶是另一种字符（如外层 `*` 内层 `_` 时栈顶是 `_`），外层闭合 `*` 直接放弃配对。结果 `*foo _bar* baz_` 外层斜体完全失效（RED M1 实测旧输出为 `[PlainText("*foo "), PlainText("bar* baz", italic=true)]`，末尾字面 `_` 也被错误消费）。
+  - 根因②（不同宽度配对消耗累加进单一标量再按总和换算深度）：`token.closed` / `token.opened` 只累加星数，不区分每次消耗的是几星；`render` 对总和调一次 `changeEmphasisStyle(used, delta)`。当 `**` 闭合符先后匹配 1 星内层与 1 星外层时，`closed=2` 被当成「一次 2 星闭合」执行 `boldDepth -= 1`（`boldDepth` 变 `-1`）而 `italicDepth` 纹丝不动留在 `2`（RED M2 实测 `后续普通` 被并入 `italic=true` 的 `a b 后续普通`）。反向地 `*a **b* c** 尾段` 中 `**` 开启符累计 `opened=2` 被当成一次 2 星开启，把普通空格和 `c` 错标成 `bold=true`（RED M3 实测 `MarkdownPlainText(" c", bold=true)`）。
+  - 修复（只改 `MarkdownParser.kt` 私有 `StyleToken`、`pairStyles` 与 `render` 非 `~` 分支）：①`StyleToken` 新增 `openOps`/`closeOps` 记录每次配对实际消耗的星数序列（原 `opened`/`closed` 总数同步维护供 `unmatched` 计算）；`pairStyles` 改为从栈顶向下按索引扫描找同 `marker` 且剩余容量 > 0 的开启符，配对后清除栈中位于其上方、跨闭合边界的未闭合内层开启符（保持 `opened=0` 作字面输出，不再与后续闭合符跨边界错配）；②`render` 对非 `~` 定界符按 `closeOps` 逐笔 `changeEmphasisStyle(w, -1)` 再输出未配对星数、再按 `openOps` 逐笔 `changeEmphasisStyle(w, 1)`——单一配对 token 序列长度均为 1 且等于原 `opened`/`closed`，故标准与常规嵌套输入输出与旧逻辑完全一致，而多次部分配对按真实宽度结算、结束深度归零不外泄。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 一次干净通过）**：
+  - 新 JVM 测试 `MarkdownInlineEmphasisPairingRedTest` 4 项：M1（`*foo _bar* baz_` 与对称 `_foo *bar_ baz*` 外层配对成功、内层未闭合标记作跨度内字面字符）、M2（`**a *b** 后续普通` 后续普通文字斜体深度归零不泄漏）、M3（`*a **b* c** 尾段` 不把后续普通文本误标加粗）在旧代码上全部失败为纯 `java.lang.AssertionError`；M4（标准粗/斜/三颗星/删除线/行内代码与锁定用例 `**bold *italic***`）正对照通过。共运行 **4 项、失败 3 项（精确 M1–M3）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `96861a964d14dd8e5ba8fdb56a529e40a2d05e4c60c936f826fb8471f0c32a13`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与 `MarkdownParserTest`、`MarkdownExtendedTest`、C25 锁定 `MarkdownBackslashEscapeRedTest`、C3 锁定 `MarkdownDollarCurrencyRedTest`、C5 锁定 `MarkdownMultiDollarBlockRedTest`、`DocxAndMarkdownEditingTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **489 项（0 失败、0 错误、2 跳过，104 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`LatexAlignmentTest` 3/3、`LongChatScrollMemoryInstrumentedTest` 1/1、`V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，共 **6/6** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C31 -->
