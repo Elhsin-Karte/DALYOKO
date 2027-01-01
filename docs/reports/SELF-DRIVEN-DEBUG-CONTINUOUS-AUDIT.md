@@ -411,3 +411,23 @@
   - 首次进入 green-push 定向 GREEN 阶段发生生产补丁漏改形参类型导致的纯编译失败（0 测试执行，不冒充 RED、不冒充产品测试失败，测试文件与 4 个方法块 SHA 全程与正式 RED 锁定值逐字节一致）：补丁把 readToMarkdown 内局部变量 numFormats 改为 Map<String, Map<Int, String>> 并更新了调用处，但漏改 paragraphToMarkdown 形参声明 `numFormats: Map<String, String>`，导致 :app:compileDebugKotlin 报 `Argument type mismatch: actual type is 'MutableMap<String, Map<Int, String>>', but 'Map<String, String>' was expected` 并在 30s 后 BUILD FAILED，Gradle 未执行到 testDebugUnitTest（0 个测试运行、0 个新 XML 生成）。本次驱动脚本已在定向 GREEN 前主动清空 app/build/test-results/testDebugUnitTest/TEST-*.xml，因此 parse_class_xml 在缺少新 XML 处立即中止（AssertionError: missing test XML ... (compile failure is not RED or test failure)），未发生类似 C19 的陈旧 RED XML 误读。处理：完整保留并备份首次失败日志为 logs/cont-debug-c24/green-targeted-jvm-gradle-compile-fail-attempt1.log（首轮驱动输出亦保留在后台任务记录），仅用 Edit 将 DocxCodec.kt 第 134 行 paragraphToMarkdown 形参类型改为 `numFormats: Map<String, Map<Int, String>>`（补丁逻辑与测试代码零改动），随后从干净测试 SHA（b491c83a1455cca62bf54e630f2171900c270be9255003fb630d077cfeea61d0）重跑 green-push 全链路。
 
 <!-- CONT-DEBUG-DOCS:C24 -->
+
+---
+
+## 25. 追加第二十五轮 C25 更新（本节为最新分支代码提交与测试结果）
+
+- **C25 修复提交（分支代码 tip）**：`ce97205257daf3705a7003314d0dd1697581e831`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/ce97205257daf3705a7003314d0dd1697581e831 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 Markdown 行内反斜杠转义失效（C25：聊天 Markdown 中 `\*`、`\_`、`\~`、反引号转义与双反斜杠失效，反斜杠漏字且样式/代码误触发）**：
+  - 影响面：`MarkdownInlineParser` 是 `MarkdownParser` 行内解析核心，聊天消息正文、标题、引用块、表格单元格共用。
+  - 根因①（`*`/`_` 转义失效且漏反斜杠）：主循环 `if (current == '\\')` 块只处理紧跟 `$` 的特例，遇到 `\*`/`\_` 时直接落到循环底部把反斜杠单字追加进 `plain` 并只前进 1 位；下一轮的 `*`/`_` 未检查是否被转义便进入 `StyleToken` 分支。RED M1 实测输入 `\*a\* 与 \_foo\_` 得到 4 个文本片段，其中 `a\` 和 `foo\` 带 `italic=true` 且夹带多个独立反斜杠片段（`ComparisonFailure`），而不是纯字面文本 `*a* 与 _foo_`。
+  - 根因②（反引号转义失效 + 预扫描配对错配）：`` ` `` 分支不查转义，且预扫描 `matchBackticks` 把被转义的反引号也加入 `waiting`/`pairs` 配对表——导致成对转义反引号之间的内容被吞成行内代码、首个转义反引号还抢占后续真正代码段的配对。RED M2 实测 `` \`code\` 与 `real` `` 产出 `MarkdownInlineCode(text=code\)`，`` \`a`b` `` 也输出字面反斜杠 + `CodeToken(a)`。
+  - 根因③（波浪号转义/双反斜杠折叠）：`\~~del~~` 中首个 `\` 残留为文本、首个 `~` 落单为文本后剩余 `~` 与后续组成样式（RED M3 实测 `\~~del~~` 产出 `MarkdownPlainText(text=\)` 与 `strikethrough=true` 的 `del`）；双反斜杠 `\\` 在非 `$` 前不折叠成单个字面反斜杠。
+  - 修复（只改 `MarkdownParser.kt` 内 `MarkdownInlineParser` 两处，不动块级解析/数学定界/`readLinkAt`/`pairStyles`）：主循环反斜杠块统一按连续反斜杠段 `slashCount` 处理——先把成对 `\\` 折叠为 `slashCount/2` 个字面反斜杠；若余下单个反斜杠（奇数）且紧跟 `$`、`` ` ``、`*`、`_`、`~` 之一则把该字符作为字面字符写入 `plain` 并一次跳过两字符（不再进入样式/代码/公式定界）；若奇数但后跟其它字符或行尾则保留这 1 个反斜杠并把 `index` 移到 `slashEnd`（所有分支 `index` 严格前移无死循环）；偶数则 `index = slashEnd` 让下一字符走原逻辑。`matchBackticks` 同步跳过奇数反斜杠后的 1 个反引号位置，使 `pairs` 只包含未转义反引号段。既有数学契约不变：`\(`c`\)`、`\[`d`\]` 由位于反斜杠块之前的 `mathDelimiterAt` 优先处理，`\$5` 与 `$x\$y$` 内 LaTeX 转义原逻辑保留。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动）**：
+  - 正式 RED 4 项：M1（`\*`/`\_` 字面输出无反斜杠无斜体）、M2（成对转义反引号字面化 + `` \`a`b` `` 后续未转义对仍正常配成 `CodeToken("b")`）、M3（`\~~del~~` 无删除线无反斜杠 + `a\\b` 折叠为单个反斜杠）在旧代码上全部失败为纯 `java.lang.AssertionError`（`ComparisonFailure` 子类计数在 failures 中）；M4（粗体/斜体/删除线/行内代码/`$m$` 数学/`\$5` 美元转义及 `\(`c`\)` 数学）正对照通过。共运行 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `73da2f364f2ba8b6fb2ecbffc2269fce1013c0d3d1f31f203107d94418a83d79`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `MarkdownParserTest`、`MarkdownExtendedTest`、C3 锁定 `MarkdownDollarCurrencyRedTest`、C5 锁定 `MarkdownMultiDollarBlockRedTest`、C17 锁定 `MarkdownTogglePrefixBoundaryRedTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **466 项（0 失败、0 错误、2 跳过，98 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`LatexAlignmentTest` 3/3、`LongChatScrollMemoryInstrumentedTest` 1/1、`V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，共 **6/6** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：
+  - 正式 RED 前的第 1 次准备尝试发生测试源码自身纯编译失败（0 测试执行，未产生测试 XML、未运行任何断言，不计入正式 RED，生产代码 git diff --quiet 全程 0 改动）：测试文件用 `bs + bt + ...` 连续拼接两个 Char 变量，触发 Kotlin `Char.plus` 重载解析报错 `Argument type mismatch: actual type is 'Char', but 'Int' was expected`（Docx/Parser 主源码编译通过，compileDebugUnitTestKotlin 在第 23、29 行失败，BUILD FAILED in 54s）。处理：备份失败前 v1 测试文件为 logs/cont-debug-c25/test-v1-compile-fail.kt（实测 v1 SHA-256 = 9cad7d89e59560c63c058e348d864e1cb9ffb1500b2f2743ed97b09d894e19c8）并备份完整 Gradle 日志为 logs/cont-debug-c25/red-v1-compile-fail-attempt1.log；仅用 Edit 将第 23、29 行两处 `= bs + bt +` 改为 `= bs.toString() + bt +`（仅改字符串拼接类型转换，输入的字符内容与全部 assert 期望值逐字未变，M1/M3/M4 方法块未动），随后在同一 0 改动生产基线上重跑 precheck 与正式纯测试 RED。
+
+<!-- CONT-DEBUG-DOCS:C25 -->
