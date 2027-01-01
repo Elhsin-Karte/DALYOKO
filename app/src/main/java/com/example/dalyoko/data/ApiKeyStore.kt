@@ -28,6 +28,7 @@ class ApiKeyStore(context: Context) {
     private val basePrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     internal var prefsOverrideForTest: android.content.SharedPreferences? = null
     internal var keyForLoadHookForTest: (() -> javax.crypto.SecretKey)? = null
+    internal var encryptCipherInitHookForTest: ((Cipher, SecretKey) -> Unit)? = null
     private val prefs: android.content.SharedPreferences get() = prefsOverrideForTest ?: basePrefs
 
     fun hasKey(profileId: String = DEFAULT_PROFILE_ID): Boolean = synchronized(STORE_LOCK) {
@@ -39,17 +40,25 @@ class ApiKeyStore(context: Context) {
         require(apiKey.isNotBlank()) { "API key must not be blank" }
         val id = validatedId(profileId)
         synchronized(STORE_LOCK) {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(id))
-            val ciphertext = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
-
-            val okCommit = prefs.edit()
-                .putString(ciphertextKey(id), Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-                .putString(ivKey(id), Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-                .putLong(versionKey(id), prefs.getLong(versionKey(id), 0L) + 1L)
-                .commit()
-            check(okCommit) { "API key 凭据写入磁盘失败" }
-            lastLoadFailures.remove(id)
+            for (attempt in 0 until 2) {
+                try {
+                    val cipher = Cipher.getInstance(TRANSFORMATION)
+                    val key = if (attempt == 0) getOrCreateKey(id) else generateFreshKey(id)
+                    initEncryptCipherForSave(cipher, key)
+                    val ciphertext = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
+                    val okCommit = prefs.edit()
+                        .putString(ciphertextKey(id), Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+                        .putString(ivKey(id), Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                        .putLong(versionKey(id), prefs.getLong(versionKey(id), 0L) + 1L)
+                        .commit()
+                    check(okCommit) { "API key 凭据写入磁盘失败" }
+                    lastLoadFailures.remove(id)
+                    return
+                } catch (e: Exception) {
+                    if (!isPermanentlyInvalidatedKeyException(e) || attempt == 1) throw e
+                    deleteKeyAliasFromKeystore(id)
+                }
+            }
         }
     }
 
@@ -145,11 +154,37 @@ class ApiKeyStore(context: Context) {
         return profileId
     }
 
+    private fun initEncryptCipherForSave(cipher: Cipher, key: SecretKey) {
+        val hook = encryptCipherInitHookForTest
+        if (hook != null) hook.invoke(cipher, key) else cipher.init(Cipher.ENCRYPT_MODE, key)
+    }
+
+    private fun isPermanentlyInvalidatedKeyException(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var hops = 0
+        while (cur != null && hops < 8) {
+            if (cur is KeyPermanentlyInvalidatedException || cur is UnrecoverableKeyException) return true
+            cur = cur.cause
+            hops++
+        }
+        return false
+    }
+
+    private fun deleteKeyAliasFromKeystore(profileId: String) {
+        val alias = keyAlias(profileId)
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
+    }
+
     private fun getOrCreateKey(profileId: String): SecretKey {
         val alias = keyAlias(profileId)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
+        return generateFreshKey(profileId)
+    }
 
+    private fun generateFreshKey(profileId: String): SecretKey {
+        val alias = keyAlias(profileId)
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(
