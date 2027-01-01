@@ -488,7 +488,7 @@ private object MarkdownInlineParser {
                     "\\[" -> "\\]"
                     else -> mathDelimiter
                 }
-                val closing = findUnescaped(text, closingDelimiter, contentStart)
+                val closing = if (mathDelimiter == "$") findSingleDollarClosing(text, contentStart) else findUnescaped(text, closingDelimiter, contentStart)
                 if (closing >= 0) {
                     flushPlain()
                     tokens += MathToken(text.substring(contentStart, closing))
@@ -717,6 +717,24 @@ private object MarkdownInlineParser {
                 return candidate
             }
             candidate = text.indexOf(delimiter[0], candidate + 1)
+        }
+        return -1
+    }
+
+    /** Pandoc-style inline dollar math closing rule: content non-space, closer not followed by digit or adjacent to another `$`. */
+    private fun findSingleDollarClosing(text: String, contentStart: Int): Int {
+        if (contentStart >= text.length) return -1
+        if (text[contentStart].isWhitespace() || text[contentStart] == '$') return -1
+        var candidate = text.indexOf('$', contentStart)
+        while (candidate >= 0) {
+            if (!isEscaped(text, candidate) && candidate > contentStart) {
+                val prev = text[candidate - 1]
+                val next = if (candidate + 1 < text.length) text[candidate + 1] else null
+                if (!prev.isWhitespace() && prev != '$' && !(next != null && next.isDigit())) {
+                    return candidate
+                }
+            }
+            candidate = text.indexOf('$', candidate + 1)
         }
         return -1
     }
