@@ -132,6 +132,7 @@ open class DeviceBridge(
         }
         val cleanPath = path?.trim()?.takeIf { it.isNotEmpty() }
 
+        var unhandledPathNote = ""
         if (cleanPath != null && (cleanPath.startsWith("https://", ignoreCase = true) || cleanPath.startsWith("http://", ignoreCase = true))) {
             val targeted = Intent(Intent.ACTION_VIEW, cleanPath.toUri()).setPackage(resolved.packageName)
             if (canResolve(targeted)) {
@@ -143,6 +144,7 @@ open class DeviceBridge(
                 launchOnMain(fallback)
                 return "已打开链接 $cleanPath（由系统选择可用应用）"
             }
+            unhandledPathNote = "（注意：未能打开链接 $cleanPath——目标应用与系统均无应用可处理该链接，已尝试打开 ${resolved.label} 首页）"
         }
 
         val wantsMessages = resolved.packageName == "com.twitter.android" && cleanPath != null &&
@@ -160,11 +162,14 @@ open class DeviceBridge(
             }
         }
 
+        if (unhandledPathNote.isEmpty() && cleanPath != null && !wantsMessages) {
+            unhandledPathNote = "（注意：path 参数「$cleanPath」不是可直接打开的 http(s) 链接且未匹配支持的页面参数，未使用该 path 参数，已打开 ${resolved.label} 首页）"
+        }
         val launch = resolved.launchIntent
-            ?: throw IllegalArgumentException("应用「${resolved.label}」（${resolved.packageName}）未安装或没有桌面启动入口。")
+            ?: throw IllegalArgumentException("应用「${resolved.label}」（${resolved.packageName}）未安装或没有桌面启动入口。$unhandledPathNote")
         val xHint = if (wantsMessages) "（X 私信深链未直接可用，已打开 X 首页，请点底部信封图标查看最近聊天）" else ""
         launchOnMain(launch)
-        return "已打开 ${resolved.label}${xHint}"
+        return "已打开 ${resolved.label}$xHint$unhandledPathNote"
     }
 
     open suspend fun setReminder(request: ReminderRequest): String {
