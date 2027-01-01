@@ -394,6 +394,37 @@ object TrialFormatChecks {
         return com.example.dalyoko.data.CsvFormulaSafety.escapeField(clean)
     }
 
+    private fun hasUnclosedMarkdownFence(text: String): Boolean {
+        var openMarker: Char? = null
+        var openLength = 0
+        for (rawLine in text.replace("\r\n", "\n").replace('\r', '\n').split('\n')) {
+            var start = 0
+            while (start < rawLine.length && start < 4 && rawLine[start] == ' ') start++
+            if (start > 3 || start >= rawLine.length) continue
+            val line = rawLine
+            if (openMarker == null) {
+                val marker = line[start]
+                if (marker != '`' && marker != '~') continue
+                var end = start
+                while (end < line.length && line[end] == marker) end++
+                if (end - start < 3) continue
+                val info = line.substring(end)
+                if (marker == '`' && info.contains('`')) continue
+                openMarker = marker
+                openLength = end - start
+            } else {
+                if (line[start] != openMarker) continue
+                var end = start
+                while (end < line.length && line[end] == openMarker) end++
+                if (end - start >= openLength && line.substring(end).isBlank()) {
+                    openMarker = null
+                    openLength = 0
+                }
+            }
+        }
+        return openMarker != null
+    }
+
     fun parseCsvRecords(text: String): List<List<String>>? {
         val rows = mutableListOf<List<String>>()
         val curRow = mutableListOf<String>()
@@ -446,8 +477,7 @@ object TrialFormatChecks {
             return true to "CSV 格式检查通过（共 ${records.size} 行 × $cols 列）"
         }
         if (isMd) {
-            val fences = text.lines().count { it.trimStart().startsWith("```") }
-            if (fences % 2 != 0) return false to "Markdown 代码块围栏 ``` 未闭合"
+            if (hasUnclosedMarkdownFence(text)) return false to "Markdown 代码块围栏 ``` 未闭合"
             return true to "Markdown 格式检查通过"
         }
         if (isJson) {
