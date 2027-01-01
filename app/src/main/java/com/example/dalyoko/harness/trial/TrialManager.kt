@@ -638,6 +638,17 @@ class TrialManager(
         var stagedSnapshotDir: File? = null
         val newChanges = ArrayList<TrialFileChangeEntity>()
         val persistedRows = ArrayList<Pair<String, ByteArray>>()
+        val maxSnapshotBytes = 32L * 1024 * 1024
+        var persistedSnapshotBytes = 0L
+
+        fun addSnapshotFile(rel: String, bytes: ByteArray) {
+            if (persistedSnapshotBytes + bytes.size <= maxSnapshotBytes) {
+                persistedRows += rel to bytes
+                persistedSnapshotBytes += bytes.size
+            } else {
+                runtimeSkipped[rel] = "超出试做持久快照 32 MiB 累计容量上限，已保留差异记录但未纳入全量持久副本以限制内存占用"
+            }
+        }
 
         try {
             val includedSet = includedBaselineFiles.map { it.relativePath }.toSet()
@@ -673,7 +684,7 @@ class TrialManager(
                             segmentsJson = "[]", updatedAt = now,
                         )
                     }
-                    persistedRows += rel to trialBytes
+                    addSnapshotFile(rel, trialBytes)
                 }
             }
             // Files newly created inside this exclusive sandbox that are not part of the included baseline set
@@ -703,7 +714,7 @@ class TrialManager(
                         segmentsJson = "[]", updatedAt = now,
                     )
                 }
-                persistedRows += rel to trialBytes
+                addSnapshotFile(rel, trialBytes)
             }
 
                 snapshotSwapHookForTest?.invoke("beforeDeltaDbCommit")

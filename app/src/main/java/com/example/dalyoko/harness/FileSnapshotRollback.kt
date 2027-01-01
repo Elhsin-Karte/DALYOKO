@@ -440,6 +440,9 @@ class FileRollbackManager(
 
     private fun hasWorkspaceKeys(ops: List<FileOperationEntity>): Boolean = ops.any { it.workspaceKey.isNotBlank() }
 
+    private fun queryDbDataVersion(): Long =
+        runCatching { db.query("PRAGMA data_version", emptyArray<Any?>()).use { if (it.moveToFirst()) it.getLong(0) else 0L } }.getOrDefault(0L)
+
     private fun opsForSnapshot(allOps: List<FileOperationEntity>, snapshot: FileSnapshotEntity): List<FileOperationEntity> =
         allOps.filter {
             it.relativePath == snapshot.relativePath && it.commitState != FileCommitState.CONFLICT &&
@@ -484,9 +487,11 @@ class FileRollbackManager(
 
             fullRunOpsFetchCountForTest = 0
             val ops = allRunOps(runId)
+            var opsByPath: Map<String, List<FileOperationEntity>> = ops.groupBy { it.relativePath }
+            var lastDataVersion: Long = queryDbDataVersion()
             val strictWs = strictWorkspaceFromOps(ops)
             val anyCommittedEvidence = pending.any { snap ->
-                opsForSnapshot(ops, snap).any { isCommittedState(it.commitState) }
+                opsForSnapshot(opsByPath[snap.relativePath].orEmpty(), snap).any { isCommittedState(it.commitState) }
             }
             if (strictWs == null && (anyCommittedEvidence || hasWorkspaceKeys(ops))) {
                 throw IllegalStateException("原始工作区已不存在、不可用或跨多个工作区（WORKSPACE_UNAVAILABLE），已拒绝回退到默认工作区；可用「恢复为副本/另选目录恢复」导出快照")
@@ -513,7 +518,12 @@ class FileRollbackManager(
                 val ws = strictWs
                 try {
                     val persisted = WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
-                        val pathOps = opsForSnapshot(db.fileOperationDao().getAllForPath(runId, canonical), snapshot)
+                        val dv = queryDbDataVersion()
+                        if (dv != lastDataVersion) {
+                            opsByPath = allRunOps(runId).groupBy { it.relativePath }
+                            lastDataVersion = dv
+                        }
+                        val pathOps = opsForSnapshot(opsByPath[canonical].orEmpty(), snapshot)
                         val committedOps = pathOps.filter { isCommittedState(it.commitState) }
                         val latestCommitted = committedOps.lastOrNull()
                         val expectedFinalHash = latestCommitted?.let { it.actualPostHash ?: it.expectedPostHash }

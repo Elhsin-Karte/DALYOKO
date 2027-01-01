@@ -179,17 +179,38 @@ internal suspend fun TurnPlan.withCheckpointAttachmentSelection(
     db: AppDatabase,
     allowedAttachmentIds: Set<String>? = null,
 ): TurnPlan {
-    val root = path.firstOrNull { it.conversationId == conversationId && it.parentId == null }
-        ?: path.firstOrNull { it.conversationId == conversationId }
-        ?: return this
-    val meta = db.contextCheckpointMetaDao().getByRootMessageId(root.id) ?: return this
-    if (meta.conversationId != conversationId) return this
+    var meta: com.example.dalyoko.data.local.ContextCheckpointMetaEntity? = null
+    for (m in path.asReversed()) {
+        if (m.conversationId != conversationId) continue
+        val candidate = db.contextCheckpointMetaDao().getByRootMessageId(m.id)
+        if (candidate != null && candidate.conversationId == conversationId) {
+            meta = candidate
+            break
+        }
+    }
+    if (meta == null) {
+        val legacyRoot = path.firstOrNull { it.conversationId == conversationId && it.parentId == null }
+            ?: path.firstOrNull { it.conversationId == conversationId } ?: return this
+        meta = db.contextCheckpointMetaDao().getByRootMessageId(legacyRoot.id)
+    }
+    val finalMeta = meta ?: return this
+    if (finalMeta.conversationId != conversationId) return this
     val ids = runCatching {
-        Json.parseToJsonElement(meta.selectedAttachmentIdsJson).jsonArray
+        Json.parseToJsonElement(finalMeta.selectedAttachmentIdsJson).jsonArray
             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
             .toSet()
     }.getOrDefault(emptySet())
-    val effectiveIds = if (allowedAttachmentIds != null) ids.intersect(allowedAttachmentIds) else ids
+
+    val rootIdx = path.indexOfFirst { it.id == finalMeta.rootMessageId }
+    val postRootUserIds = if (rootIdx >= 0) {
+        path.subList(rootIdx + 1, path.size).filter { it.role == MessageRoles.USER }.map { it.id }.toSet()
+    } else emptySet()
+    val allAtts = db.attachmentDao().getByConversation(conversationId)
+    val postRootAttIds = if (postRootUserIds.isEmpty()) emptySet() else {
+        allAtts.filter { !it.localPath.isNullOrEmpty() && it.messageId in postRootUserIds }.map { it.id }.toSet()
+    }
+    val baseIds = ids + postRootAttIds
+    val effectiveIds = if (allowedAttachmentIds != null) baseIds.intersect(allowedAttachmentIds) else baseIds
     val extra = if (effectiveIds.isEmpty()) {
         emptyList()
     } else {

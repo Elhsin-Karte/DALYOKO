@@ -47,6 +47,7 @@ internal var afterPrepareSnapshotBeforeReviewHookForTest: (suspend () -> Unit)? 
 internal var afterInterruptSnapshotBeforeStartHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreClearBeforeMainHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreSourceReadHookForTest: (suspend () -> Unit)? = null
+internal var beforePersistFailedDraftHookForTest: (suspend () -> Unit)? = null
 internal var afterEnqueueCopyBeforeRecheckHookForTest: (suspend (String) -> Unit)? = null
 
 class ChatViewModel(
@@ -897,17 +898,22 @@ class ChatViewModel(
                 }
             }
         }
+        var persistedSeparately = false
         if (savedSeparately) {
-            withContext(Dispatchers.IO) {
-                runCatching { persistFailedDraftRecordInDb(pending.text, pending.drafts) }
+            persistedSeparately = withContext(Dispatchers.IO) {
+                val savedKey = runCatching { persistFailedDraftRecordInDb(pending.text, pending.drafts) }.getOrNull()
+                val verified = savedKey != null && runCatching { draftStore.load(savedKey) != null }.getOrDefault(false)
                 runCatching { refreshFailedDraftsNow() }
+                verified
             }
         }
         withContext(Dispatchers.Main) {
             localError.value = if (pending.fromQueue) {
                 "排队消息未能写入会话，已退回队列并暂停自动重发（原因：$reason）"
-            } else if (savedSeparately) {
+            } else if (savedSeparately && persistedSeparately) {
                 "消息未能写入会话；输入框已有新内容，原草稿已单独保存到未入队列表避免混搭（原因：$reason）"
+            } else if (savedSeparately) {
+                "消息未能写入会话；且原草稿写入未入队列表保存失败，请立即复制保留当前草稿与附件内容（保存失败）（原因：$reason）"
             } else {
                 "消息未能写入会话，已恢复草稿与附件（原因：$reason）"
             }.take(280)
@@ -1100,6 +1106,7 @@ class ChatViewModel(
     }
 
     private suspend fun persistFailedDraftRecordInDb(text: String, files: List<AttachmentEntity>): String? {
+        beforePersistFailedDraftHookForTest?.invoke()
         if (deleted || isConversationMarkedDeletedForDrafts(id)) return null
         if (text.isBlank() && files.isEmpty()) return null
         val key = currentDraftKey
@@ -1730,14 +1737,18 @@ class ChatViewModel(
                 true
             } else false
         }
+        var fallbackSaved = true
         if (!restoredInComposer) {
-            withContext(Dispatchers.IO) {
-                runCatching { persistFailedDraftRecordInDb(text, files) }
+            fallbackSaved = withContext(Dispatchers.IO) {
+                val k = runCatching { persistFailedDraftRecordInDb(text, files) }.getOrNull()
+                val ok = k != null && runCatching { draftStore.load(k) != null }.getOrDefault(false)
                 runCatching { refreshFailedDraftsNow() }
+                ok
             }
         }
         withContext(Dispatchers.Main) {
-            localError.value = message.take(280)
+            val suffix = if (!restoredInComposer && !fallbackSaved) "（原草稿写入未入队列表保存失败，请立即复制保留草稿内容）" else ""
+            localError.value = (message + suffix).take(280)
         }
     }
 

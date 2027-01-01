@@ -358,28 +358,28 @@ internal fun validateToolCallArguments(call: ToolCall, spec: ToolSpec): String? 
 
     val schema = runCatching {
         kotlinx.serialization.json.Json.parseToJsonElement(spec.parametersJson) as? kotlinx.serialization.json.JsonObject
-    }.getOrNull() ?: return null
+    }.getOrNull() ?: return "工具参数 Schema 配置损坏，已拒绝执行该工具（fail-closed）"
 
+    val props = schema["properties"] as? JsonObject
     val reqArr = schema["required"] as? kotlinx.serialization.json.JsonArray
     if (reqArr != null) {
         for (el in reqArr) {
             val prim = el as? kotlinx.serialization.json.JsonPrimitive ?: continue
             val r = if (prim.isString) prim.content else continue
-            if (!obj.containsKey(r) || obj[r] is kotlinx.serialization.json.JsonNull) {
+            if (!obj.containsKey(r)) {
                 return "缺少必填参数 $r"
             }
         }
     }
 
-    val props = schema["properties"] as? JsonObject
     if (schemaRejectsAdditionalProperties(schema)) {
         val unknown = obj.keys.filter { props == null || it !in props }
         if (unknown.isNotEmpty()) return "包含未定义的参数：${unknown.joinToString("、")}（不符合 additionalProperties=false 约束）"
     } else {
         val addSchema = schema["additionalProperties"] as? JsonObject
-        if (addSchema != null && props != null) {
+        if (addSchema != null) {
             for (k in obj.keys) {
-                if (k !in props) {
+                if (props == null || k !in props) {
                     val subErr = validateSchemaValue(obj[k] ?: JsonNull, addSchema, k)
                     if (subErr != null) return subErr
                 }
@@ -429,12 +429,15 @@ private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): 
 
     val t = sch["type"]
     when (t) {
-        is JsonPrimitive -> if (t.isString && t.content != "null" && !matchesBasicJsonType(v, t.content)) {
-            return "$label 类型应为 ${t.content}"
+        is JsonPrimitive -> if (t.isString) {
+            if (t.content == "null" || !matchesBasicJsonType(v, t.content)) {
+                return "$label 类型应为 ${t.content}"
+            }
         }
         is JsonArray -> {
             val allowed = t.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
-            if (allowed.isNotEmpty() && allowed.filter { it != "null" }.none { matchesBasicJsonType(v, it) }) {
+            val nonNullTypes = allowed.filter { it != "null" }
+            if (allowed.isNotEmpty() && (nonNullTypes.isEmpty() || nonNullTypes.none { matchesBasicJsonType(v, it) })) {
                 return "$label 类型应为 ${allowed.joinToString("/")}"
             }
         }
@@ -446,13 +449,14 @@ private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): 
     if (v is JsonPrimitive && v.isString) {
         val minL = sch["minLength"]?.let { (it as? JsonPrimitive)?.intOrNull }
         val maxL = sch["maxLength"]?.let { (it as? JsonPrimitive)?.intOrNull }
-        if (minL != null && v.content.length < minL) return "$label 长度小于最小允许长度 $minL"
-        if (maxL != null && v.content.length > maxL) return "$label 长度大于最大允许长度 $maxL"
+        val cpLen = v.content.codePointCount(0, v.content.length)
+        if (minL != null && cpLen < minL) return "$label 长度小于最小允许长度 $minL"
+        if (maxL != null && cpLen > maxL) return "$label 长度大于最大允许长度 $maxL"
     }
     if (v is JsonPrimitive && !v.isString) {
-        val num = v.content.toDoubleOrNull()
-        val minV = (sch["minimum"] as? JsonPrimitive)?.doubleOrNull
-        val maxV = (sch["maximum"] as? JsonPrimitive)?.doubleOrNull
+        val num = runCatching { java.math.BigDecimal(v.content) }.getOrNull()
+        val minV = (sch["minimum"] as? JsonPrimitive)?.takeIf { !it.isString }?.let { p -> runCatching { java.math.BigDecimal(p.content) }.getOrNull() }
+        val maxV = (sch["maximum"] as? JsonPrimitive)?.takeIf { !it.isString }?.let { p -> runCatching { java.math.BigDecimal(p.content) }.getOrNull() }
         if (num != null && minV != null && num < minV) return "$label 数值小于最小允许值 $minV"
         if (num != null && maxV != null && num > maxV) return "$label 数值大于最大允许值 $maxV"
     }
@@ -462,13 +466,24 @@ private fun validateSchemaValue(v: JsonElement, sch: JsonObject, path: String): 
         if (req != null) {
             for (el in req) {
                 val rk = (el as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
-                if (!v.containsKey(rk) || v[rk] is JsonNull) return "缺少必填参数 ${if (path.isBlank()) rk else "$path.$rk"}"
+                if (!v.containsKey(rk)) return "缺少必填参数 ${if (path.isBlank()) rk else "$path.$rk"}"
             }
         }
         val childProps = sch["properties"] as? JsonObject
         if (schemaRejectsAdditionalProperties(sch)) {
             val unknown = v.keys.filter { childProps == null || it !in childProps }
             if (unknown.isNotEmpty()) return "$label 包含未定义的参数：${unknown.joinToString("、")}"
+        } else {
+            val childAddSch = sch["additionalProperties"] as? JsonObject
+            if (childAddSch != null) {
+                for (k in v.keys) {
+                    if (childProps == null || k !in childProps) {
+                        val extraPath = if (path.isBlank()) k else "$path.$k"
+                        val addErr = validateSchemaValue(v[k] ?: JsonNull, childAddSch, extraPath)
+                        if (addErr != null) return addErr
+                    }
+                }
+            }
         }
         if (childProps != null) {
             for ((k, subEl) in childProps) {
