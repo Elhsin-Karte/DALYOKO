@@ -85,17 +85,30 @@ object TodoPlanCodec {
     }
 
     fun latestFromPath(path: List<MessageEntity>): List<TodoItem> {
-        val toolResultIds = path.asSequence()
-            .filter { it.role == MessageRoles.TOOL && !it.content.startsWith("ERROR:") }
-            .mapNotNull { it.toolCallId }
-            .toSet()
-        for (msg in path.asReversed()) {
+        for (index in path.indices.reversed()) {
+            val msg = path[index]
             if (msg.role != MessageRoles.ASSISTANT) continue
             val calls = decodeToolCalls(msg.toolCallsJson).filter {
-                it.name == TodoWriteTool.TOOL_NAME && it.id in toolResultIds
+                it.name == TodoWriteTool.TOOL_NAME
             }
-            if (calls.isNotEmpty()) {
-                return runCatching { parse(calls.last().argumentsJson) }.getOrDefault(emptyList())
+            if (calls.isEmpty()) continue
+            // Pair each call with its own non-error result in the contiguous TOOL run directly after
+            // this assistant message (same boundary as Timeline); a global toolCallId set misattributes
+            // earlier unrelated successes to later denied/failed calls when ids are reused.
+            val followingResults = HashMap<String, String>()
+            var cursor = index + 1
+            while (cursor < path.size && path[cursor].role == MessageRoles.TOOL) {
+                val toolRow = path[cursor]
+                val tcId = toolRow.toolCallId
+                if (tcId != null && tcId !in followingResults) followingResults[tcId] = toolRow.content
+                cursor++
+            }
+            val succeededCalls = calls.filter { call ->
+                val content = followingResults[call.id]
+                content != null && !content.startsWith("ERROR:")
+            }
+            if (succeededCalls.isNotEmpty()) {
+                return runCatching { parse(succeededCalls.last().argumentsJson) }.getOrDefault(emptyList())
             }
         }
         return emptyList()
