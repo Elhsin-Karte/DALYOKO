@@ -2397,7 +2397,12 @@ class ChatViewModel(
         if (editorSeededBranchRootId == root.id) return@withContext
         editorSeededBranchRootId = root.id
         val meta = container.database.contextCheckpointMetaDao().getByRootMessageId(root.id)?.takeIf { it.conversationId == id } ?: return@withContext
-        val priorGroups = (ScheduledTaskPayloadCodec.parseToolScope(meta.selectedToolGroupsJson) as? ToolScope.Restricted)?.groupKeys
+        val priorGroups: Set<String>? = when (val ts = ScheduledTaskPayloadCodec.parseToolScope(meta.selectedToolGroupsJson)) {
+            is ToolScope.Restricted -> ts.groupKeys
+            // Checkpoint meta "[]" explicitly means zero tools at execution (checkpointToolNames), unlike scheduled task payloads.
+            ToolScope.Unrestricted -> emptySet()
+            is ToolScope.Invalid -> null
+        }
         val priorAtts = runCatching {
             val arr = Json.parseToJsonElement(meta.selectedAttachmentIdsJson) as? kotlinx.serialization.json.JsonArray
             arr.orEmpty().mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.filter { it.isNotBlank() }.toSet()
