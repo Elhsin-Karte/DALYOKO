@@ -262,3 +262,21 @@
 - **诚实披露**：正式 RED 与 GREEN 均一次通过、测试 SHA 与 4 个方法块 SHA 全程未变（零失败测试轮，`disclosures = []`）。另透明说明：正式 RED 之前的纯本地 `precheck`（只读文件、不启动任何 Gradle 构建或测试）曾提示测试文件含 3 处普通 LF 字符串反斜杠，随即用 Edit 改为字符插值后通过 `precheck` 再跑正式 RED。
 
 <!-- CONT-DEBUG-DOCS:C16 -->
+
+---
+
+## 17. 追加第十七轮 C17 更新（本节为最新分支代码提交与测试结果）
+
+- **C17 修复提交（分支代码 tip）**：`cc7799798f4d67693371995fc8429a2808c73af0`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/cc7799798f4d67693371995fc8429a2808c73af0 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实文档工坊行前缀编辑错误（C17：选区尾紧贴换行时误改未选中的下一行，H1/H2 在另一级标题上叠字）**：
+  - 影响面：`DocumentStudioScreen` 的 H1（`# `）、H2（`## `）、列表（`- `）、编号（`ordered=true`）、任务（`- [ ] `）、引用（`> `）按钮全部调用 `MarkdownEditing.toggleLinePrefix(content, selectionStart, selectionEnd, ...)` 直接改用户文档正文。
+  - 根因①（选区终点在行首换行边界时的 off-by-one）：原代码 `rawEnd = text.indexOf('\n', e)`——在半开区间 `[s, e)` 语义下，用户只选中第一行连同换行符（`e` 恰好是下一行行首、下一行字符根本不在选区内）时，从 `e` 向后找下一个换行符会把**未选中的下一行**也圈进 `block`。实测 RED：`"a`+换行+`b`+换行+`c"` 选 `[0, 2)` 点列表得到 `"- a`+换行+`- b`+换行+`c"`（`b` 未被选中却被加 `- `）。更糟的连锁后果：选中 `"# 标题"` 加换行点 H1 想取消标题时，下一行普通文字也被圈进来使 `lines.all { startsWith("# ") }` 变成 false，于是给已选中的标题行**再加一层** `# `、给未选中普通行**新加** `# `（实测 RED 得到 `expected:<[标题 + 换行]普通> but was:<[# # 标题 + 换行 + # ]普通>`）；选中以换行结尾的单行 `"a`+换行`"` 点列表会多出幻影空项目符号 `"- "`；编号列表同理给未选中的下一行编上号。
+  - 根因②（标题前缀叠字）：非 `ordered` 分支只判断 `startsWith(prefix)`，对 `"## 二级标题"` 点 H1（`prefix = "# "`）因不以 `"# "` 开头就直接前插，变成 `"# ## 二级标题"`（实测 RED `ComparisonFailure`：`expected:<# []二级标题> but was:<# [## ]二级标题>`）；对 `"# 标题"` 点 H2 同理变 `"## # 标题"`——`parseMarkdown` 渲染出的标题正文里残留字面 `##`。
+  - 修复（只改 `toggleLinePrefix` 函数体）：引入 `effEnd = if (e > s && text[e - 1] == '\n') e - 1 else e` 并从 `effEnd` 定位 `lineEnd`——非空选区终点紧贴换行符后时把行尾收在上一个换行符之前，既不碰未选中的下一行，也不会把末尾换行符拆成空行加幻影前缀；**折叠光标（`e == s`）不触发该分支**，光标所在行切换行为与旧代码逐字一致。新增 `headingTargetRegex`（目标前缀本身是 1–6 个 `#` 加空格）与 `existingHeadingRegex`：目标是标题前缀时，全部行已是该标题前缀仍照旧取消前缀；否则已有标题行**替换**原 `#` 标记为目标级别、普通行加前缀（H2 点 H1 得 `# 二级标题`）。`ordered` 分支、非标题前缀分支、`selectionStart`/`selectionEnd` 计算与其余编辑函数全部保持不变。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `MarkdownTogglePrefixBoundaryRedTest` 4 项：M1（选区尾紧贴换行不碰下一行、两行选区不误编第三行号、尾换行单行不产生幻影空项目符号——实测旧代码 `- a`+换行+`b` 变成 `- a`+换行+`- b`）、M2（H2 点 H1 替换为 `# 二级标题` 而非叠成 `# ## 二级标题`，另测 H3 点 H2 与混合标题行统一 H1）、M3（选中 `"# 标题"` 加换行点 H1 应取消标题为 `标题` 且选区文本恰为 `标题`，不得把下一行普通文字也改坏）在旧代码上全部纯 `org.junit.ComparisonFailure` 失败；M4 正对照（全选到 EOF 编号加/去、全选列表加/去、折叠光标在第二行行首只切第二行、H1 全文选取消、wrapSelection 不变，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `7f8bfd1699f3d47bac94b5a09ed15883f6ba141c210ca76975e3269b858bc4b3`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `DocxAndMarkdownEditingTest`（含原 `toggleLinePrefix` 与 `wrapSelection` 锁定断言）、C16 锁定类 `DocxTemplateSectPrSelectionRedTest`、C2 锁定类 `DocxTemplateRelUniqueRedJvmTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **438 项（0 失败、0 错误、2 跳过，91 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`DocumentStudioInstrumentedTest` 2/2、`V87Wave2UiPolishInstrumentedTest` 11/11、`DocumentEngineInstrumentedTest` 3/3，共 **16/16** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：正式 RED 与 GREEN 均一次通过、测试 SHA 与 4 个方法块 SHA 全程未变（`disclosures = []`）。另透明说明：正式 RED 前的纯本地 `precheck`（只读文件、0 构建 0 测试执行）发现脚本内 M2 方法名常量与测试文件方法名差一个单词（`StopIteration`），仅改脚本常量字符串对齐测试方法名（未改测试文件一字节）后通过预检并运行正式 RED。
+
+<!-- CONT-DEBUG-DOCS:C17 -->
