@@ -6,30 +6,26 @@ import com.example.dalyoko.DalyokoApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 
 class PersistentTaskJobService : JobService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val runs = JobServiceRunRegistry()
 
     override fun onStartJob(params: JobParameters): Boolean {
-        serviceScope.launch {
-            try {
-                val container = (applicationContext as? DalyokoApplication)?.container
-                if (container != null) {
-                    BackgroundWakeCheck.run(applicationContext, container)
-                }
-            } finally {
-                jobFinished(params, false)
+        return runs.start(serviceScope, params.jobId, { jobFinished(params, false) }) {
+            val container = (applicationContext as? DalyokoApplication)?.container
+            if (container != null) {
+                BackgroundWakeCheck.run(applicationContext, container)
             }
         }
-        return true
     }
 
-    override fun onStopJob(params: JobParameters): Boolean = false
+    override fun onStopJob(params: JobParameters): Boolean {
+        return runs.stop(params.jobId)
+    }
 
     override fun onDestroy() {
-        serviceScope.cancel()
+        runs.destroy(serviceScope)
         super.onDestroy()
     }
 }
