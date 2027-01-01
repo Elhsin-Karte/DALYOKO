@@ -86,6 +86,7 @@ import com.example.dalyoko.harness.DiffSnippetCodec
 import com.example.dalyoko.harness.ToolCatalog
 import com.example.dalyoko.harness.ToolRisk
 import com.example.dalyoko.harness.ToolSpec
+import com.example.dalyoko.harness.siteOf
 import com.example.dalyoko.ui.markdown.MarkdownText as RichMarkdownText
 import java.text.NumberFormat
 import java.time.Instant
@@ -488,21 +489,26 @@ internal fun buildTimelineItems(
                             candidate.argumentsJson == call.argumentsJson
                     }
                     if (approval == null) {
-                        approval = runApprovals.firstOrNull { candidate ->
-                            candidate.id !in usedApprovalIds && candidate.toolName == call.name
+                        approval = approvalsByMessage[message.id].orEmpty().firstOrNull { candidate ->
+                            candidate.id !in usedApprovalIds &&
+                                candidate.toolName == call.name &&
+                                candidate.argumentsJson == call.argumentsJson
                         }
                     }
                     if (approval != null) usedApprovalIds += approval.id
 
                     val spec = ToolCatalog.tools.firstOrNull { it.spec.name == call.name }?.spec
                         ?: DemoShowcaseTool.spec.takeIf { DemoShowcaseTool.spec.name == call.name }
+                    val callSite = if (spec?.risk == ToolRisk.NETWORK) siteOf(call.argumentsJson) else null
                     TimelineToolCall(
                         call = call,
                         result = paired,
                         hasStoredResult = storedResultsByCall[call.id]?.isNotEmpty() == true,
                         approval = approval,
-                        conversationApproved = approvals.any {
-                            it.toolName == call.name && it.decision == "ALLOW_CONVERSATION"
+                        conversationApproved = callSite != null && approvals.any {
+                            it.toolName == call.name &&
+                                it.decision == "ALLOW_CONVERSATION" &&
+                                it.scope == "SITE:$callSite"
                         },
                         spec = spec,
                     )
