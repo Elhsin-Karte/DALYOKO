@@ -45,6 +45,7 @@ internal var afterRetryCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterScheduledDraftCopyHookForTest: (suspend () -> Unit)? = null
 internal var afterPrepareSnapshotBeforeReviewHookForTest: (suspend () -> Unit)? = null
 internal var afterInterruptSnapshotBeforeStartHookForTest: (suspend () -> Unit)? = null
+internal var beforeInterruptStopHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreClearBeforeMainHookForTest: (suspend () -> Unit)? = null
 internal var afterRestoreSourceReadHookForTest: (suspend () -> Unit)? = null
 internal var beforePersistFailedDraftHookForTest: (suspend () -> Unit)? = null
@@ -1694,13 +1695,44 @@ class ChatViewModel(
                     }
                 }
 
+                val stopTarget: String? = if (coordinator.busy(id)) coordinator.tasks.value[id]?.runId else null
+                beforeInterruptStopHookForTest?.invoke()
                 if (coordinator.busy(id)) {
-                    val stopTarget = coordinator.tasks.value[id]?.runId
                     if (stopTarget != null) coordinator.stopIfCurrent(id, stopTarget) else coordinator.stop(id)
                     if (!awaitNotBusy()) {
                         restoreOrSaveFailedComposer(text, files, restoreToken, "正在停止当前任务，请稍后再试（草稿与附件已保留）。")
                         return
                     }
+                }
+                val preStopLeaf = plan.expectedLeaf
+                val postConvLeaf = withContext(Dispatchers.IO) {
+                    val convNow = repo.getConversation(id)
+                    val curLeaf = convNow?.currentLeafId
+                    val selfOrSameLeaf = convNow != null && (curLeaf == preStopLeaf || (curLeaf != null && stopTarget != null && container.database.messageDao().get(curLeaf)?.let { m -> m.conversationId == id && m.runId == stopTarget } == true))
+                    selfOrSameLeaf to convNow
+                }
+                if (!postConvLeaf.first || postConvLeaf.second == null) {
+                    restoreOrSaveFailedComposer(text, files, restoreToken, "停止原任务期间分支已切换到其他位置，未发送；草稿已保留或转存")
+                    return
+                }
+                val postPlan = withContext(Dispatchers.IO) {
+                    val allRows = repo.getAllMessages(id)
+                    val allFiles = container.database.attachmentDao().getByConversation(id)
+                    planTurn(
+                        id, postConvLeaf.second, allRows, allFiles, text, files,
+                        plan.preferredModel, plan.thinking, plan.taskMode,
+                        permissionMode = plan.permissionMode, providerProfileId = plan.providerProfileId,
+                    )
+                        .withCheckpointAttachmentSelection(container.database)
+                        .withTrialOriginContext(container.database)
+                }
+                if (postPlan.tooLarge) {
+                    restoreOrSaveFailedComposer(text, files, restoreToken, "停止后上下文超出本机单次请求预算，未发送；草稿已保留或转存")
+                    return
+                }
+                val execPlan = postPlan.copy(sendSnapshotId = sid, budgetPoolKey = boundPlan.budgetPoolKey)
+                withContext(Dispatchers.IO) {
+                    snapshotManager.updateFromPlan(sid, execPlan, clearPreviousRun = false)
                 }
                 val clearRev = withContext(Dispatchers.Main) {
                     if (composerRevision.get() == expectedRev && !deleted) {
@@ -1711,7 +1743,7 @@ class ChatViewModel(
                 }
                 restoreToken = clearRev
                 afterInterruptSnapshotBeforeStartHookForTest?.invoke()
-                val started = admitAndStart(sid, boundPlan, fromQueue = false)
+                val started = admitAndStart(sid, execPlan, fromQueue = false)
                 if (!started) {
                     val reason = localError.value ?: "打断发送未通过准入校验，草稿与附件已保留"
                     restoreOrSaveFailedComposer(text, files, restoreToken, reason)
