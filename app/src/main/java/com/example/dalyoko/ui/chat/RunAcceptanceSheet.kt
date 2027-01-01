@@ -34,7 +34,8 @@ internal object V8BatchParser {
         if (t.contains('|')) {
             val parts = t.split('|').map { it.trim() }
             val path = parts[0]
-            val fmt = parts.getOrNull(1)?.takeIf { it.isNotBlank() }?.uppercase() ?: formatOf(path)
+            val rawFmt = parts.getOrNull(1).orEmpty()
+            val fmt = if (rawFmt.isBlank()) formatOf(path) else (normalizeFormat(rawFmt) ?: return null)
             val kw = parts.getOrNull(2).orEmpty()
                 .split(',', '，', '、').map { it.trim() }.filter { it.isNotEmpty() }
             return ExpectedArtifactSpec(label = labelFor(path), relativePath = path, format = fmt, requiredSubstrings = kw)
@@ -42,20 +43,23 @@ internal object V8BatchParser {
         val tokens = t.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return null
         val path = tokens[0]
-        val knownFmt = setOf("MD", "TXT", "CSV", "PDF", "JSON")
-        val fmtIdx = if (tokens.size > 1 && tokens[1].uppercase() in knownFmt) 1 else -1
-        val fmt = if (fmtIdx >= 0) tokens[1].uppercase() else formatOf(path)
-        val kwStart = if (fmtIdx >= 0) 2 else 1
+        val explicitFmt = if (tokens.size > 1) normalizeFormat(tokens[1]) else null
+        val fmt = explicitFmt ?: formatOf(path)
+        val kwStart = if (explicitFmt != null) 2 else 1
         val kw = if (tokens.size > kwStart) tokens.drop(kwStart).joinToString(" ")
             .split(',', '，', '、').map { it.trim() }.filter { it.isNotEmpty() } else emptyList()
         return ExpectedArtifactSpec(label = labelFor(path), relativePath = path, format = fmt, requiredSubstrings = kw)
     }
 
-    private fun formatOf(path: String): String = when {
-        path.endsWith(".md", true) -> "MD"
-        path.endsWith(".csv", true) -> "CSV"
-        path.endsWith(".pdf", true) -> "PDF"
-        else -> "TXT"
+    private fun formatOf(path: String): String = ExpectedArtifactSpec.formatForPath(path)
+
+    private fun normalizeFormat(raw: String): String? = when (raw.trim().uppercase()) {
+        "MD", "MARKDOWN" -> "MD"
+        "TXT", "TEXT" -> "TXT"
+        "CSV" -> "CSV"
+        "PDF" -> "PDF"
+        "JSON" -> "JSON"
+        else -> null
     }
 
     private fun labelFor(path: String): String = path.substringAfterLast('/').ifBlank { path }
