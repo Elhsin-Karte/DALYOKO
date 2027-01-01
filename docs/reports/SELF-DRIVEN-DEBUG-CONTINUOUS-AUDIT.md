@@ -190,3 +190,20 @@
   - 首轮 RED（v1）未通过脚本干净门禁（不冒充正式 RED）：v1 在旧生产代码上运行 4 项、纯 AssertionError 失败 4 项、0 error、生产代码 0 改动；M1/M2/M3 三个目标按预期失败（M1 在测试行 17、M2 在行 25、M3 在行 35），但正对照 M4 也在测试行 41 失败——原因是测试作者把两条『新状态机才满足』的负向断言（未闭合 ~ 波浪号围栏须判未闭合、以及含非闭合后缀行导致旧奇偶计数凑成偶数的块）误放进了正对照，而旧代码对 ~ 围栏不计数、奇偶计数凑偶判通过。处理：未删除任何产品验证断言，仅把这 2 条负向断言分别移入本来就失败的 RED 目标方法 M3、M1（固定测试方法名不变），M4 只保留在旧代码与修复后都成立的 3 条断言（反引号未闭合拒绝、反引号闭合通过、波浪号闭合通过）。v1 测试文件备份、v1 verified-red 摘要与首轮失败日志均保存在 logs/cont-debug-c12/（test-v1-not-clean.kt、verified-red-v1-not-clean.json、red-v1-jvm-gradle-4-failed.log）。随后在 RED 前生产代码仍 0 改动的干净状态下重跑正式纯测试 RED v2：4 项中 M1/M2/M3 共 3 项纯 AssertionError 失败、M4 正对照通过、0 error，正式锁定该 v2 测试文件 SHA 与方法块 SHA 后完成 GREEN。
 
 <!-- CONT-DEBUG-DOCS:C12 -->
+
+---
+
+## 13. 追加第十三轮 C13 更新（本节为最新分支代码提交与测试结果）
+
+- **C13 修复提交（分支代码 tip）**：`32c5d8bd08e762effd34d96b792ef46b910c1283`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/32c5d8bd08e762effd34d96b792ef46b910c1283 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实提醒日期谎报缺陷（C13：跨应用系统闹钟 tool 按 dayOffset 宣称日期，而系统闹钟实际只定下一次该时刻导致提前或延后响铃）**：
+  - 根因：`DeviceBridge.setReminder` 在 `method = "alarm"`（工具默认方式）时，把含 `dayOffset` 偏移的 `targetMillis` 格式化进 `label` 返回给用户/模型作为已设置闹钟日期；但传给 Android `AlarmClock.ACTION_SET_ALARM` 的 Intent 只有 `EXTRA_HOUR`/`EXTRA_MINUTES`（且 `EXTRA_SKIP_UI = true` 直接写入系统时钟，无确认页让用户发现日期不对）。Android 系统闹钟 Intent 协议**没有日期参数**，只会按「下一次该时刻」触发。例如实测 01月01日 下午设「明天 18:00 闹钟」（`dayOffset=1`），系统闹钟实际在 **01月01日 18:00（当天几小时后）** 就响，工具却回复「已调用系统时钟设置闹钟：01月02日 18:00」；设 `dayOffset=2`（2 天后）或 `dayOffset=0`（今天）但当天该时刻已过，实际响铃日期也与文案宣称不符。
+  - 兼容边界：既有锁定仪器测试 `DeviceBridgeInstrumentedTest`（`bridgeBuildsAlarmCalendarAndOpenAppIntentsCorrectly`）明确断言 `dayOffset=1` alarm 仍发出 `ACTION_SET_ALARM` 且 `EXTRA_HOUR`/`EXTRA_MINUTES` 为请求值（只断言 Intent 字段，不查返回文案）。因此本轮**保持 `AlarmClock` Intent 字段构造与 `method="calendar"` 分支逐字节不变**，仅修 `alarm` 返回文案的诚实性。
+  - 修复：`alarm` 分支用 `computeTargetTimeMillis(now, hour, minute, dayOffset = null, zone)` 计算系统闹钟真实的下一次触发时刻 `alarmTriggerMillis` 与 `alarmLabel`（对 `dayOffset = null` 自动顺延场景与原 `label` 完全一致）；比较 `targetMillis` 请求日期与 `alarmTriggerMillis` 实际触发日期，不一致时（如 `dayOffset=1` 而今日该时刻尚未到、或 `dayOffset>=2` 多天后、或 `dayOffset=0` 今日时刻已过）在返回文案后附上说明（明确写出系统闹钟「不支持指定日期」、实际触发日期时间 `$alarmLabel` 与请求 `dayOffset` 对应日期，请用户在时钟 App 核对）。
+- **正式 TDD（纯测试仪器 RED，RED 前生产代码 0 改动、无需新钩子）**：
+  - 新仪器测试 `DeviceAlarmDayOffsetHonestyRedTest` 4 项（用 `DeviceBridge` 公开构造注入记录型 `launcher`，绝不真实启动系统时钟）：M1（动态取今天还未到的时刻配 `dayOffset=1`，断言返回 `label` 是真实下一次日期且含「不支持指定日期」，同时断言 Intent `hour`/`minute` 不变）、M2（`dayOffset=2` 与 `12:00` 固定组合，全时段无时间依赖地断言标签为下一次 `12:00` 且披露限制）在旧代码上失败为纯 `java.lang.AssertionError`（实测栈头：文案宣称 `01月02日 18:00` 而实际下一次为 `01月01日 18:00`；宣称 `01月03日 12:00` 而实际为 `01月02日 12:00`）。M3（日历 `method="calendar"` 保留明确 `dayOffset` 日期与开始时间、30 分钟时长）与 M4（`dayOffset=null` 自动顺延标签与原一致、不带多余警告）为正对照通过。共运行 4 项、失败 2 项、通过 2 项、0 错误/崩溃。
+  - 锁定测试文件 SHA-256 = `a95d728b8b53d27b9ff1cc6430e8f426a8a4788eec5aa75b4bb768aabd3b287b`，4 个方法块 SHA-256 在 RED 与 GREEN 间逐字节不变。
+- **GREEN 与回归实测**：锁定新类 **4/4 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试 SHA 不变。既有设备回归：`com.example.dalyoko.harness.DeviceBridgeInstrumentedTest` 6/6、`com.example.dalyoko.harness.AgW4DeviceRedTest` 5/5、`com.example.dalyoko.harness.AgW4SeamGreenTest` 3/3（其中原锁定 `DeviceBridgeInstrumentedTest` 全类原样全过），共 **14/14** 项全部通过。分支全量 JVM **422 项（0 失败、0 错误、2 跳过，87 套件）**、`lintDebug` 0 Error、隔离构建全部通过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C13 -->
