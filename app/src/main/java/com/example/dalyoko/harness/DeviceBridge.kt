@@ -182,20 +182,30 @@ open class DeviceBridge(
             launchOnMain(intent)
             return "已打开日历新建日程：$label「${request.message}」。请在日历页面确认保存后生效。"
         }
+        val zone = java.time.ZoneId.systemDefault()
+        val alarmTriggerMillis = DeviceActionPlanner.computeTargetTimeMillis(
+            System.currentTimeMillis(), request.hour, request.minute, null, zone,
+        )
+        val alarmLabel = DeviceActionPlanner.formatTargetTime(alarmTriggerMillis, zone)
+        val requestedDate = java.time.Instant.ofEpochMilli(targetMillis).atZone(zone).toLocalDate()
+        val actualAlarmDate = java.time.Instant.ofEpochMilli(alarmTriggerMillis).atZone(zone).toLocalDate()
+        val dateMismatchNote = if (requestedDate != actualAlarmDate) {
+            "（注意：系统闹钟接口只支持按下一次时刻定时、不支持指定日期；本次闹钟实际触发日期时间标注为 $alarmLabel，与请求 dayOffset=${request.dayOffset} 对应的 $label 不一致，请在时钟 App 核对。）"
+        } else ""
         val alarm = Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, request.hour)
             .putExtra(AlarmClock.EXTRA_MINUTES, request.minute)
             .putExtra(AlarmClock.EXTRA_MESSAGE, request.message)
             .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
         if (tryLaunch(alarm)) {
-            return "已调用系统时钟设置闹钟：$label「${request.message}」（若时钟弹出确认页，请点确认保存；无需保持 DALYOKO 后台运行）"
+            return "已调用系统时钟设置闹钟：$alarmLabel「${request.message}」（若时钟弹出确认页，请点确认保存；无需保持 DALYOKO 后台运行）$dateMismatchNote"
         }
         val confirmIntent = Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, request.hour)
             .putExtra(AlarmClock.EXTRA_MINUTES, request.minute)
             .putExtra(AlarmClock.EXTRA_MESSAGE, request.message)
         launchOnMain(confirmIntent)
-        return "已打开系统时钟闹钟确认页：$label「${request.message}」，请在时钟页面确认保存。"
+        return "已打开系统时钟闹钟确认页：$alarmLabel「${request.message}」，请在时钟页面确认保存。$dateMismatchNote"
     }
 
     private fun safeFileSegment(raw: String): String =
