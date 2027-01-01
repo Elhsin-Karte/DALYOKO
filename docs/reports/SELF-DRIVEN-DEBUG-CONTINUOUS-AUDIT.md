@@ -118,3 +118,20 @@
 - **GREEN 与回归实测**：锁定新类 **3/3 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试文件 SHA-256 与 RED 字节一致。既有设备回归：`com.example.dalyoko.harness.V86LongContextAndContextInstrumentedTest#d02_normalAndEditableCompactInheritToolScopeAttachmentsSummarySourcesAndUnrestrictedSafe` 1/1、`com.example.dalyoko.harness.PermissionAndCompactInstrumentedTest` 4/4、`com.example.dalyoko.ui.chat.V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，全部通过。分支全量 JVM **410 项（0 失败、0 错误、2 跳过，84 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
 
 <!-- CONT-DEBUG-DOCS:C8 -->
+
+---
+
+## 9. 追加第九轮 C9 更新（本节为最新分支代码提交与测试结果）
+
+- **C9 修复提交（分支代码 tip）**：`a94117e49e69a059280d879f87664955d4ef6b6a`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/a94117e49e69a059280d879f87664955d4ef6b6a ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实状态配对缺陷（C9：跨轮复用工具 id 或被拒 `todo_write` 误配早期成功结果，聊天页任务清单显示从未生效的计划）**：
+  - 根因：`TodoPlanCodec.latestFromPath`（被 `ChatScreen` 的 `val todos = remember(messages) { TodoPlanCodec.latestFromPath(messages) }` 直接用于界面任务清单卡片）先把全分支所有非 `"ERROR:"` 开头的 `TOOL` 消息 `toolCallId` 汇总成一个全局集合 `toolResultIds`，再对每个助手消息里的 `todo_write` 用 `it.id in toolResultIds` 判定「该调用已成功执行」。这没有核对结果行是否属于这次助手调用：
+    - 模型/兼容代理跨轮复用工具 id（很常见：每次响应首个工具调用固定叫 `"call_0"` 或 `"call_1"`）时，后一轮 `todo_write` 被用户拒绝（`"ERROR: Tool call denied by user."`）或参数校验失败未执行（`"ERROR: Invalid tool arguments..."`），却因 id 出现在早一轮成功结果里而被判成功，把**被拒绝/从未生效的计划**显示到用户任务清单上；
+    - 同样地，先前几轮无关工具（如 `files_read`）成功的 `toolCallId` 与后来失败的 `todo_write` 撞 id 时，也会把从未执行成功的 `todo_write` 当作已生效计划返回（本该返回空或上一次真正成功的 `todo_write`）。
+  - 修复：`latestFromPath` 倒序遍历助手消息，只在该助手消息后**紧邻的连续 `TOOL` 消息段**（与 `Timeline.kt` 配对助手与工具结果的规则一致）内按 `toolCallId == call.id` 查找自身结果，且内容不以 `"ERROR:"` 开头才算成功；当前助手消息没有成功的 `todo_write` 结果就继续向前找上一次真正成功执行的 `todo_write`（`AgentPlanFeaturesTest` 的未落库调用忽略、既有顺序契约完全保留）。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 0 改动）**：
+  - 新 JVM 测试 `TodoPlanResultPairingRedTest` 共 4 项：M1（跨轮复用 `"call_0"`，后一轮 `todo_write` 被拒绝仍应显示上一轮成功计划）与 M2（`files_read` 成功结果 `"call_1"` 不得把后一轮失败的 `todo_write` `"call_1"` 变成有效计划，应返回空列表）在旧代码上全部失败为纯断言异常；M3（最近成功计划胜出、忽略失败/未落库尾部）与 M4（同一并行批次兄弟工具失败但 `todo_write` 自身成功仍采用其计划）为正对照，在旧代码上即通过。
+  - 锁定测试文件 SHA-256 = `29bcbcd377798c1d1e43e9fd0e7138c16f4a746622f523a63845aec1124ed748`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。本轮正式 RED/GREEN 全流程**零披露事故**（`disclosures = []`）。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `AgentPlanFeaturesTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **414 项（0 失败、0 错误、2 跳过，85 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`PermissionAndCompactInstrumentedTest` 4/4、`CheckpointScopeTest` 4/4、`AgentClosedLoopInstrumentedTest` 5/5，共 **13/13** 项全过（含 `PermissionAndCompactInstrumentedTest` 中真实 `TaskCoordinator` 跑离线演示 `todo_write` 链的 `demoTodoChainCompletesAndPersistsFinalPlanState`）。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
+
+<!-- CONT-DEBUG-DOCS:C9 -->
