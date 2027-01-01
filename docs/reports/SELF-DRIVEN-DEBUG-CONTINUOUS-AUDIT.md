@@ -488,3 +488,22 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C28 -->
+
+---
+
+## 29. 追加第二十九轮 C29 更新（本节为最新分支代码提交与测试结果）
+
+- **C29 修复提交（分支代码 tip）**：`ae0b3d9b4740c312f8d182c2723ba7d4d4463bc5`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/ae0b3d9b4740c312f8d182c2723ba7d4d4463bc5 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实试做 TXT 结果卡纯文本导出破坏缺陷（C29：`markdownToPlainText` 无围栏状态机致代码注释/幂运算/双下划线/竖线被删且语言标签漏成正文，引用内标题与缩进标题残留 `#`，行内代码与词内 `__` 被整行无差别替换破坏）**：
+  - 影响面：试做结果卡导出 TXT 的唯一转换函数 `TrialFormatChecks.markdownToPlainText`（`TrialResultCardGenerator.generateCard` 在 `format == TXT` 时直接调用它把分支结果 Markdown 写成 `.txt` 交付文件）。科学计算与编程对话是 App 核心场景，代码与行内代码里的 `**`（幂运算）、`__init__`、`|` 被静默删改会改变事实含义。
+  - 根因①（无代码围栏状态机）：旧实现逐行处理，完全不识别 ``` 与 ~~~ 围栏——反引号围栏 ```python 被删掉反引号后把语言标签 `python` 作为孤立正文行漏进 TXT，波浪线围栏 `~~~bash` 整行原样残留；围栏内的代码原文继续被按普通 Markdown 行清洗（`# 注释保留` 变 `注释保留`、`value = a ** b` 变 `value = a  b`、`name = __init__` 变 `name = init`、`left | right` 竖线变空格，RED M1 实测精确复现）。
+  - 根因②（引用/标题顺序颠倒且标题正则只认第 0 列 `#`）：先 `replace(mdHeadingPrefixRegex, "")` 再 `removePrefix("> ")`，对 `> # 引用内标题` 先匹配不到行首 `#` 再剥掉 `> `，残留 `# 引用内标题`；嵌套引用 `> > 嵌套引用` 只剥一层残留 `>`；最多 3 前导空格的合法 ATX 标题（`  # 缩进标题`，与 `MarkdownParser.parseHeading`/`blockContentStart` 契约一致）不剥 `#`；空标题 `#` 与分隔线 `---`/`***`/`___` 残留（RED M2 实测 `ComparisonFailure`）。
+  - 根因③（行内整行无差别 `String.replace`）：不区分行内代码跨度与正文——`` `a**b` `` 被删成 `ab`、`` `x|y` `` 竖线变空格、`` `__init__` `` 变 `init`、行内代码里的字面 `**加粗**` 也被删星号；词内非强调双下划线标识符 `foo__bar__baz` 被 `replace("__","")` 吞成 `foobarbaz`（RED M3 实测 `AssertionError` 精确复现）。
+  - 修复（只改 `TrialSegments.kt` 的 `markdownToPlainText` 并新增私有辅助函数；`parseCsvRecords`、`verifyNonPdf`、`markdownToCsv` 零改动）：①先归一 CRLF/CR 为 LF，引入与 `MarkdownParser.parseFenceOpening`/`isFenceClosing` 一致的围栏状态（0–3 前导空格、反引号围栏信息串含反引号不开围栏、关闭需同字符且长度不小于开启长度且尾部空白）——开启/关闭围栏行不写入正文，围栏内行原样逐字保留；②先循环剥离引用前缀（支持嵌套 `> >` 与 0–3 前导空格），水平分隔线（同 `isHorizontalRule` 规则）跳过不输出，ATX 标题按 0–3 前导空格 + 1–6 个 `#` + 空格/Tab/行尾剥离前缀（空标题输出空行），表格分隔行沿用原 `mdTableDelimRegex` 跳过；③行内扫描按等长反引号串配对行内代码跨度，跨度内部逐字保留（未闭合反引号原样保留），跨度外只删 `**` 与非词内 `__`（两侧均为字母/数字的词内 `__` 保留），`|` 在代码跨度外仍替换为两个空格保持原表格列距习惯，保留 `trimEnd()` 与末尾单个换行输出契约。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 一次干净通过）**：
+  - 新 JVM 测试 `TrialPlainTextExportRedTest` 4 项：M1（CRLF 下反引号/波浪线围栏内容逐字保留、语言标签与围栏行不外漏）、M2（引用内标题/嵌套引用/2 空格缩进标题/空标题/三种分隔线）、M3（行内代码 `` `a**b` ``/`` `x|y` ``/`` `__init__` ``/`` `**加粗**` `` 与词内 `foo__bar__baz` 保留）在旧代码上失败为纯 `java.lang.AssertionError`；M4（普通标题/加粗/表格列距/确定性输出及 `markdownToCsv`+`verifyNonPdf` 联动）正对照通过。共运行 **4 项、失败 3 项（精确 M1–M3）、通过 1 项正对照**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `573a82449e23c70e98b0af0d4abafb03d52a48d0d5ab6e9ea500b1ae95093775`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `TrialSegmentCodecTest`、`TrialSegmentPropertyTest`、C12 锁定 `TrialFormatFenceStateRedTest`、C14 锁定 `TrialFormatCsvQuoteStateRedTest`、`AllocationSpeedBenchmarkTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **481 项（0 失败、0 错误、2 跳过，102 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`V8AcceptanceUiInstrumentedTest` 1/1、`V81AcceptanceAndSearchIntegrationTest` 10/10、`TrialV71SafetyInstrumentedTest` 14/14，共 **25/25** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C29 -->
