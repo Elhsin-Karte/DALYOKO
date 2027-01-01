@@ -391,3 +391,23 @@
 - **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C23 -->
+
+---
+
+## 24. 追加第二十四轮 C24 更新（本节为最新分支代码提交与测试结果）
+
+- **C24 修复提交（分支代码 tip）**：`82c023276deffda91bb562a7b5a08c8f0965f3a5`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/82c023276deffda91bb562a7b5a08c8f0965f3a5 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 DOCX 列表编号导入语义错误（C24：文档工坊导入 Word 列表出现假圆点、有序字母/罗马列表变无序、多级格式错套、三级列表掉出 Markdown 解析）**：
+  - 影响面：`DocxCodec.readToMarkdown` 由文档工坊 `DocumentStudioScreen` 打开 `.docx` 文件调用，把 Word 正文转为 Markdown 供编辑器编辑与 `MarkdownParser` 渲染预览。
+  - 根因①（`numId=0` 与 `numFmt=none` 被强加圆点）：OOXML（ECMA-376）规定 `w:numId w:val="0"` 表示当前段落不应用任何编号（覆盖样式继承编号的官方写法），`w:numFmt w:val="none"` 表示不显示任何编号字符；旧代码查不到 `numId=0` 映射回退 `"bullet"`、`fmt="none"` 走 `else` 分支，两者都被强加上 `- ` 变成圆点列表（RED M1：`expected:<[取消编号段落, 无编号格式段落, 普通段落]> but was:<[- 取消编号段落, - 无编号格式段落, 普通段落]>`）。
+  - 根因②（有序字母/罗马编号降级为无序圆点 + 只读 0 级格式）：旧代码只把 `decimal` 与非标准值 `lowerNumber` 当作有序列表输出 `"1. "`，`lowerLetter`/`upperLetter`/`lowerRoman`/`upperRoman`/`ordinal` 等标准 OOXML 有序格式全部落入 `else` 变成 `- `；同时 `numbering.xml` 解析只记录 `abstractNum` 下 `ilvl="0"` 的 `numFmt`，段落无论 `ilvl` 是几都套用 0 级格式——实测二级为 `decimal` 而一级为 `bullet` 时二级被渲染成 `"  - 嵌套数字"`（RED M2：`expected:<[1. 字母甲,   1. 嵌套数字]> but was:<[- 字母甲,   - 嵌套数字]>`）。
+  - 根因③（`ilvl>=2` 输出 4+ 前导空格导致 App 内掉出列表解析）：旧代码缩进固定 `"  ".repeat(ilvl.coerceIn(0, 5))`，三级列表产生 4 个前导空格；而 App 自身 `MarkdownParser.blockContentStart` 遵循 CommonMark 只接受最多 3 个前导空格（>=4 空格不识别为列表项），导致 Word 三级及以下列表导入后全部变成带原始 `1. `/`- ` 字面符号的普通段落（RED M3 实测第三行 `    1. 三级项` 前导空格为 4）。
+  - 修复（只改 `DocxCodec.kt`，不动 `markdownToDocx` 与表格/节属性逻辑）：`abstractNum` 按每个直接 `lvl` 子节点的 `ilvl` 建立 `Map<Int, String>` 逐级 `numFmt` 表；段落优先取本级 `ilvl` 格式、缺失回退 0 级再回退 `bullet`；`numId == "0"` 或 `fmt == "none"` 不输出标记按普通段落输出；标准有序格式集合（含 `lowerLetter` 等）输出 `"1. "` 保持有序语义；列表缩进收敛为 `ilvl > 0` 统一 2 空格（所有层级前导空格 <=3，均可被 `MarkdownParser.parseListItem` 识别为列表项）。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 一次干净通过）**：
+  - 新 JVM 测试 `DocxListNumberingSemanticsRedTest` 4 项：M1（`numId=0` 与 `numFmt=none` 不变成圆点）、M2（`lowerLetter` 保持有序 `"1. "` 且二级读自身 `decimal` 格式）、M3（`ilvl=2` 前导空格 <=3 且 `parseMarkdown` 全部解析为 `MarkdownList`、0 个含原始编号的 `MarkdownParagraph`）在旧代码上全部失败为纯 `java.lang.AssertionError`；M4（标准十进制多级列表、圆点列表、H1 标题与普通段落）正对照通过。共运行 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `b491c83a1455cca62bf54e630f2171900c270be9255003fb630d077cfeea61d0`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `DocxAndMarkdownEditingTest`、C2 锁定 `DocxTemplateRelUniqueRedJvmTest`、C16 锁定 `DocxTemplateSectPrSelectionRedTest`、C17 锁定 `MarkdownTogglePrefixBoundaryRedTest` 定向 JVM 全过（测试文件 SHA 与方法块 SHA 不变）；分支全量 JVM **462 项（0 失败、0 错误、2 跳过，97 套件，全量前已清空旧 XML 确保全为本次新结果）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`DocumentEngineInstrumentedTest` 3/3、`AgW1DocxAndroidParserSeamTest` 2/2、`DocumentStudioInstrumentedTest` 2/2，共 **7/7** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：
+  - 首次进入 green-push 定向 GREEN 阶段发生生产补丁漏改形参类型导致的纯编译失败（0 测试执行，不冒充 RED、不冒充产品测试失败，测试文件与 4 个方法块 SHA 全程与正式 RED 锁定值逐字节一致）：补丁把 readToMarkdown 内局部变量 numFormats 改为 Map<String, Map<Int, String>> 并更新了调用处，但漏改 paragraphToMarkdown 形参声明 `numFormats: Map<String, String>`，导致 :app:compileDebugKotlin 报 `Argument type mismatch: actual type is 'MutableMap<String, Map<Int, String>>', but 'Map<String, String>' was expected` 并在 30s 后 BUILD FAILED，Gradle 未执行到 testDebugUnitTest（0 个测试运行、0 个新 XML 生成）。本次驱动脚本已在定向 GREEN 前主动清空 app/build/test-results/testDebugUnitTest/TEST-*.xml，因此 parse_class_xml 在缺少新 XML 处立即中止（AssertionError: missing test XML ... (compile failure is not RED or test failure)），未发生类似 C19 的陈旧 RED XML 误读。处理：完整保留并备份首次失败日志为 logs/cont-debug-c24/green-targeted-jvm-gradle-compile-fail-attempt1.log（首轮驱动输出亦保留在后台任务记录），仅用 Edit 将 DocxCodec.kt 第 134 行 paragraphToMarkdown 形参类型改为 `numFormats: Map<String, Map<Int, String>>`（补丁逻辑与测试代码零改动），随后从干净测试 SHA（b491c83a1455cca62bf54e630f2171900c270be9255003fb630d077cfeea61d0）重跑 green-push 全链路。
+
+<!-- CONT-DEBUG-DOCS:C24 -->
