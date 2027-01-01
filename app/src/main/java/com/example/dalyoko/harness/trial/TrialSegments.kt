@@ -430,30 +430,55 @@ object TrialFormatChecks {
         val curRow = mutableListOf<String>()
         val cell = StringBuilder()
         var inQuotes = false
+        var afterClosingQuote = false
         var i = 0
+        fun endField() {
+            curRow.add(cell.toString())
+            cell.setLength(0)
+            afterClosingQuote = false
+        }
+        fun endRow() {
+            endField()
+            rows.add(curRow.toList())
+            curRow.clear()
+        }
         while (i < text.length) {
             val ch = text[i]
             if (inQuotes) {
                 if (ch == '"') {
-                    if (i + 1 < text.length && text[i + 1] == '"') { cell.append('"'); i++ }
-                    else inQuotes = false
-                } else cell.append(ch)
+                    if (i + 1 < text.length && text[i + 1] == '"') {
+                        cell.append('"')
+                        i++
+                    } else {
+                        inQuotes = false
+                        afterClosingQuote = true
+                    }
+                } else {
+                    cell.append(ch)
+                }
             } else {
                 when (ch) {
-                    '"' -> if (cell.isEmpty()) inQuotes = true else return null
-                    ',' -> { curRow.add(cell.toString()); cell.setLength(0) }
-                    '\n' -> {
-                        curRow.add(cell.toString().removeSuffix("\r")); cell.setLength(0)
-                        rows.add(curRow.toList()); curRow.clear()
+                    '"' -> {
+                        if (cell.isNotEmpty() || afterClosingQuote) return null
+                        inQuotes = true
                     }
-                    else -> cell.append(ch)
+                    ',' -> endField()
+                    '\n' -> endRow()
+                    '\r' -> {
+                        endRow()
+                        if (i + 1 < text.length && text[i + 1] == '\n') i++
+                    }
+                    else -> {
+                        if (afterClosingQuote) return null
+                        cell.append(ch)
+                    }
                 }
             }
             i++
         }
         if (inQuotes) return null
-        if (cell.isNotEmpty() || curRow.isNotEmpty()) {
-            curRow.add(cell.toString().removeSuffix("\r"))
+        if (cell.isNotEmpty() || curRow.isNotEmpty() || afterClosingQuote) {
+            endField()
             rows.add(curRow.toList())
         }
         return rows
