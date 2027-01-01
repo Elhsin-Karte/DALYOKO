@@ -220,8 +220,14 @@ private fun startsBlock(lines: List<String>, index: Int): Boolean {
         parseListItem(line) != null
 }
 
-private fun isSingleLineMathBlock(line: String): Boolean =
-    line.length >= 4 && line.startsWith("$$") && line.endsWith("$$")
+private fun isSingleLineMathBlock(line: String): Boolean {
+    if (line.length < 4 || !line.startsWith("$$") || !line.endsWith("$$")) return false
+    var candidate = line.indexOf("$$", 2)
+    while (candidate >= 0 && isEscapedAt(line, candidate)) {
+        candidate = line.indexOf("$$", candidate + 1)
+    }
+    return candidate == line.length - 2
+}
 
 private fun blockContentStart(line: String): Int? {
     var index = 0
