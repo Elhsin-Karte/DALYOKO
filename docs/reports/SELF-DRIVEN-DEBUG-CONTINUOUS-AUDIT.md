@@ -173,3 +173,20 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 零失败尝试（`disclosures = []`）；GREEN 前用脚本预检全部补丁锚点次数（初稿发现 2 处锚点文本/循环变量名问题，未执行任何构建即修正并验证 8 锚点各恰好匹配 1 次）。
 
 <!-- CONT-DEBUG-DOCS:C11 -->
+
+---
+
+## 12. 追加第十二轮 C12 更新（本节为最新分支代码提交与测试结果）
+
+- **C12 修复提交（分支代码 tip）**：`ac0b9b223be8450ea3f0e7590f0e0bec97800022`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/ac0b9b223be8450ea3f0e7590f0e0bec97800022 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实格式校验误判（C12：试做分支 Markdown 验证与结果卡把合法闭合的代码块误判为围栏未闭合）**：
+  - 根因：`TrialFormatChecks.verifyNonPdf` 的 `MD` 分支用 `text.lines().count { it.trimStart().startsWith("```") }` 行数奇偶判定围栏是否闭合。它被 `TrialManager` 分支修改文件验证（直接决定 `LEVEL_PASS` / `LEVEL_FAIL`）与 `TrialResultCardGenerator` 结果卡 `.md` 有效性检查共同调用。该计数规则违背 CommonMark 与 App 自身 `parseFenceOpening`/`isFenceClosing`：①闭合围栏后带非空文字的行（如代码块内演示的 ` ```not-a-closing-fence `）根本不是闭合围栏，却被多算 1 个；②四反引号开启的外块里的三反引号行不满足长度 ≥ 4，不会闭合外块，却被重复计数；③信息串含反引号的 ` ``` `code` ` 行按规则不是围栏起始（`parseMarkdown` 解析为普通段落、0 个代码块），却被当成未闭合围栏；④完全不识别 `~~~` 波浪号围栏（未闭合波浪号围栏被当成闭合放过）。
+  - 修复：新增 `hasUnclosedMarkdownFence(text)` 状态机，规则与 `MarkdownParser` 对齐（≤3 前导空格、`` ` `` 或 `~` 连续 ≥3 个、反引号围栏信息串不含反引号、闭合要求同字符、长度 ≥ 开启长度且后缀全为空白），只在 EOF 时仍有开启围栏才判未闭合。真正未闭合反引号围栏仍拒绝（保留既有锁定测试 `TrialSegmentCodecTest` 断言），不误伤合法嵌套示例与后缀演示文本。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 0 改动）**：
+  - 正式生效的 RED（v2）：新 JVM 测试 `TrialFormatFenceStateRedTest` 4 项中 M1（非闭合后缀行不误判闭合，且真正未闭合带后缀围栏仍判未闭合）、M2（四反引号块内三反引号行不误闭合，同时断言与 `parseMarkdown` 的 `MarkdownCodeBlock` 数量一致）、M3（含反引号信息串行按 `parseMarkdown` 为段落不算开启围栏，且未闭合波浪号围栏仍判未闭合）全部纯 `AssertionError` 失败（`assertionOnly = true`，0 error），M4 正对照（反引号真未闭合仍拒、反引号闭合过、波浪号闭合过，旧代码与修复后均成立）通过。`productionCodeModifiedBeforeRed = false`（`git diff --quiet` 断言）。
+  - 锁定测试文件 SHA-256 = `954f4c4b8f35f87aba84b1c47157b096f1af824c47e6c7ae490d03b1d6f3f7a2`，4 个测试方法块 SHA-256 在 RED v2 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `TrialSegmentCodecTest`、`CsvFormulaSafetyTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **422 项（0 失败、0 错误、2 跳过，87 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`TrialV71SafetyInstrumentedTest` 14/14、`V7AcceptanceInstrumentedTest` 4/4、`TrialV72DataIntegrityInstrumentedTest` 8/8，共 **26/26** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露（首轮 RED v1 未通过干净门禁，不冒充正式 RED，已完整留痕）**：
+  - 首轮 RED（v1）未通过脚本干净门禁（不冒充正式 RED）：v1 在旧生产代码上运行 4 项、纯 AssertionError 失败 4 项、0 error、生产代码 0 改动；M1/M2/M3 三个目标按预期失败（M1 在测试行 17、M2 在行 25、M3 在行 35），但正对照 M4 也在测试行 41 失败——原因是测试作者把两条『新状态机才满足』的负向断言（未闭合 ~ 波浪号围栏须判未闭合、以及含非闭合后缀行导致旧奇偶计数凑成偶数的块）误放进了正对照，而旧代码对 ~ 围栏不计数、奇偶计数凑偶判通过。处理：未删除任何产品验证断言，仅把这 2 条负向断言分别移入本来就失败的 RED 目标方法 M3、M1（固定测试方法名不变），M4 只保留在旧代码与修复后都成立的 3 条断言（反引号未闭合拒绝、反引号闭合通过、波浪号闭合通过）。v1 测试文件备份、v1 verified-red 摘要与首轮失败日志均保存在 logs/cont-debug-c12/（test-v1-not-clean.kt、verified-red-v1-not-clean.json、red-v1-jvm-gradle-4-failed.log）。随后在 RED 前生产代码仍 0 改动的干净状态下重跑正式纯测试 RED v2：4 项中 M1/M2/M3 共 3 项纯 AssertionError 失败、M4 正对照通过、0 error，正式锁定该 v2 测试文件 SHA 与方法块 SHA 后完成 GREEN。
+
+<!-- CONT-DEBUG-DOCS:C12 -->
