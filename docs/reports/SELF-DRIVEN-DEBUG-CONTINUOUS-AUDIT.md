@@ -78,3 +78,23 @@
   - RED（仅加默认 `null` 的 `encryptCipherInitHookForTest` 字段与空调用点，业务零改动）：目标方法 `c6_resaveAfterKeyPermanentlyInvalidatedMustRebuildAliasAndSucceed` 失败为纯 AssertionError（断言栈头实测：`java.lang.AssertionError: ...实际异常=KeyPermanentlyInvalidatedException`），2 个正对照（非永久失效 `InvalidKeyException` 仍失败且不覆盖旧密文/不增版本、正常存取/清除版本递增语义）通过。锁定测试文件 SHA-256 = `1141a309702949be6b81170c83f430e718cc1c317374ad68d4e60facbf387838`，方法块 SHA-256 在 RED/GREEN 间不变（记录于 `logs/cont-debug-c6/verified-red-summary.json`）。
   - GREEN：锁定测试类 **3/3 × 3 个独立进程（每次前 `pm clear` 隔离包）全部通过**（自愈后真实 Keystore 重新加解密读回新 Key、版本恰增 1），测试文件 SHA-256 与 RED 字节一致。既有 `AgW1ApiKeyStoreRedTest`（2/2，含并发保存版本与解密失败不删密文契约）与 `SendSnapshotInstrumentedTest`（4/4）设备回归通过；全量 JVM **406 项（0 失败、0 错误、2 跳过，83 套件）** 与 `lintDebug` 0 Error 通过。
   - **诚实披露**：首次 GREEN 隔离构建因补丁脚本在 `generateFreshKey` 头部拼接时前缀区间未对齐，产生重复 `val alias`/`val generator` 声明导致**纯编译失败（0 测试执行）**，在跑任何 GREEN 测试前已去重修正，上述结果均来自随后干净通过的真实编译与测试运行。
+
+---
+
+## 7. 追加第七轮 C7 更新（本节为最新分支代码提交与测试结果）
+
+- **C7 修复提交（分支代码 tip）**：`e33cdc1f9fe73ce01c8c456384205e659645862d`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/e33cdc1f9fe73ce01c8c456384205e659645862d ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 Bug（C7：工具结果尾部未完结分支在分支对比与全分支导出中整支消失）**：
+  - 根因：`TaskCoordinator` 中工具消息以 `role = TOOL` 真实节点串在 `parentId` 链上（`appendMessage` 会把 `currentLeafId` 更新到这些节点），而正常代码路径会让分支末端停在 `TOOL` 行：`MAX_STEPS` 达到步数上限（`AgentEngine` 在发完最后一批工具结果后直接返回）、死循环熔断 `TOOL_ERROR`、工具结果落库后下一轮模型请求网络/预算异常或用户停止；此外每次工具后续模型回复尚在 `STREAMING`（`partial` 行状态为 `STREAMING`）时该分支也处于工具尾部。
+  - `listLeafSummaries` 原先把所有非流式消息（含 `TOOL`）的父 id 放入 `parentIdsWithActiveChild`（排除其父 `A1`/`T_{k-1}`），但候选叶又加 `it.role != MessageRoles.TOOL` 把 `TOOL` 自身排除——父被儿子排除、儿子被角色过滤排除，结果整条分支从叶列表中消失。连带 `BranchCompareSheet` 漏列分支（全处于此状态时误显「当前还没有可对比的分支消息」）且当前分支 `isCurrent` 不成立、`ConversationExporter.exportAllBranches` 漏导出该分支（全部分支处于此状态时输出「暂无分支消息记录」）、`exportBranch` 头部 `分支数` 少算。另外 `currentLeafId` 指向 `STREAMING` 草稿行时原 `isCurrent = leaf.id == currentLeafId` 也永远不匹配其所属非流式叶分支。
+  - 修复：`listLeafSummaries` 按**全部非流式节点**计算图叶子（去掉 `role != TOOL` 过滤），`leafId` 保留真实非流式末端 id 使 `reconstructBranchPath` / `compareBranches` / `exportAllBranches` 还原完整根到叶路径（含工具调用与工具结果），`isCurrent` 在 `currentLeafId` 为流式草稿时映射到其唯一无分叉非流式叶祖先。`BranchCompareSheet`「切换到左/右分支」改用新增 `ChatViewModel.selectBranchLeaf`（允许切到非流式真实分支末端；`Timeline` 与 `TurnPlan` 原生支持工具尾部叶，`planTurn` 亦有专门投影修复），原 `vm.select` 的「完整问答才可手动选为位置」契约与 `BranchExplorer` 完全不变。
+- **正式 TDD（纯测试 RED，RED 前生产代码 0 改动）与测试锁定**：
+  - 新 JVM 测试 `BranchToolLeafVisibilityRedTest` 共 4 项：3 个目标用例（工具尾 `MAX_STEPS`/停止叶、工具后续 `STREAMING` 续轮期间分支保留与当前标记、普通分支与工具尾分支并存时的 `exportAllBranches`/`exportBranch` 分支数/`compareBranches`）在旧代码上全部失败为纯断言异常（`assertionOnly=true`，0 error，正对照完整问答分支 1 项通过）。
+  - 最终生效的纯测试 RED 锁定测试文件 SHA-256 = `fcb4ee68b782f01142e675bec1ea5194221d94f4ccaa8e9a534d233ec4692930`，4 个测试方法块 SHA-256 在 RED v2 与 GREEN/提交后 HEAD 间逐字节一致（记录于 `logs/cont-debug-c7/verified-red-summary.json` 与 `cont-debug-c7-summary.json`）。
+- **诚实披露（测试夹具参数修正 v1→v2 全流程留痕，断言与期望值零改动）**：
+  - 首版测试 v1（SHA-256 `9ef748e7f171e76c9ba46e0fbf9cdf66cb740c6c96956f45be4a15dba0ef5fdd`，摘要备份于 `logs/cont-debug-c7/verified-red-summary-v1.json`）的纯测试 RED 同样 3 红 1 正对照通过；首次 GREEN 尝试中 `listLeafSummaries` 核心断言与 3 个既有 JVM 回归类（`BranchCompareTest` 5/5、`ConversationExporterTest` 6/6、`BranchAndSegmentReviewJvmTest` 4/4）已全部通过，仅剩 M2 第 83 行与 M3 第 110 行两处断言失败。
+  - 根因是**测试夹具自身传参错误**：这两处在方法后半段调用 `ConversationExporter.exportAllBranches(conversation = null, ...)` 并断言输出含「当前活跃分支」标签；而导出器只从 `conversation?.currentLeafId` 取当前叶（`conversation = null` 时恒为 `null`，不存在可标记的当前分支），并非产品缺陷。
+  - 处理：**未改、未删、未放宽任何 `assert` 行或期望值**，只把这两处 `exportAllBranches` 的第一个参数从 `null` 改为携带对应真实 `currentLeafId` 的 `ConversationEntity` 夹具（M2 用流式草稿 `mB_s1`，顺带覆盖流式草稿映射；M3 用工具尾 `fork_tool_c7`）。脚本已重构 v1 字节并验证 SHA-256 与 v1 记录完全相等，且逐行比对确认 v1/v2 全部 `assert` 行集合完全一致（M1 与 M4 方法块 SHA-256 与 v1 相等）。随后用 `git apply -R` 临时撤下全部 4 个生产文件修复、`git diff --quiet` 确认生产树回到基线，重跑**修正后的纯测试 RED v2**（仍 3 红 1 正对照，测试 SHA 变为 `fcb4ee68b782f01142e675bec1ea5194221d94f4ccaa8e9a534d233ec4692930`），再 `git apply` 恢复生产修复并逐文件验证 SHA 与修复态完全一致后才跑 GREEN v2。两轮 RED 与首次 GREEN 日志、v1 测试源码与 v1 摘要均保留在 `logs/cont-debug-c7/`。
+- **GREEN 与回归实测**：目标新类 4/4 及上述 3 个既有 JVM 回归类全过（锁定测试 SHA 与方法块 SHA 与 RED v2 一致）；分支全量 JVM **410 项（0 失败、0 错误、2 跳过，84 套件）**、`lintDebug` 0 Error、隔离 `assembleDebug`/`assembleDebugAndroidTest` 全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`DemoExperienceInstrumentedTest` 2/2、`PermissionAndCompactInstrumentedTest` 4/4、`StrictAttachmentBudgetUiAndExampleInstrumentedTest` 2/2，共 **8/8** 项全过。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
+
+<!-- CONT-DEBUG-DOCS:C7 -->
