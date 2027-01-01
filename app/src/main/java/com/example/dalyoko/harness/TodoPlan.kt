@@ -80,7 +80,13 @@ object TodoPlanCodec {
             }
             sb.append("\n[$mark] ${item.content}")
         }
-        sb.append("\nContinue executing the remaining steps; call todo_write again whenever a step finishes or the plan changes.")
+        if (items.isNotEmpty() && items.all { it.status == TodoStatus.COMPLETED }) {
+            sb.append("\nAll planned steps are complete. Summarize the results and stop; do not continue executing completed steps.")
+        } else if (items.isEmpty()) {
+            sb.append("\nTodo list is empty. Create new steps with todo_write only if needed; otherwise answer the user directly.")
+        } else {
+            sb.append("\nContinue executing the remaining steps; call todo_write again whenever a step finishes or the plan changes.")
+        }
         return sb.toString()
     }
 

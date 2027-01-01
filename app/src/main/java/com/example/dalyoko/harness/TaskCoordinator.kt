@@ -529,6 +529,8 @@ class TaskCoordinator(
                     )
                     withContext(com.example.dalyoko.data.budget.AttemptContextElement(budgetMeta)) {
                     engine.run(initial, onMessage = msgHandler@{ msg ->
+                val clientMsgId = msg.clientMessageId
+                if (clientMsgId != null && db.messageDao().get(clientMsgId) != null) return@msgHandler
                 if (msg.role == AgentRole.USER) {
                     // Steer user message: keep partial streamed text as its own node, then hang steer underneath.
                     partial?.let { p ->
@@ -537,7 +539,7 @@ class TaskCoordinator(
                         parent = flushed.id
                     }
                     partial = null; lastSave = 0; text.clear(); thinking.clear()
-                    val steerRow = MessageEntity(newId(), id, parent, MessageRoles.USER, msg.content, runId = run,
+                    val steerRow = MessageEntity(msg.clientMessageId ?: newId(), id, parent, MessageRoles.USER, msg.content, runId = run,
                         model = plan.actualModel, createdAt = now(), status = "COMPLETED")
                     persistRunMessage(steerRow)
                     parent = steerRow.id
@@ -546,11 +548,12 @@ class TaskCoordinator(
                     return@msgHandler
                 }
                 currentCoroutineContext().ensureActive()
-                val row = (partial ?: assistant()).copy(
+                val baseRow = (partial ?: assistant()).copy(
                     role = if (msg.role == AgentRole.TOOL) MessageRoles.TOOL else MessageRoles.ASSISTANT,
                     status = "COMPLETED", content = msg.content, reasoningContent = msg.reasoningContent.ifBlank { null },
                     toolCallsJson = encodeToolCalls(msg.toolCalls), toolCallId = msg.toolCallId, usageJson = msg.usageJson,
                 )
+                val row = if (partial == null && msg.clientMessageId != null) baseRow.copy(id = msg.clientMessageId) else baseRow
                 if (msg.role == AgentRole.TOOL) {
                     val metaDetail = org.json.JSONObject()
                         .put("v", 1)

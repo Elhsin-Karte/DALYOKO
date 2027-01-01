@@ -300,8 +300,8 @@ object DocxCodec {
                     val el = nodes.item(i) as? Element ?: continue
                     if (localName(el) != "Relationship") continue
                     val id = el.getAttribute("Id").orEmpty()
-                    if (id.isBlank() || id in hyperlinks.keys || !seenIds.add(id)) continue
                     val type = el.getAttribute("Type").orEmpty()
+                    if (id.isBlank() || id in hyperlinks.keys || type.substringAfterLast('/') == "hyperlink" || !seenIds.add(id)) continue
                     val target = el.getAttribute("Target").orEmpty()
                     val mode = el.getAttribute("TargetMode").orEmpty()
                     append("<Relationship Id=\"").append(esc(id)).append("\" Type=\"").append(esc(type)).append("\" Target=\"").append(esc(target)).append("\"")

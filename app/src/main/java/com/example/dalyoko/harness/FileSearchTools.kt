@@ -2,15 +2,16 @@ package com.example.dalyoko.harness
 
 import java.io.File
 import java.io.IOException
+import java.math.BigDecimal
 import java.util.regex.PatternSyntaxException
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /** Bounded, sandbox-safe glob matcher supporting **, *, ? without regex injection. */
@@ -58,10 +59,27 @@ internal object WorkspaceGlob {
     }
 }
 
-internal fun ToolArguments_int(args: kotlinx.serialization.json.JsonObject, key: String, default: Int, min: Int, max: Int): Int {
-    val raw = (args[key] as? JsonPrimitive)?.intOrNull ?: return default
-    if (raw < min || raw > max) throw IllegalArgumentException("$key 必须在 $min..$max 之间（收到 $raw）")
-    return raw
+internal fun ToolArguments_intOrNull(args: JsonObject, key: String, min: Int, max: Int): Int? {
+    val el = args[key] ?: return null
+    if (el is JsonNull) return null
+    val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("$key 必须是整数")
+    if (prim.isString) throw IllegalArgumentException("$key 必须是整数（不接受字符串或布尔值）")
+    val dec = try {
+        BigDecimal(prim.content)
+    } catch (_: NumberFormatException) {
+        throw IllegalArgumentException("$key 必须是合法整数（收到 ${prim.content}）")
+    }
+    val value = try {
+        dec.intValueExact()
+    } catch (_: ArithmeticException) {
+        throw IllegalArgumentException("$key 必须是 $min..$max 范围内的精确整数（收到 ${prim.content}）")
+    }
+    if (value < min || value > max) throw IllegalArgumentException("$key 必须在 $min..$max 之间（收到 $value）")
+    return value
+}
+
+internal fun ToolArguments_int(args: JsonObject, key: String, default: Int, min: Int, max: Int): Int {
+    return ToolArguments_intOrNull(args, key, min, max) ?: default
 }
 
 class FileGlobTool(
@@ -186,17 +204,37 @@ class FileGrepTool(
                 }
         }
 
-        val itemsJson = ArrayList<String>()
+        val items = ArrayList<JsonObject>()
         var skippedFiles = 0
         var matchCounter = 0
         var nextOffset: Int? = null
         var truncated = false
-        var usedBytes = 0
-        val envelopeReserve = 220 + basePath.length * 6 + query.length * 2
+        val budgetSkippedUpperBound = targetRels.size
+
+        fun matchObj(rel: String, lineNo: Int, column: Int, snippet: String): JsonObject = buildJsonObject {
+            put("path", rel)
+            put("line", lineNo)
+            put("column", column)
+            put("text", snippet)
+        }
+
+        fun renderGrep(list: List<JsonObject>, skipped: Int, nextOff: Int?, trunc: Boolean): String = buildJsonObject {
+            put("matches", buildJsonArray { list.forEach { add(it) } })
+            put("returned", list.size)
+            put("skippedFiles", skipped)
+            put("nextOffset", nextOff?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("truncated", trunc)
+        }.toString()
+
+        fun fitsBudget(candidate: List<JsonObject>): Boolean {
+            val completeBytes = renderGrep(candidate, budgetSkippedUpperBound, null, false).toByteArray(Charsets.UTF_8).size
+            if (completeBytes > maxBytes) return false
+            val truncatedBytes = renderGrep(candidate, budgetSkippedUpperBound, Int.MAX_VALUE, true).toByteArray(Charsets.UTF_8).size
+            return truncatedBytes <= maxBytes
+        }
 
         scan@ for (rel in targetRels.sorted()) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            // Bug 17: read raw bytes up to exact 256 KiB cap instead of ws.readText which clamps to 64 KiB preview limit.
             val bytes = runCatching { ws.readBytesIfExists(rel, MAX_GREP_FILE_BYTES.toLong()) }.getOrNull()
             if (bytes == null || bytes.isEmpty() || !com.example.dalyoko.harness.trial.TrialFormatChecks.isUtf8Text(bytes)) {
                 skippedFiles++
@@ -212,80 +250,94 @@ class FileGrepTool(
                 val matchEnd = m.range.last + 1
                 val currentIdx = matchCounter++
                 if (currentIdx < offset) continue
-                if (itemsJson.size >= limit) {
+                if (items.size >= limit) {
                     nextOffset = currentIdx
                     truncated = true
                     break@scan
                 }
-                var snippet = centeredSnippet(line, matchStart, matchEnd, MAX_SNIPPET_CHARS)
-                var entryStr = matchEntryJson(rel, lineNo, snippet, matchStart + 1)
-                var entryBytes = entryStr.toByteArray(Charsets.UTF_8).size + 1
-                if (envelopeReserve + usedBytes + entryBytes > maxBytes) {
-                    if (itemsJson.isNotEmpty()) {
-                        nextOffset = currentIdx
-                        truncated = true
-                        break@scan
-                    }
-                    // Single item larger than budget: shrink snippet around match until it fits (guarantees progress).
-                    var chars = snippet.length
-                    while (chars > 8 && envelopeReserve + usedBytes + entryBytes > maxBytes) {
-                        chars = (chars * 3) / 4
-                        snippet = centeredSnippet(line, matchStart, matchEnd, chars)
-                        entryStr = matchEntryJson(rel, lineNo, snippet, matchStart + 1)
-                        entryBytes = entryStr.toByteArray(Charsets.UTF_8).size + 1
-                    }
-                    if (envelopeReserve + usedBytes + entryBytes > maxBytes) {
-                        nextOffset = currentIdx + 1
-                        truncated = true
-                        break@scan
+                val snippet = centeredSnippet(line, matchStart, matchEnd, MAX_SNIPPET_CHARS)
+                val entry = matchObj(rel, lineNo, matchStart + 1, snippet)
+                if (fitsBudget(items + entry)) {
+                    items.add(entry)
+                    continue
+                }
+                if (items.isNotEmpty()) {
+                    nextOffset = currentIdx
+                    truncated = true
+                    break@scan
+                }
+                var bestEntry: JsonObject? = null
+                val maxCap = minOf(MAX_SNIPPET_CHARS, line.length)
+                for (cap in maxCap downTo 0) {
+                    val cand = matchObj(rel, lineNo, matchStart + 1, centeredSnippet(line, matchStart, matchEnd, cap))
+                    if (fitsBudget(listOf(cand))) {
+                        bestEntry = cand
+                        break
                     }
                 }
-                itemsJson.add(entryStr)
-                usedBytes += entryBytes
+                if (bestEntry != null) {
+                    items.add(bestEntry)
+                    continue
+                }
+                val minEntry = matchObj(rel, lineNo, matchStart + 1, "")
+                val minBytes = renderGrep(listOf(minEntry), budgetSkippedUpperBound, Int.MAX_VALUE, true)
+                    .toByteArray(Charsets.UTF_8).size
+                return buildJsonObject {
+                    put("matches", buildJsonArray {})
+                    put("returned", 0)
+                    put("skippedFiles", skippedFiles)
+                    put("nextOffset", JsonPrimitive(currentIdx))
+                    put("truncated", true)
+                    put("error", "OUTPUT_BUDGET_TOO_SMALL")
+                    put("minimumRequiredBytes", minBytes)
+                }.toString()
             }
         }
-        if (!truncated) {
-            // Finished full scan: if there were leftover matches after offset+collected (e.g. break not taken), none remain.
-            nextOffset = null
-        }
 
-        val result = buildJsonObject {
-            put("matches", buildJsonArray {
-                itemsJson.forEach { add(kotlinx.serialization.json.Json.parseToJsonElement(it)) }
-            })
-            put("returned", itemsJson.size)
-            put("skippedFiles", skippedFiles)
-            put("nextOffset", nextOffset?.let { JsonPrimitive(it) } ?: JsonNull)
-            put("truncated", truncated)
-        }.toString()
-        return result
+        return renderGrep(items, skippedFiles, if (truncated) nextOffset else null, truncated)
     }
 
-    private fun matchEntryJson(rel: String, lineNo: Int, snippet: String, column: Int): String = buildJsonObject {
-        put("path", rel)
-        put("line", lineNo)
-        put("column", column)
-        put("text", snippet)
-    }.toString()
-
-    /** Snippet of length <= maxChars centered on [matchStart, matchEnd) so the matched text is never sliced out when it fits. */
+    /** Code-point-safe snippet of at most about [maxChars] chars; ellipses never replace body characters or split surrogate pairs. */
     private fun centeredSnippet(line: String, matchStart: Int, matchEnd: Int, maxChars: Int): String {
         val n = line.length
-        val mLen = (matchEnd - matchStart).coerceAtLeast(0)
-        if (maxChars <= 0) return ""
-        if (n <= maxChars) return line
-        val cap = maxChars.coerceAtMost(n)
+        if (n == 0 || maxChars <= 0) return ""
+        val ms = matchStart.coerceIn(0, n)
+        val me = matchEnd.coerceIn(ms, n)
+        val mLen = me - ms
+        val cap = minOf(maxChars, n)
+
+        fun leftBound(idx: Int): Int {
+            var s = idx.coerceIn(0, n)
+            if (s > 0 && s < n && line[s].isLowSurrogate() && line[s - 1].isHighSurrogate()) s--
+            return s
+        }
+
+        fun rightBound(idx: Int): Int {
+            var e = idx.coerceIn(0, n)
+            if (e > 0 && e < n && line[e].isLowSurrogate() && line[e - 1].isHighSurrogate()) e++
+            return e
+        }
+
+        val s: Int
+        val e: Int
         if (cap >= mLen) {
             val extra = cap - mLen
-            var s = (matchStart - extra / 3).coerceIn(0, n - cap)
-            if (s + cap < matchEnd) s = (matchEnd - cap).coerceIn(0, n - cap)
-            var body = line.substring(s, s + cap)
-            if (s < matchStart && s > 0) body = "…" + body.drop(1)
-            if (s + cap > matchEnd && s + cap < n) body = body.dropLast(1) + "…"
-            return body
+            var start = (ms - extra / 3).coerceIn(0, (n - cap).coerceAtLeast(0))
+            if (start > ms) start = ms
+            if (start + cap < me) start = (me - cap).coerceAtLeast(0)
+            s = leftBound(start)
+            var end = minOf(n, s + cap)
+            if (end < me) end = me
+            e = rightBound(end)
+        } else {
+            val window = cap.coerceAtLeast(2)
+            val start = (ms - window / 3).coerceIn(0, (n - window).coerceAtLeast(0))
+            s = leftBound(start)
+            e = rightBound(minOf(n, s + window))
         }
-        val s2 = matchStart.coerceIn(0, n - cap)
-        return line.substring(s2, s2 + cap)
+        val prefix = if (s > 0) "…" else ""
+        val suffix = if (e < n) "…" else ""
+        return prefix + line.substring(s, e) + suffix
     }
 
     companion object {
@@ -304,13 +356,14 @@ class FileReadRangeTool(
 ) : Tool {
     override val spec = ToolSpec(
         name = TOOL_NAME,
-        description = "Read specific lines of a workspace UTF-8 text file with startLine (1-based), optional endLine, limit and maxBytes caps. Returns lines with numbers plus nextStartLine and eof for pagination.",
+        description = "Read specific lines of a workspace UTF-8 text file with startLine (1-based), optional endLine, limit, nextColumn cursor and maxBytes caps. Returns lines with numbers plus nextStartLine, eof and (for long lines) lineTruncated/resumeLine/resumeColumn without losing characters.",
         parametersJson = """
             {
               "type": "object",
               "properties": {
                 "path": {"type": "string", "description": "File path relative to workspace root"},
                 "startLine": {"type": "integer", "minimum": 1, "default": 1},
+                "nextColumn": {"type": "integer", "minimum": 1, "default": 1, "description": "Optional 1-based UTF-16 column to resume startLine from (used with lineTruncated/resumeLine/resumeColumn for long lines)"},
                 "endLine": {"type": "integer", "minimum": 1, "description": "Optional inclusive last line"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100},
                 "maxBytes": {"type": "integer", "minimum": 128, "maximum": 32768, "default": 12288}
@@ -322,15 +375,25 @@ class FileReadRangeTool(
         risk = ToolRisk.READ_ONLY,
     )
 
+    private data class RangeCursor(
+        val eof: Boolean,
+        val nextStartLine: Int?,
+        val nextColumn: Int?,
+        val lineTruncated: Boolean,
+        val resumeLine: Int?,
+        val resumeColumn: Int?,
+        val reportedEndLine: Int,
+    )
+
     override suspend fun execute(argumentsJson: String): String {
         val args = ToolArguments.parseObject(argumentsJson)
         val rawPath = args.string("path")?.trim().orEmpty()
         if (rawPath.isBlank()) throw IllegalArgumentException("files_read_range requires a path")
         val startLine = ToolArguments_int(args, "startLine", 1, 1, 10_000_000)
-        val endLine = (args["endLine"] as? JsonPrimitive)?.intOrNull?.also {
+        val endLine = ToolArguments_intOrNull(args, "endLine", 1, 10_000_000)?.also {
             if (it < startLine) throw IllegalArgumentException("endLine 不能小于 startLine")
-            if (it > 10_000_000) throw IllegalArgumentException("endLine 过大")
         }
+        val reqCol = ToolArguments_intOrNull(args, "nextColumn", 1, 10_000_000) ?: 1
         val limit = ToolArguments_int(args, "limit", 100, 1, 300)
         val maxBytes = ToolArguments_int(args, "maxBytes", 12_288, 128, 32_768)
 
@@ -342,82 +405,158 @@ class FileReadRangeTool(
         if (file.length() > MAX_SOURCE_FILE_BYTES) throw IllegalArgumentException("文件超过 8 MiB 范围读取上限：$rawPath")
         val canonicalRel = ws.relativePath(file)
 
-        val linesOut = ArrayList<String>()
+        fun renderRange(items: List<String>, cursor: RangeCursor): String = buildJsonObject {
+            put("path", canonicalRel)
+            put("startLine", startLine)
+            put("endLine", cursor.reportedEndLine)
+            put("lines", buildJsonArray { items.forEach { add(JsonPrimitive(it)) } })
+            put("eof", cursor.eof)
+            put("nextStartLine", cursor.nextStartLine?.let { JsonPrimitive(it) } ?: JsonNull)
+            if (cursor.nextColumn != null && cursor.nextColumn > 1) put("nextColumn", cursor.nextColumn)
+            if (cursor.lineTruncated) {
+                put("lineTruncated", true)
+                cursor.resumeLine?.let { put("resumeLine", it) }
+                cursor.resumeColumn?.let { put("resumeColumn", it) }
+            }
+            put("maxBytes", maxBytes)
+        }.toString()
+
+        fun fullCursor(lineNum: Int, fileHasMore: Boolean) = RangeCursor(
+            eof = !fileHasMore,
+            nextStartLine = if (fileHasMore) lineNum + 1 else null,
+            nextColumn = null,
+            lineTruncated = false,
+            resumeLine = null,
+            resumeColumn = null,
+            reportedEndLine = lineNum,
+        )
+
+        fun partialCursor(lineNum: Int, endOffset: Int, fileHasMore: Boolean) = RangeCursor(
+            eof = false,
+            nextStartLine = if (fileHasMore) lineNum + 1 else lineNum,
+            nextColumn = if (fileHasMore) null else endOffset + 1,
+            lineTruncated = true,
+            resumeLine = lineNum,
+            resumeColumn = endOffset + 1,
+            reportedEndLine = lineNum,
+        )
+
+        fun bytesOf(s: String) = s.toByteArray(Charsets.UTF_8).size
+
+        val items = ArrayList<String>()
         var lineNo = 0
-        var lastConsumed = startLine - 1
-        var hitFileEof = false
-        var stoppedAfterPullWithoutAdd = false
-        var usedBytesSum = 0
-
-        val reserveBytes = 140 + canonicalRel.toByteArray(Charsets.UTF_8).size * 2
-
-        fun lineEntry(lineNum: Int, text: String): String = "$lineNum: $text"
+        var currentOutput: String? = null
 
         file.inputStream().bufferedReader(Charsets.UTF_8).use { br ->
-            while (true) {
-                // Stop on limit/endLine BEFORE pulling another line so lastConsumed always tracks last returned line.
-                if (linesOut.size >= limit) break
-                if (endLine != null && lastConsumed >= endLine) break
-                val rawLine = br.readLine()
-                if (rawLine == null) {
-                    hitFileEof = true
-                    break
+            var hasPeek = false
+            var peekVal: String? = null
+            fun takeLine(): String? {
+                if (!hasPeek) return br.readLine()
+                val v = peekVal
+                hasPeek = false
+                peekVal = null
+                return v
+            }
+            fun peekLine(): String? {
+                if (!hasPeek) {
+                    peekVal = br.readLine()
+                    hasPeek = true
                 }
+                return peekVal
+            }
+
+            loop@ while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (items.size >= limit) break
+                if (endLine != null && lineNo >= endLine && lineNo >= startLine) break
+                val rawLine = takeLine() ?: break
                 lineNo++
                 if (lineNo < startLine) continue
-                var rendered = if (rawLine.length > MAX_SINGLE_LINE_CHARS) {
-                    rawLine.take(MAX_SINGLE_LINE_CHARS) + "…[单行超${MAX_SINGLE_LINE_CHARS}字符已截断]"
-                } else rawLine
-                var formatted = lineEntry(lineNo, rendered)
-                var elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
-                if (reserveBytes + usedBytesSum + elemBytes > maxBytes) {
-                    if (linesOut.isNotEmpty()) {
-                        // Line `lineNo` was pulled but not returned: it remains available at nextStartLine, so NOT file eof.
-                        stoppedAfterPullWithoutAdd = true
-                        break
+
+                val startOffset = if (lineNo == startLine && reqCol > 1) {
+                    val idx = (reqCol - 1).coerceIn(0, rawLine.length)
+                    if (idx > 0 && idx < rawLine.length && rawLine[idx].isLowSurrogate() && rawLine[idx - 1].isHighSurrogate()) {
+                        idx + 1
+                    } else {
+                        idx
                     }
-                    var keep = rendered.length
-                    while (keep > 4 && reserveBytes + usedBytesSum + elemBytes > maxBytes) {
-                        keep = (keep * 3) / 4
-                        rendered = rendered.take(keep) + "…"
-                        formatted = lineEntry(lineNo, rendered)
-                        elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
-                    }
-                    if (reserveBytes + usedBytesSum + elemBytes > maxBytes) {
-                        rendered = rawLine.take(1)
-                        formatted = lineEntry(lineNo, rendered)
-                        elemBytes = JsonPrimitive(formatted).toString().toByteArray(Charsets.UTF_8).size + 1
+                } else {
+                    0
+                }
+
+                val fileHasMore = peekLine() != null
+                val slice = rawLine.substring(startOffset)
+                val fullItems = items + ("$lineNo: $slice")
+                val fullRendered = renderRange(fullItems, fullCursor(lineNo, fileHasMore))
+                if (bytesOf(fullRendered) <= maxBytes) {
+                    items.add("$lineNo: $slice")
+                    currentOutput = fullRendered
+                    continue
+                }
+
+                if (items.isNotEmpty()) {
+                    break@loop
+                }
+
+                val totalCp = rawLine.codePointCount(startOffset, rawLine.length)
+                var lo = 1
+                var hi = totalCp
+                var bestEnd = -1
+                var bestRendered: String? = null
+                var minRequiredBytes = Int.MAX_VALUE
+                while (lo <= hi) {
+                    val mid = (lo + hi) ushr 1
+                    val endOffset = rawLine.offsetByCodePoints(startOffset, mid)
+                    val partRendered = renderRange(
+                        listOf("$lineNo: " + rawLine.substring(startOffset, endOffset)),
+                        partialCursor(lineNo, endOffset, fileHasMore),
+                    )
+                    val partBytes = bytesOf(partRendered)
+                    if (partBytes <= maxBytes) {
+                        bestEnd = endOffset
+                        bestRendered = partRendered
+                        lo = mid + 1
+                    } else {
+                        if (mid == 1) minRequiredBytes = partBytes
+                        hi = mid - 1
                     }
                 }
-                linesOut.add(formatted)
-                usedBytesSum += elemBytes
-                lastConsumed = lineNo
-            }
-            // Peek next line when stream is right after lastConsumed to report exact file EOF even when stopping at endLine/limit.
-            if (!hitFileEof && !stoppedAfterPullWithoutAdd) {
-                hitFileEof = br.readLine() == null
+                if (bestEnd <= startOffset || bestRendered == null) {
+                    return buildJsonObject {
+                        put("error", "OUTPUT_BUDGET_TOO_SMALL")
+                        put("minimumRequiredBytes", if (minRequiredBytes != Int.MAX_VALUE) minRequiredBytes else maxBytes + 1)
+                        put("path", canonicalRel)
+                        put("startLine", startLine)
+                        put("endLine", startLine - 1)
+                        put("lines", buildJsonArray {})
+                        put("eof", false)
+                        put("nextStartLine", startLine)
+                        if (reqCol > 1) put("nextColumn", reqCol)
+                        put("maxBytes", maxBytes)
+                    }.toString()
+                }
+                currentOutput = bestRendered
+                break@loop
             }
         }
 
-        // Bug 21: eof strictly means file end, and eof=true iff nextStartLine is null.
-        val eof = hitFileEof
-        val nextStart = lastConsumed + 1
-        val reportedEnd = if (linesOut.isEmpty()) startLine - 1 else lastConsumed
-        return buildJsonObject {
-            put("path", canonicalRel)
-            put("startLine", startLine)
-            put("endLine", reportedEnd)
-            put("lines", buildJsonArray { linesOut.forEach { add(JsonPrimitive(it)) } })
-            put("eof", eof)
-            put("nextStartLine", if (!eof) JsonPrimitive(nextStart) else JsonNull)
-            put("maxBytes", maxBytes)
-        }.toString()
+        return currentOutput ?: renderRange(
+            emptyList(),
+            RangeCursor(
+                eof = true,
+                nextStartLine = null,
+                nextColumn = null,
+                lineTruncated = false,
+                resumeLine = null,
+                resumeColumn = null,
+                reportedEndLine = startLine - 1,
+            ),
+        )
     }
 
     companion object {
         const val TOOL_NAME = "files_read_range"
         const val MAX_SOURCE_FILE_BYTES = 8L * 1024 * 1024
-        private const val MAX_SINGLE_LINE_CHARS = 4_096
     }
 }
 

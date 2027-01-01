@@ -501,7 +501,7 @@ private object MarkdownInlineParser {
                     index = closing + mathDelimiter.length
                     continue
                 }
-                missingMathClosers += mathDelimiter
+                if (mathDelimiter != "$") missingMathClosers += mathDelimiter
             }
             if (mathDelimiter != null) {
                 plain.append(mathDelimiter)
@@ -736,9 +736,10 @@ private object MarkdownInlineParser {
             if (!isEscaped(text, candidate) && candidate > contentStart) {
                 val prev = text[candidate - 1]
                 val next = if (candidate + 1 < text.length) text[candidate + 1] else null
-                if (!prev.isWhitespace() && prev != '$' && !(next != null && next.isDigit())) {
+                if (!prev.isWhitespace() && prev != '$' && next != '$' && !(next != null && next.isDigit())) {
                     return candidate
                 }
+                return -1
             }
             candidate = text.indexOf('$', candidate + 1)
         }

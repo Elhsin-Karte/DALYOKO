@@ -46,10 +46,20 @@ class AgentEngine(
             return res
         }
 
+        var lastFailedToolPersistId: String? = null
+
         suspend fun emit(msg: AgentMessage) {
-            if (msg.role == AgentRole.TOOL) msg.toolCallId?.let { unanswered.remove(it) }
+            val withId = if (msg.clientMessageId != null) msg else msg.copy(clientMessageId = newId())
+            try {
+                onMessage(withId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (msg.role == AgentRole.TOOL) lastFailedToolPersistId = msg.toolCallId
+                throw e
+            }
+            if (withId.role == AgentRole.TOOL) withId.toolCallId?.let { unanswered.remove(it) }
             messages += msg
-            onMessage(msg)
         }
 
         suspend fun emitSteer(batch: List<String>) {
@@ -125,6 +135,43 @@ class AgentEngine(
                     if (!steerConsumedBySelection && steerDeferred.isCompleted && !steerDeferred.isCancelled) {
                         val recovered = runCatching { steerDeferred.getCompleted() }.getOrNull()
                         if (recovered != null) inbox.returnUnackedToFront(recovered)
+                    }
+                }
+            }
+        }
+
+        suspend fun recoverUnanswered(cause: Throwable, ids: List<String>) {
+            withContext(NonCancellable) {
+                for (id in ids) {
+                    val pending = AgentMessage(
+                        role = AgentRole.TOOL,
+                        content = CANCELLED_TOOL_RESULT,
+                        toolCallId = id,
+                        toolIsError = true,
+                        clientMessageId = newId(),
+                    )
+                    var persistedOk = false
+                    var lastFailure: Exception? = null
+                    repeat(3) {
+                        if (!persistedOk) {
+                            try {
+                                onMessage(pending)
+                                persistedOk = true
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                lastFailure = e
+                            }
+                        }
+                    }
+                    if (persistedOk) {
+                        unanswered.remove(id)
+                        messages += pending
+                    } else {
+                        val detail = (lastFailure?.message ?: "未知错误").take(200)
+                        steps += AgentStep(AgentStepKind.ERROR, "中断取消结果落库失败（已重试3次）", "toolCallId=$id: $detail")
+                        val failure = lastFailure
+                        if (failure != null && failure !== cause) cause.addSuppressed(failure)
                     }
                 }
             }
@@ -324,36 +371,20 @@ class AgentEngine(
             return finish(AgentResult(null, steps, AgentStopReason.MAX_STEPS, leftoverSteers = leftoverAtMax))
         } catch (be: com.example.dalyoko.data.budget.BudgetExceededException) {
             // Budget exhaustion must stop the loop (same as model-call budget abort) while keeping tool_calls paired.
-            withContext(NonCancellable) {
-                for (id in unanswered.toList()) {
-                    val pending = AgentMessage(
-                        role = AgentRole.TOOL,
-                        content = CANCELLED_TOOL_RESULT,
-                        toolCallId = id,
-                        toolIsError = true,
-                    )
-                    unanswered.remove(id)
-                    messages += pending
-                    runCatching { onMessage(pending) }
-                }
-            }
+            recoverUnanswered(be, unanswered.toList())
             throw be
         } catch (cancel: CancellationException) {
             // Keep tool_calls and role=tool strictly paired even when the turn is aborted mid-batch.
-            withContext(NonCancellable) {
-                for (id in unanswered.toList()) {
-                    val pending = AgentMessage(
-                        role = AgentRole.TOOL,
-                        content = CANCELLED_TOOL_RESULT,
-                        toolCallId = id,
-                        toolIsError = true,
-                    )
-                    unanswered.remove(id)
-                    messages += pending
-                    onMessage(pending)
-                }
-            }
+            recoverUnanswered(cancel, unanswered.toList())
             throw cancel
+        } catch (error: Exception) {
+            // Persistence failure after tool side effects aborts the batch; pair remaining dangling sibling tool calls
+            // without re-executing tools or swallowing the original persistence error.
+            val failedId = lastFailedToolPersistId
+            val pendingIds = unanswered.toList()
+            val targets = if (failedId != null && pendingIds.isNotEmpty() && pendingIds.all { it == failedId }) emptyList() else pendingIds
+            recoverUnanswered(error, targets)
+            throw error
         } finally {
             steerInbox?.close()
         }

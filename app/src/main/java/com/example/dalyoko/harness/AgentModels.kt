@@ -55,6 +55,7 @@ data class AgentMessage(
     val toolIsError: Boolean? = null,
     val toolDurationMs: Long? = null,
     val toolTruncated: Boolean? = null,
+    val clientMessageId: String? = null,
 )
 
 data class ModelRequest(

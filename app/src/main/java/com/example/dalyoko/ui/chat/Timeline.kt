@@ -61,6 +61,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -102,6 +104,32 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
+
+private val TimelineAutoScrollStateSaver = Saver<TimelineAutoScrollState, String>(
+    save = { s ->
+        listOf(
+            s.mode.name,
+            s.conversationKey.orEmpty(),
+            s.messageCount.toString(),
+            s.lastMessageId.orEmpty(),
+            s.initialized.toString(),
+        ).joinToString("\u001F")
+    },
+    restore = { raw ->
+        val parts = raw.split("\u001F")
+        if (parts.size != 5) {
+            TimelineAutoScrollState()
+        } else {
+            TimelineAutoScrollState(
+                mode = runCatching { TimelineFollowMode.valueOf(parts[0]) }.getOrDefault(TimelineFollowMode.FOLLOWING),
+                conversationKey = parts[1].ifEmpty { null },
+                messageCount = parts[2].toIntOrNull() ?: 0,
+                lastMessageId = parts[3].ifEmpty { null },
+                initialized = parts[4].toBooleanStrictOrNull() ?: false,
+            )
+        }
+    },
+)
 
 /**
  * Polished chat timeline for the current branch.
@@ -168,7 +196,11 @@ fun Timeline(
     )
 
     val bottomThreshold = with(density) { 96.dp.toPx() }
-    var followOutput by rememberSaveable { mutableStateOf(true) }
+    val conversationKey = messages.firstOrNull()?.conversationId ?: allMessages.firstOrNull()?.conversationId
+    var autoState by rememberSaveable(stateSaver = TimelineAutoScrollStateSaver) {
+        mutableStateOf(TimelineAutoScrollState())
+    }
+    val followOutput = autoState.mode == TimelineFollowMode.FOLLOWING
     var copiedTick by remember { mutableIntStateOf(0) }
 
     val atBottom by remember(itemCount, bottomThreshold) {
@@ -180,26 +212,52 @@ fun Timeline(
                 lastVisible.offset + lastVisible.size <= layout.viewportEndOffset + bottomThreshold
         }
     }
+    val currentAtBottom by rememberUpdatedState(atBottom)
+    val currentItemCount by rememberUpdatedState(itemCount)
+    val scrollInProgress = listState.isScrollInProgress
 
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collectLatest { interaction ->
             when (interaction) {
-                is DragInteraction.Start -> followOutput = false
+                is DragInteraction.Start -> {
+                    autoState = reduceTimelineAutoScroll(autoState, TimelineAutoScrollEvent.DragStarted).state
+                }
                 is DragInteraction.Stop,
                 is DragInteraction.Cancel,
-                -> if (atBottom) followOutput = true
+                -> {
+                    autoState = reduceTimelineAutoScroll(
+                        autoState,
+                        TimelineAutoScrollEvent.DragEnded(currentAtBottom),
+                    ).state
+                }
             }
         }
     }
-    LaunchedEffect(atBottom) {
-        if (atBottom && !listState.isScrollInProgress) followOutput = true
+    LaunchedEffect(atBottom, scrollInProgress) {
+        autoState = reduceTimelineAutoScroll(
+            autoState,
+            TimelineAutoScrollEvent.BottomVisibility(atBottom, scrollInProgress),
+        ).state
     }
     LaunchedEffect(running) {
-        if (running) followOutput = true
+        autoState = reduceTimelineAutoScroll(autoState, TimelineAutoScrollEvent.RunningChanged(running)).state
     }
-    LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
-        followOutput = true
-        if (itemCount > 0) listState.scrollToAbsoluteBottom(itemCount)
+    LaunchedEffect(conversationKey, messages.size, messages.lastOrNull()?.id) {
+        val event: TimelineAutoScrollEvent = if (!autoState.initialized || autoState.conversationKey != conversationKey) {
+            TimelineAutoScrollEvent.InitialOrConversation(conversationKey, messages.size, messages.lastOrNull()?.id)
+        } else {
+            TimelineAutoScrollEvent.MessagesChanged(
+                conversationKey = conversationKey,
+                messageCount = messages.size,
+                lastMessageId = messages.lastOrNull()?.id,
+                lastMessageIsUser = lastMessage?.role == MessageRoles.USER,
+            )
+        }
+        val decision = reduceTimelineAutoScroll(autoState, event)
+        autoState = decision.state
+        if (decision.scrollToBottom && currentItemCount > 0) {
+            listState.scrollToAbsoluteBottom(currentItemCount)
+        }
     }
     LaunchedEffect(
         itemCount,
@@ -307,7 +365,7 @@ fun Timeline(
         if (!atBottom && itemCount > 0) {
             FilledTonalButton(
                 onClick = {
-                    followOutput = true
+                    autoState = reduceTimelineAutoScroll(autoState, TimelineAutoScrollEvent.BackToBottomClicked).state
                     scope.launch {
                         listState.scrollToAbsoluteBottom(itemCount)
                     }
