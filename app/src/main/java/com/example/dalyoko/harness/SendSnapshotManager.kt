@@ -386,6 +386,7 @@ class SendSnapshotManager(private val container: AppContainer) {
             db.sendSnapshotDao().updateStatusIfNotCancelled(id, SendSnapshotStatuses.PAUSED, reason, now())
             throw IllegalStateException(reason)
         }
+        afterAdmitForExecutionBeforeCommitHookForTest?.invoke()
     }
 
     suspend fun buildPlanForSnapshot(snap: SendSnapshotEntity, branchLeafOverride: String? = null, budgetPoolKeyOverride: String? = null, forceBranchLeafOverride: Boolean = false): TurnPlan = withContext(Dispatchers.IO) {

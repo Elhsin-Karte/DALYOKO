@@ -270,7 +270,6 @@ class TaskCoordinator(
             if (normalized.sendSnapshotId != null) {
                 container.sendSnapshotManager.admitForExecution(normalized.sendSnapshotId, normalized)
             }
-            afterAdmitForExecutionBeforeCommitHookForTest?.invoke()
             val profileId = normalized.providerProfileId
             val profile = container.profileForIdOrNull(profileId)
                 ?: throw IllegalStateException("所选服务商配置不存在或已删除，已阻止发送")
