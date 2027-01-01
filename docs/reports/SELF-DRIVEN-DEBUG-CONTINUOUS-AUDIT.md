@@ -345,7 +345,8 @@
 - **修复的真实 Slash 斜杠命令识别失败降级问题（C21：CRLF 换行、Tab、全角空格分隔命令与参数时 parse 返回 null，把 / 开头文本当普通消息发给模型）**：
   - 影响面：`ChatScreen` 发送输入（第 632 行 `SlashCommandCatalog.parse(draft, skills)`）用 `parse` 识别 `/compact`、`/permission`、`/plan` 等内置命令以及 `skills/` 本地技能命令；返回 `null` 时输入走普通聊天发送路径。
   - 根因：`parse` 提取命令名写为 `rest.substringBefore(' ').substringBefore('\n')`——只按半角空格和普通换行 LF 截断，漏掉另外三种常见空白分隔：
-    1. **Windows CRLF 换行（含粘贴文本）**：输入 `"/compact"`+CRLF+`"请保留 N4 参数"` 时，`substringBefore('\n')` 在 LF 前截断，把 `` 留在命令名尾部 → `rawName = "compact`+CR+`"`，小写后不等于 `"compact"`，内置与技能查找全部落空返回 `null`；纯 CR 换行（老 Mac 文本）同理。结果本地命令没执行，整段文本被当普通用户消息发给模型（在真实环境下还可能产生本可避免的 API 调用费用）。
+    1. **Windows CRLF 换行（含粘贴文本）**：输入 `"/compact"`+CRLF+`"请保留 N4 参数"` 时，`substringBefore('\n')` 在 LF 前截断，把 `
+` 留在命令名尾部 → `rawName = "compact`+CR+`"`，小写后不等于 `"compact"`，内置与技能查找全部落空返回 `null`；纯 CR 换行（老 Mac 文本）同理。结果本地命令没执行，整段文本被当普通用户消息发给模型（在真实环境下还可能产生本可避免的 API 调用费用）。
     2. **Tab 制表符**：外接键盘或粘贴的命令常用 Tab 分隔（`"/compact`+Tab+`focus"`），`rawName` 把 Tab 连同参数一起吃进命令名 → 返回 `null`。
     3. **中文全角空格 U+3000**：中文输入法处于全角状态时按空格输出的是 `　`（U+3000 表意空格）而不是半角空格——用户敲 `/permission　ask`（命令与全角空格）极难触发本地命令，`substringBefore(' ')` 不认 U+3000 → `rawName` 包含整段 → 返回 `null` 当普通消息发出。技能命令（如 `/chem-lab`+Tab+参数）同样受影响。
   - 修复（只改 `SlashCommands.kt` 一行）：`rawName = rest.takeWhile { !it.isWhitespace() }`——用 Kotlin 标准空白判定（覆盖半角空格、Tab、LF、CR、U+3000 等所有 Unicode 空白）取首个连续非空白 token 作为命令名；后续 `name = rawName.lowercase()`、内置/技能匹配、`args = rest.substring(rawName.length).trim()` 均原样保留（`args` 用原 `rawName.length` 切原 `rest` 并 `trim()`，参数首尾空白正常剥掉且参数内部空格不变）。`matching` 候选过滤逻辑未动。
@@ -356,3 +357,21 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C21 -->
+
+---
+
+## 22. 追加第二十二轮 C22 更新（本节为最新分支代码提交与测试结果）
+
+- **C22 修复提交（分支代码 tip）**：`1f2f57f299bd7e834224a7478f55398ac20bcd5b`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/1f2f57f299bd7e834224a7478f55398ac20bcd5b ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的死循环签名深度安全绕过、未捕获栈溢出风险与数值不归一（C22：canonicalToolArgumentsSignature 漏 JsonDepthGuard 且在 runCatching 外递归渲染）**：
+  - 调用链与严重度：`AgentEngine` 在两类失败处理路径调用 `canonicalToolArgumentsSignature` 拼死循环检测签名——`recordNonExecLoopFailure`（第 136 行：工具未找到、权限拒绝、参数非法等）与工具执行 `catch (error: Exception)`（第 288 行）。当模型生成嵌套 >64 层的畸形/恶意 `argumentsJson` 时，工具入口 `ToolArguments.parseObject` 的 `JsonDepthGuard` 会抛 `IllegalArgumentException`（`Exception` 子类）被第 284 行 `catch (Exception)` 捕获——随后立刻在同一 catch 块里把这份**刚刚被深度门禁拒绝的超深原始 JSON** 传给 `canonicalToolArgumentsSignature`。
+  - 根因①（签名函数漏掉深度门禁，且递归渲染在 `runCatching` 之外）：原实现只在 `runCatching` 里调无深度上限的 `Json.parseToJsonElement(text)`，`renderCanonicalJson(parsed)` 放在 `runCatching` **外面**递归遍历（每层对象/数组都有 `joinToString` lambda 多层栈帧）。后果：>64 层参数直接绕过安全深度策略继续做深递归键排序（实测 RED：深度 65 与深度 501 输入里的未排序键 `z,a`/`m,b` 都被重排成了 `a,z`/`b,m` 输出，而非回退原文，纯 `ComparisonFailure`）；更深处参数若 `parse` 通过而递归 `renderCanonicalJson` 溢出栈，抛出的是 **`StackOverflowError`（`Error` 而非 `Exception`）**——既不被签名函数的 `runCatching` 覆盖（在 `runCatching` 外），也不被 `AgentEngine` 的 `catch (Exception)` 捕获，会直接击穿 Agent 循环协程并可能令 App 进程未捕获崩溃（本应只是记录一次工具参数错误的普通可恢复场景）。项目其它所有 `parseToJsonElement` 入口（`ToolArguments`、`decodeToolCalls`、`UsageParser`、`TrialSegmentCodec` 等）均调用 `JsonDepthGuard`，此处是漏网点。
+  - 根因②（数字不归一导致同值参数签名不同）：`renderCanonicalJson` 对数字直接 `el.toString()`——`1` 与 `1.0`、`100` 与 `1e2` 产生不同字符串（实测 RED `expected:<{"limit":100,"ratio":1}> but was:<{"limit":1e2,"ratio":1.0}>`）。模型重试同一失败调用时交替写 `1`/`1.0` 会让「连续相同参数失败」判定被打断（C4 已确立 JSON Schema 数值等价语义，签名层同样应对齐）。
+  - 修复（只改 `AgentRuntimeSupport.kt` 的签名与渲染辅助函数块）：`canonicalToolArgumentsSignature` 在**单个 `runCatching`** 内先 `JsonDepthGuard.ensureWithin(text)` 再 `parse + renderCanonicalJson`，任何深度超限、解析或渲染异常统一 `.getOrDefault(text)` 回退原始文本（与原解析失败回退完全一致，`runCatching` 外零递归）；`renderCanonicalJson` 对 `JsonPrimitive` 区分 `isString`（字符串保留带引号原样，字符串 `"1"` 与数字 `1` 签名严格不同）与非字符串数字走 `canonicalNumberOrLiteral`（`BigDecimal(rawNum).stripTrailingZeros().toPlainString()`，`true`/`false`/`null` 与非数值回退 `toString()`）。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `AgentToolSignatureCanonicalRedTest` 4 项（刻意采用深度 65/501 未排序键 JSON 触发纯字符串 `ComparisonFailure` 而非依赖真实 `StackOverflowError` 抛错，保证 RED 过程本身安全确定）：M1（深度 65 超 `DEFAULT_MAX_DEPTH=64` 须回退原文不做键重排——实测旧代码输出 `z`/`a` 被排成 `a`/`z` 的深串，纯 `ComparisonFailure`）、M2（深度 501 数组包未排序对象与深度 100 对象回退原文——实测旧代码仍深递归排序 `m,b`→`b,m`，纯 `ComparisonFailure`）与 M3（`1`/`1.0`、`100`/`1e2` 等价签名、`1.50`→`1.5`、字符串 `"1"` 与数字 `1` 签名不同——实测旧代码 `1e2`/`1.0` 与 `100`/`1` 不等，纯 `ComparisonFailure`）；M4 正对照（键递归排序、数组顺序保持、损坏 JSON 回退原文、空白参数回退 `{}`、布尔/null 字面量不变，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `93f3928b62a6f413dbf1e55c774fee60166735ab2d0147d4db48b991d21d1bf1`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `AgW3RuntimeHooksSeamJvmTest`（`ToolDoomLoopDetector` 原测试）和 C10 锁定类 `AgentToolBudgetAbortRedTest`（直接覆盖 `AgentEngine` 工具异常与预算路径）全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **458 项（0 失败、0 错误、2 跳过，96 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`AgentClosedLoopInstrumentedTest` 5/5、`HarnessAndQueueBugfixInstrumentedTest` 9/9、`PermissionAndCompactInstrumentedTest` 4/4，共 **18/18** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C22 -->
