@@ -336,3 +336,23 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C20 -->
+
+---
+
+## 21. 追加第二十一轮 C21 更新（本节为最新分支代码提交与测试结果）
+
+- **C21 修复提交（分支代码 tip）**：`8af193055ea8e546e4c5e74b8e24998497054ef3`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/8af193055ea8e546e4c5e74b8e24998497054ef3 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 Slash 斜杠命令识别失败降级问题（C21：CRLF 换行、Tab、全角空格分隔命令与参数时 parse 返回 null，把 / 开头文本当普通消息发给模型）**：
+  - 影响面：`ChatScreen` 发送输入（第 632 行 `SlashCommandCatalog.parse(draft, skills)`）用 `parse` 识别 `/compact`、`/permission`、`/plan` 等内置命令以及 `skills/` 本地技能命令；返回 `null` 时输入走普通聊天发送路径。
+  - 根因：`parse` 提取命令名写为 `rest.substringBefore(' ').substringBefore('\n')`——只按半角空格和普通换行 LF 截断，漏掉另外三种常见空白分隔：
+    1. **Windows CRLF 换行（含粘贴文本）**：输入 `"/compact"`+CRLF+`"请保留 N4 参数"` 时，`substringBefore('\n')` 在 LF 前截断，把 `` 留在命令名尾部 → `rawName = "compact`+CR+`"`，小写后不等于 `"compact"`，内置与技能查找全部落空返回 `null`；纯 CR 换行（老 Mac 文本）同理。结果本地命令没执行，整段文本被当普通用户消息发给模型（在真实环境下还可能产生本可避免的 API 调用费用）。
+    2. **Tab 制表符**：外接键盘或粘贴的命令常用 Tab 分隔（`"/compact`+Tab+`focus"`），`rawName` 把 Tab 连同参数一起吃进命令名 → 返回 `null`。
+    3. **中文全角空格 U+3000**：中文输入法处于全角状态时按空格输出的是 `　`（U+3000 表意空格）而不是半角空格——用户敲 `/permission　ask`（命令与全角空格）极难触发本地命令，`substringBefore(' ')` 不认 U+3000 → `rawName` 包含整段 → 返回 `null` 当普通消息发出。技能命令（如 `/chem-lab`+Tab+参数）同样受影响。
+  - 修复（只改 `SlashCommands.kt` 一行）：`rawName = rest.takeWhile { !it.isWhitespace() }`——用 Kotlin 标准空白判定（覆盖半角空格、Tab、LF、CR、U+3000 等所有 Unicode 空白）取首个连续非空白 token 作为命令名；后续 `name = rawName.lowercase()`、内置/技能匹配、`args = rest.substring(rawName.length).trim()` 均原样保留（`args` 用原 `rawName.length` 切原 `rest` 并 `trim()`，参数首尾空白正常剥掉且参数内部空格不变）。`matching` 候选过滤逻辑未动。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `SlashCommandWhitespaceBoundaryRedTest` 4 项：M1（CRLF 与纯 CR 后接参数的 `/compact`/`/plan` 必须解析出命令名 `compact`/`plan` 与正确参数——实测旧代码返回 `null`，纯 `java.lang.AssertionError`）、M2（Tab 与双 Tab 分隔命令参数——实测旧代码返回 `null` 纯 `AssertionError`）与 M3（全角空格 U+3000 分隔内置命令及技能命令 Tab/全角参数——实测旧代码返回 `null` 纯 `AssertionError`）；M4 正对照（普通空格命令、参数首尾空白 trim、同名技能不遮蔽内置、非斜杠/未知命令拒绝、候选列表匹配与 `expandSkillUserPrompt` 不变，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `c825f08b8cc39283841e20bf6c716788a19eb08f27e19de0dc4dfac0e8f2e6b2`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `SlashCommandsTest`（全部原断言逐字未动）、`WorkspaceSkillsTest`、C20 锁定类 `SkillFrontmatterBoundaryRedTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **454 项（0 失败、0 错误、2 跳过，95 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`WorkspaceSkillsInstrumentedTest` 1/1、`PermissionAndCompactInstrumentedTest` 4/4、`V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2，共 **7/7** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C21 -->
