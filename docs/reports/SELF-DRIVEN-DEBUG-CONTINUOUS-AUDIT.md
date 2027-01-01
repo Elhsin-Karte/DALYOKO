@@ -207,3 +207,23 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C13 -->
+
+---
+
+## 14. 追加第十四轮 C14 更新（本节为最新分支代码提交与测试结果）
+
+- **C14 修复提交（分支代码 tip）**：`abfe369855754472430e4baab1596379009b5194`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/abfe369855754472430e4baab1596379009b5194 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 CSV 解析与格式验收误判（C14：试做 CSV 校验吞入闭合引号后垃圾字符、误删末列引号内回车、漏掉 EOF 空引号记录）**：
+  - 影响面：`TrialFormatChecks.parseCsvRecords` 唯一生产调用方是同文件 `verifyNonPdf` 的 `CSV` 分支（返回「CSV 格式检查通过 / CSV 引号未闭合或引号格式非法」），被 `TrialManager` 分支修改文件验证（直接决定 `LEVEL_PASS`/`LEVEL_FAIL`）与 `TrialResultCardGenerator` 结果卡 CSV 有效性检查调用。
+  - 根因①（闭合引号后缺状态，垃圾字符被静默拼入字段）：旧循环只有 `inQuotes` 一个布尔值，闭合引号后非引号普通字符直接走 `else -> cell.append(ch)`。结果 `"a"b,1` 被解析成字段 `ab` 并判 CSV 格式通过，`"甲"尾巴` 被判格式合法（与报错文案「引号格式非法」的严格定位矛盾）；空引号 `""` 闭合后 `cell` 仍为空，紧跟的 `x` 也被拼成 `x`。闭合后 `"a" ,1`（引号后空格再逗号）同样把空格并入字段值。
+  - 根因②（末列引号内真实回车被误删，同值不同列不一致）：换行与 EOF 分支对整格字符串无条件 `.removeSuffix(CR)`，意图剥离 CRLF 行尾的回车，但行尾 CR 在旧代码里已被混入 `cell`，导致末列若是闭合引号字段且内容本身以 CR（0x0D）结尾（如 `"尾行" + CR + "` 后接 LF），引号内内容末尾的 CR 被删掉；而同一个值放在非末列走逗号分支不删 CR，造成同值不同列解析结果不同。
+  - 根因③（引号外孤立 CR 行分隔被拼进字段）与根因④（EOF 空引号记录丢失）：引号外孤立 CR（CR-only 行分隔）落入 `else` 拼入字段内部，`a,b`+CR+`1,2`+CR 被解析成单行 3 列（`["a", "b" + CR + "1", "2"]`）而误报列数不一致；若文本以无尾换行的空引号 `""` 结尾且前一行刚结束（`curRow` 与 `cell` 均空、旧 `if` 条件不含引号状态），最后一行记录整行漏掉（`"h"`+LF+`""` 只解析出 1 行而非 2 行）。
+  - 修复（只改 `parseCsvRecords` 函数体，其余 CSV/MD/JSON/TXT 校验与差异段代码零改动）：新增 `afterClosingQuote` 显式状态与 `endField`/`endRow` 局部函数——闭合引号后置 `afterClosingQuote = true`，此后只允许逗号、LF、CR（自动吞掉紧随的 LF 组成 CRLF）或 EOF，出现任何其他字符（含空格、字母、再次出现的引号）立即 `return null`；引号内所有字符（含 CR、CRLF、双写转义引号）原样追加到 `cell`，`endField` 绝不再做 `removeSuffix`；引号外 LF 与 CR 统一作为行结束（兼容 CRLF/LF/CR 三种换行）；EOF 收尾条件加入 `afterClosingQuote`，保证末尾空引号记录不丢。完全空白的物理行仍按原有 1 空字段行处理（列数与表头不符仍拒绝），不改变既有空行严格度与既有全部 CSV 测试契约。
+- **正式 TDD（纯测试 JVM RED v2，RED 前生产代码 `git diff --quiet` 0 改动）**：
+  - 正式生效的 RED（v2）：新 JVM 测试 `TrialFormatCsvQuoteStateRedTest` 4 项中 M1（闭合引号后接文字/空格/`""` 后接字一律 `null`，且 `verifyNonPdf` 判格式不通过）、M2（末列引号内末尾 CR 在换行后与 EOF 两种结尾下均完整保留，同值在首列也一致保留）、M3（孤立 CR 行分隔解析为两行两列并通过门禁、CRLF/LF 混合换行正常、EOF 无尾换行空引号行保留且报告 2 行 × 1 列）在旧代码上失败为纯断言失败（M1/M3 为 `java.lang.AssertionError`，M2 为 `org.junit.ComparisonFailure`；实测失败信息：M1 `expected null, but was:<[[ab, 1]]>`、M3 `expected:<[[a, b], [1, 2]]> but was:<[[a, b + CR + 1, 2]]>`、M2 精确暴露末列 CR 丢失），M4 正对照（标准含逗号引号、双写转义引号 `""`、CRLF 引号内多行字段、未闭合引号拒绝、非引号字段内引号拒绝、`markdownToCsv` 产物自检通过共 6 条断言，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `9ddcb0fa52e4afba86225ed1a4be374827504ff204ef694a987476c746fc9b51`，4 个测试方法块 SHA-256 在正式 RED v2 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `TrialSegmentCodecTest`、`TrialFormatFenceStateRedTest`（C12 锁定类原样全过）、`CsvFormulaSafetyTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **426 项（0 失败、0 错误、2 跳过，88 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`TrialV71SafetyInstrumentedTest` 14/14、`V7AcceptanceInstrumentedTest` 4/4、`TrialV72DataIntegrityInstrumentedTest` 8/8，共 **26/26** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露（测试行下标笔误修正 v1→v2，全部留痕）**：
+  - 测试行下标笔误修正（v1→v2）全流程留痕（全部 assert 断言期望值零删改、不放宽）：首轮 RED v1 在旧生产代码上运行 4 项、3 项纯断言失败、1 项正对照通过、0 error，测试文件 SHA-256 = 92a0fa50150a08ebefd4529103023f8be76f23ac699425e2f67dd7dbdc4d6a46；但检查发现 M2（c14QuotedTrailingCarriageReturnInLastColumnPreserved）在旧代码上报的是 expected:<[a\r, 1]> but was:<[k, v]>——作者把含表头 k,v 的返回列表第 0 行（表头）误当成第一条数据行，M2 前两条 assertEquals 写成了 rows!![0] 与 rows[1][1]（应为数据行 rows!![1] 与末行 rows[2][1]，同方法第三条完整列表断言本来就含表头行是正确的，atEof 两行列表下标也没错）。处理：备份 v1 测试文件（test-v1-off-by-one.kt，已校验 SHA 等于 v1 记录值）、v1 verified-red 摘要（verified-red-v1-index-mistake.json）与首轮日志（red-v1-jvm-gradle-index-mistake.log），仅用 Edit 把这两处行下标 [0]→[1]、[1][1]→[2][1] 改正（diff 核对全文件仅这两行变化，所有期望值字符串、M1/M3/M4 方法块完全未动），并在 git diff --quiet 确认生产代码仍 0 改动的干净基线上重跑正式纯测试 RED v2：4 项中 M1/M3 为纯 java.lang.AssertionError（expected null, but was:<[[ab, 1]]>；expected:<[[a, b], [1, 2]]> but was:<[[a, b\r1, 2]]>），M2 精确暴露目标缺陷 org.junit.ComparisonFailure（expected:<尾行[\r]> but was:<尾行[]>，末列引号内 \r 被删），M4 正对照 6 条断言全过。正式锁定 v2 测试文件 SHA-256 = 9ddcb0fa52e4afba86225ed1a4be374827504ff204ef694a987476c746fc9b51 并进入 GREEN。
+
+<!-- CONT-DEBUG-DOCS:C14 -->
