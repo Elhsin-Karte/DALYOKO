@@ -16,17 +16,18 @@ import kotlinx.serialization.json.put
 /** Bounded, sandbox-safe glob matcher supporting **, *, ? without regex injection. */
 internal object WorkspaceGlob {
     fun toRegex(glob: String): Regex {
-        require(glob.isNotBlank()) { "glob 模式不能为空" }
-        require(glob.length <= 200) { "glob 模式过长（上限 200 字符）" }
-        require(!glob.startsWith("/") && !glob.contains(':')) { "glob 必须是工作区内相对模式：$glob" }
-        require(glob.split('/').none { it == ".." }) { "glob 不能包含 ..：$glob" }
+        val norm = glob.replace('\\', '/')
+        require(norm.isNotBlank()) { "glob 模式不能为空" }
+        require(norm.length <= 200) { "glob 模式过长（上限 200 字符）" }
+        require(!norm.startsWith("/") && !norm.contains(':')) { "glob 必须是工作区内相对模式：$glob" }
+        require(norm.split('/').none { it == ".." }) { "glob 不能包含 ..：$glob" }
         val sb = StringBuilder()
         var i = 0
-        while (i < glob.length) {
-            when (val ch = glob[i]) {
+        while (i < norm.length) {
+            when (val ch = norm[i]) {
                 '*' -> {
-                    if (i + 1 < glob.length && glob[i + 1] == '*') {
-                        if (i + 2 < glob.length && glob[i + 2] == '/') {
+                    if (i + 1 < norm.length && norm[i + 1] == '*') {
+                        if (i + 2 < norm.length && norm[i + 2] == '/') {
                             sb.append("(?:.*/)?")
                             i += 3
                         } else {
@@ -54,7 +55,8 @@ internal object WorkspaceGlob {
 
     fun matches(glob: String, relativePath: String, fileName: String): Boolean {
         val re = toRegex(glob)
-        return if (glob.contains('/')) re.matches(relativePath) else (re.matches(relativePath) || re.matches(fileName))
+        val normGlob = glob.replace('\\', '/')
+        return if (normGlob.contains('/')) re.matches(relativePath) else (re.matches(relativePath) || re.matches(fileName))
     }
 }
 
@@ -88,7 +90,7 @@ class FileGlobTool(
 
     override suspend fun execute(argumentsJson: String): String {
         val args = ToolArguments.parseObject(argumentsJson)
-        val pattern = args.string("pattern")?.trim().orEmpty()
+        val pattern = args.string("pattern")?.trim().orEmpty().replace('\\', '/')
         val regex = WorkspaceGlob.toRegex(pattern)
         val hasSlash = pattern.contains('/')
         val baseDir = args.string("path")?.trim().orEmpty().ifBlank { "." }
@@ -96,9 +98,11 @@ class FileGlobTool(
         val offset = ToolArguments_int(args, "offset", 0, 0, 50_000)
         val ws = workspaceProvider()
         val all = ws.listFilesRecursive(baseDir, maxFiles = MAX_GLOB_SCAN_FILES)
+        val baseRel = ws.canonicalRelativePath(baseDir)
+        val basePrefix = if (baseRel == ".") "" else "$baseRel/"
         val matched = all.filter { entry ->
-            val rel = if (hasSlash) entry.relativePath else entry.relativePath
-            if (hasSlash) regex.matches(rel) else (regex.matches(rel) || regex.matches(entry.name))
+            val relToBase = if (basePrefix.isEmpty()) entry.relativePath else entry.relativePath.removePrefix(basePrefix)
+            if (hasSlash) regex.matches(relToBase) else (regex.matches(relToBase) || regex.matches(entry.name))
         }
         val total = matched.size
         val page = matched.drop(offset).take(limit)
@@ -154,7 +158,7 @@ class FileGrepTool(
         val isRegex = (args["regex"] as? JsonPrimitive)?.booleanOrNull ?: false
         val caseSensitive = (args["caseSensitive"] as? JsonPrimitive)?.booleanOrNull ?: true
         val basePath = args.string("path")?.trim().orEmpty().ifBlank { "." }
-        val globFilter = args.string("glob")?.trim().takeUnless { it.isNullOrBlank() }
+        val globFilter = args.string("glob")?.trim()?.replace('\\', '/')?.takeUnless { it.isBlank() }
         // Compile glob regex ONCE per search instead of recompiling inside WorkspaceGlob.matches for every scanned file.
         val globRegex: Regex? = if (globFilter != null) WorkspaceGlob.toRegex(globFilter) else null
         val globHasSlash = globFilter?.contains('/') == true
@@ -235,6 +239,8 @@ class FileGrepTool(
                         entryBytes = entryStr.toByteArray(Charsets.UTF_8).size + 1
                     }
                     if (envelopeReserve + usedBytes + entryBytes > maxBytes) {
+                        itemsJson.add(entryStr)
+                        usedBytes += entryBytes
                         nextOffset = currentIdx + 1
                         truncated = true
                         break@scan
