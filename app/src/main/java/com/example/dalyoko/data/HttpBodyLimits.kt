@@ -37,19 +37,18 @@ object HttpBodyLimits {
         var reachedEof = false
         while (true) {
             val size = source.buffer.size
-            if (size > maxLineBytes) {
-                throw IOException("SSE 单行超过 ${maxLineBytes / (1024 * 1024)} MiB 安全上限，已中止流读取以防内存溢出")
-            }
             val nl = source.buffer.indexOf(newlineByte, scanFrom)
             if (nl >= 0L) {
-                if (nl > 0L && source.buffer[nl - 1L] == crByte) {
-                    val line = source.readUtf8(nl - 1L)
-                    source.skip(2L)
-                    return line
+                val lineEnd = if (nl > 0L && source.buffer[nl - 1L] == crByte) nl - 1L else nl
+                if (lineEnd > maxLineBytes) {
+                    throw IOException("SSE 单行超过 ${maxLineBytes / (1024 * 1024)} MiB 安全上限，已中止流读取以防内存溢出")
                 }
-                val line = source.readUtf8(nl)
-                source.skip(1L)
+                val line = source.readUtf8(lineEnd)
+                source.skip(nl - lineEnd + 1L)
                 return line
+            }
+            if (size > maxLineBytes) {
+                throw IOException("SSE 单行超过 ${maxLineBytes / (1024 * 1024)} MiB 安全上限，已中止流读取以防内存溢出")
             }
             if (reachedEof) {
                 if (size == 0L) return null
