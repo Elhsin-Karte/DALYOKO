@@ -122,13 +122,28 @@ object DocxCodec {
         val body = findFirstByLocal(doc.documentElement, "body")
             ?: throw IllegalArgumentException("Word 文档缺少正文 body")
         val out = mutableListOf<String>()
+        val tableFlags = mutableListOf<Boolean>()
         forEachChildElement(body) { child ->
             when (localName(child)) {
-                "p" -> out += paragraphToMarkdown(child, rels, numFormats)
-                "tbl" -> out += tableToMarkdownLines(child, rels)
+                "p" -> {
+                    out += paragraphToMarkdown(child, rels, numFormats)
+                    tableFlags += false
+                }
+                "tbl" -> {
+                    val t = tableToMarkdownLines(child, rels)
+                    if (t.isNotEmpty()) {
+                        out += t
+                        tableFlags += true
+                    }
+                }
             }
         }
-        return out.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+        val joined = StringBuilder()
+        for (i in out.indices) {
+            if (i > 0) joined.append(if (tableFlags[i - 1] || tableFlags[i]) "\n\n" else "\n")
+            joined.append(out[i])
+        }
+        return joined.toString().replace(Regex("\n{3,}"), "\n\n").trim()
     }
 
     private fun paragraphToMarkdown(p: Element, rels: Map<String, String>, numFormats: Map<String, Map<Int, String>>): String {
@@ -237,7 +252,7 @@ object DocxCodec {
         if (hasImage && raw.isEmpty()) raw.append("［图片］")
         val text = raw.toString()
         if (text.isEmpty()) return ""
-        if (isCode && text.isNotBlank()) return "`" + text.replace("`", "'") + "`"
+        if (isCode && text.isNotBlank()) return wrapCodeSpan(text)
         var res = wrapMarker(text, "**", "**", bold)
         res = wrapMarker(res, "*", "*", italic)
         res = wrapMarker(res, "~~", "~~", strike)
@@ -252,8 +267,59 @@ object DocxCodec {
         return "$leading$open$core$close$trailing"
     }
 
-    private fun cleanInline(s: String): String =
-        s.replace("****", "").replace("** **", " ").replace(Regex("[ \\t]{3,}"), "  ")
+    private fun cleanInline(s: String): String {
+        fun cleanPlainSegment(seg: String): String =
+            seg.replace("****", "").replace("** **", " ").replace(Regex("[ \\t]{3,}"), "  ")
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val tick = s.indexOf('`', i)
+            if (tick < 0) {
+                out.append(cleanPlainSegment(s.substring(i)))
+                break
+            }
+            if (tick > i) out.append(cleanPlainSegment(s.substring(i, tick)))
+            val end = codeSpanEnd(s, tick)
+            if (end < 0) {
+                out.append(cleanPlainSegment(s.substring(tick)))
+                break
+            }
+            out.append(s, tick, end)
+            i = end
+        }
+        return out.toString()
+    }
+
+    private fun codeSpanEnd(s: String, openStart: Int): Int {
+        var openEnd = openStart
+        while (openEnd < s.length && s[openEnd] == '`') openEnd++
+        val runLen = openEnd - openStart
+        var search = openEnd
+        while (search < s.length) {
+            val idx = s.indexOf('`', search)
+            if (idx < 0) return -1
+            var end = idx
+            while (end < s.length && s[end] == '`') end++
+            if (end - idx == runLen) return end
+            search = end
+        }
+        return -1
+    }
+
+    private fun wrapCodeSpan(text: String): String {
+        var maxRun = 0
+        var cur = 0
+        for (ch in text) {
+            if (ch == '`') {
+                cur++
+                if (cur > maxRun) maxRun = cur
+            } else {
+                cur = 0
+            }
+        }
+        val delim = "`".repeat(maxRun + 1)
+        return delim + text + delim
+    }
 
     fun markdownToDocx(markdown: String, output: OutputStream, templateDocx: InputStream? = null) {
         val blocks = parseMarkdown(markdown)
