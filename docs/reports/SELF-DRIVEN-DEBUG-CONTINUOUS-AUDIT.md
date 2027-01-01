@@ -54,3 +54,13 @@
 - C3 后：JVM 400 项全过（81 套件）。
 - C4 后（当前分支代码最终全量 JVM 实测）：**JVM 403 项（0 失败、0 错误、2 跳过，82 套件）**，`lintDebug` 0 Error，隔离 `assembleDebug` / `assembleDebugAndroidTest` 全部通过。
 - 后续若要在 `debug/continuous-audit` 上继续做新轮次自驱 debug，请基于分支最新提交新建测试并沿用「锁定测试 RED→GREEN SHA 不变、只推本分支、每次断言远端 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd`」规则；本说明对应的完整证据汇总另存于本机 `logs/continuous-debug-branch-summary.json`（本机证据不提交进 Git）。
+
+---
+
+## 5. 追加第五轮 C5 更新（本节为最新分支 tip 与 JVM 规模，覆盖前文第 1/4 节对应值）
+
+- **C5 提交与当前分支代码 tip**：`f4c0728377ae0b1180442a72f5dd00527fb51a8d`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/f4c0728377ae0b1180442a72f5dd00527fb51a8d ），当前 `debug/continuous-audit` 分支最新代码提交即该提交（本追加说明的纯文档提交在其之上，不改 `app/` 树）。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 Bug（C5：Markdown 单行双 `$$` 公式吞并）**：原 `isSingleLineMathBlock` 只判断行首与行尾是否为 `$$`，导致一行内两段独立公式 `$$x^2$$ 与 $$y^2$$`（或相邻 `$$a$$ $$b$$`）整行被当成一个块级公式，`MarkdownMathBlock.latex` 变成含中间文字与嵌套 `$$` 的 `x^2$$ 与 $$y^2`，KaTeX 渲染失败。修复为查找首个未转义闭合 `$$` 并要求其恰好位于行尾（同时自动修正 `startsBlock` 中同一函数对后续段落边界的判断）。
+- **正式 TDD（纯测试 RED，RED 前生产代码 0 改动）**：新 JVM 测试 `MarkdownMultiDollarBlockRedTest` 3 项中目标 2 项（含中文间隔与相邻两段）在旧代码上因返回单个 `MarkdownMathBlock` 而纯 AssertionError 失败，单公式块正对照 `$$x^2 + y^2$$` 正常通过（`productionCodeModifiedBeforeRed=false`，`assertionOnly=true`）；锁定测试文件 SHA-256 为 `d3faeccbd4189bfcf0c2e22049327fca87f0662e10d88da1dfd90d7a7f95f160`，RED 与修复后分支 HEAD 实测一致。修复后 3 项转绿，且既有 `MarkdownParserTest`、`MarkdownExtendedTest`、`MarkdownAstCacheTest` 与 C3 测试同轮全过。设备隔离包 `LatexAlignmentTest` 3/3 通过。
+- **披露（脚本包名笔误，0 测试执行）**：GREEN 首次设备回归脚本误把 `LatexAlignmentTest` 包名写为 `com.example.dalyoko.harness.LatexAlignmentTest`（实际包名 `com.example.dalyoko.ui.markdown.LatexAlignmentTest`），出现 `ClassNotFound`、0 测试执行（非产品失败）；全量 JVM 与 lint/隔离包构建当时已全过且源码未变，按正确包名重跑该类 3/3 通过，错误包名原始日志完整保留在 `logs/cont-debug-c5/device-LatexAlignmentTest.log`。
+- **当前分支代码全量 JVM 实测**：**406 项（0 失败、0 错误、2 跳过，83 套件）**，`lintDebug` 0 Error，隔离 `assembleDebug` / `assembleDebugAndroidTest` 全部通过（前文 C4 后的 403 项为 C5 新增 3 项之前的规模）。Room v11 / `app/build.gradle.kts` / `app/schemas` 对冻结 `main` 零 diff，零新增依赖。
