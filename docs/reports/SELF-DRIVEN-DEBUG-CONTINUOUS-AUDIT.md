@@ -244,3 +244,21 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C15 -->
+
+---
+
+## 16. 追加第十六轮 C16 更新（本节为最新分支代码提交与测试结果）
+
+- **C16 修复提交（分支代码 tip）**：`cb17d986fa8e00e0456ae4f24e9c46db2a73916b`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/cb17d986fa8e00e0456ae4f24e9c46db2a73916b ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实 DOCX 模板导出页面设置错配与坏 XML 缺陷（C16：多节模板抓错第一个段落分节符 sectPr，且裸拷字符串丢失根节点命名空间声明）**：
+  - 影响面：`DocxCodec.markdownToDocx(markdown, output, templateDocx)` 支持拿既有 Word 文档作模板导出（保留模板 ZIP 内样式、图片与页面设置 `sectPr`），被文档工坊模板导出调用。
+  - 根因①（正则取「第一个」`<w:sectPr>` 而非 `<w:body>` 最终直属 `sectPr`）：OOXML 多节文档中，前面各节的页面设置放在段落属性的 `<w:pPr><w:sectPr>…</w:sectPr></w:pPr>` 里（如封面纵向节、中间横向节的分节符），只有最终一节的 `sectPr` 是 `<w:body>` 直属子元素。旧 `extractSectPr` 用 `Regex("<w:sectPr…")` 在模板 `document.xml` 原始字符串上 `find` 第一个匹配——抓到的是第一个段落级分节符。结果只要模板前面某节是纵向 A4、最终节是横向或不同页边距，用该模板导出的新文档纸张宽高/方向与页边距就被错套成前面那一节（实测 RED：最终节 `w:left=3333` 被导成 `1111`；前节横向 `1444`、最终节纵向 `2555` 被导成 `1444` 且纸宽 `16838` 而非 `11906`）。
+  - 根因②（裸拷 XML 子串丢失根节点命名空间声明 → 导出文件不良构打不开）：旧函数原样返回正则匹配到的 `<w:sectPr>…</w:sectPr>` 字符串片段。模板 `<w:sectPr>` 内若用到在模板根节点 `<w:document>` 上声明的扩展命名空间前缀（如 `w14`/`w15`/`mc` 或其他自定义扩展前缀，靠 XML 作用域继承在模板内完全合法），而 `markdownToDocx` 拼新文档时根节点只写了 `xmlns:w` 和 `xmlns:r`——裸拷片段不带该前缀声明，导致导出的 `word/document.xml` 出现未绑定前缀（unbound prefix）**不是良构 XML**，Word 打开直接报文件损坏。旧提取还未走类内已有的安全 `parseXml`（XXE/DOCTYPE 加固），只处理字符串。
+  - 修复（只改 `extractSectPr` 及其唯一调用处两行）：`extractSectPr` 改收 `ByteArray`，用本类既有加固 `parseXml` 解析模板 `word/document.xml`；优先收集 `<w:body>` 直属子元素中 `localName == "sectPr"` 的最后一个（OOXML 最终节属性标准位置；无直属时才回退全文档最后一个 `sectPr`），用开启 `FEATURE_SECURE_PROCESSING` 的 `Transformer`（`OMIT_XML_DECLARATION="yes"`）把该 DOM 元素序列化为独立 XML 片段——命名空间声明自动随片段内联携带，根除前缀未绑定坏 XML；无 `sectPr` 仍返回 `null` 走 `DEFAULT_SECTPR`。模板其他条目复制与 `.rels` 关系逻辑零改动。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `DocxTemplateSectPrSelectionRedTest` 4 项：M1（两个段落级 `pPr/sectPr` + 最终 body 直属 `sectPr`，断言导出 body 直属 `sectPr` 的 `left=3333`、纸宽 `16838`、纸高 `11906`——实测旧代码得 `left=1111`，纯 `org.junit.ComparisonFailure`）、M2（前段落分节横向 `left=1444`、最终 body 节纵向 `left=2555`，断言导出最终节为纵向 `11906×16838`、`left=2555`——实测旧代码得 `left=1444`，纯 `ComparisonFailure`）与 M3（`sectPr` 内子元素使用只在模板根 `<w:document>` 声明的 `ext9` 命名空间前缀，断言导出 `document.xml` 是良构 XML 且 `left=3777`——实测旧代码导出文件解析失败「元素 ext9:marker 的前缀 ext9 未绑定」，测试包装为纯 `java.lang.AssertionError`）；M4 正对照（无模板默认 A4/1440 页边距、单节自定义 `left=2100` 模板往返、无 `sectPr` 模板回退 `DEFAULT_SECTPR` 等全部断言，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `8c128df1ef2ef17dbe1e225377b1c4b1be5f5a68cb86c637f9377a715736e8d1`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `DocxAndMarkdownEditingTest`（含原 `templateDocxKeepsOriginalBinaryEntriesStylesAndSectPr` 的 `w:left` 子串断言）、C2 锁定类 `DocxTemplateRelUniqueRedJvmTest`（原样未动全过）、`AgW1DocAndSanitizerRedJvmTest` 全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **434 项（0 失败、0 错误、2 跳过，90 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`，覆盖 Android 平台 XML/Transformer 栈）：`DocumentEngineInstrumentedTest` 3/3、`AgW1DocxAndroidParserSeamTest` 2/2、`DocumentStudioInstrumentedTest` 2/2，共 **7/7** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：正式 RED 与 GREEN 均一次通过、测试 SHA 与 4 个方法块 SHA 全程未变（零失败测试轮，`disclosures = []`）。另透明说明：正式 RED 之前的纯本地 `precheck`（只读文件、不启动任何 Gradle 构建或测试）曾提示测试文件含 3 处普通 LF 字符串反斜杠，随即用 Edit 改为字符插值后通过 `precheck` 再跑正式 RED。
+
+<!-- CONT-DEBUG-DOCS:C16 -->
