@@ -375,3 +375,19 @@
 - **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
 
 <!-- CONT-DEBUG-DOCS:C22 -->
+
+---
+
+## 23. 追加第二十三轮 C23 更新（本节为最新分支代码提交与测试结果）
+
+- **C23 修复提交（分支代码 tip）**：`776e341584442132bf5656253f7230fa0c46dc99`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/776e341584442132bf5656253f7230fa0c46dc99 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的真实跨应用打开链接静默降级谎报（C23：`device_open_app` 传链接不可解析或不支持的 path 时只开了应用首页，回复却称「已打开」不提链接未打开）**：
+  - 根因：`DeviceBridge.openApp`（`device_open_app` 工具实现，工具描述明确支持可选 `path` 打开 http(s) 链接或 X 私信页）在 `cleanPath` 为 http(s) 链接且 `targeted`（限定目标 App 包名 `ACTION_VIEW`）与 `fallback`（不限包名 `ACTION_VIEW`）两次 `canResolve` 检查都为 false 时，静默跌落到末尾 `launchOnMain(resolved.launchIntent)` 打开应用首页，并返回无附加说明的「已打开 <label>」成功文案——链接根本没打开、只开了首页，工具回复却丝毫不提链接未打开，模型据此向用户谎称已在该应用打开链接（RED M1 实测旧代码仅返回「已打开 测试浏览器App」）。同理当传入非 http(s) 且非 X 私信的不支持 `path`（如 `custompage/123`）时也被静默丢弃、只回「已打开 <label>」（RED M2）；若此时 `resolved.launchIntent` 为 null 抛 `IllegalArgumentException`，错误文案只写「未安装或没有桌面启动入口」完全不包含链接 URL 或链接未打开事实（RED M3）。
+  - 兼容边界与修复（非破坏诚实披露，与 C13 同原则）：所有 `Intent` 构造、`canResolve` 判断、成功路径返回文案逐字不变——目标应用可解析或系统浏览器兜底可解析时仍走原分支原样返回；纯打开应用（`path=null`）返回文案逐字不变；X `messages` 私信专属 `xHint` 提示原样保留不重复。仅在三类原先静默丢失 path 的失败/降级路径补充透明说明：http(s) 两次解析均失败时仍回退打开首页（保留可用性），附「未能打开链接 <url>——目标应用与系统均无应用可处理该链接，已尝试打开 <label> 首页」；非 http(s) 且非 `wantsMessages` 的非空 `path` 未使用时附「未使用该 path 参数」说明；`launchIntent` 为空抛出的 `IllegalArgumentException` 消息末尾同样拼上该说明。
+- **正式 TDD（纯测试仪器 RED，RED 前生产代码 0 改动、无需新钩子）**：
+  - 新仪器测试 `DeviceOpenAppLinkHonestyRedTest` 4 项（用 `DeviceBridge` 公开构造注入记录型 `launcher` 与 `canResolve` 并覆写 `resolvePackage`，绝不真实启动外部应用）：M1（双 `canResolve` 恒 false 传 http 链接，断言返回含「未能打开」、原 URL 与「首页」且只发 1 个 `ACTION_MAIN` Intent）、M2（`canResolve` 恒 true 传 `custompage/123`，断言返回含 path 原文与「未使用该 path 参数」及「首页」）、M3（`launchIntent=null` 且链接不可解析，断言 `IllegalArgumentException` 消息含未打开链接 URL 与「未能打开」）在旧代码上全部失败为纯 `java.lang.AssertionError`。M4（目标可解析链接、系统浏览器兜底链接、`path=null` 纯打开逐字相等、X `messages` 原有 `xHint` 提示四项正对照）通过。共运行 4 项、失败 3 项、通过 1 项、0 崩溃/超时，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `3705f9c8a97665158c092ac92128cfedcadaf168ca6359726fa5cd5862185e21`，4 个方法块 SHA-256 在 RED 与 GREEN 间逐字节不变。
+- **GREEN 与回归实测**：锁定新类 **4/4 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试 SHA 不变。既有设备回归：`com.example.dalyoko.harness.DeviceBridgeInstrumentedTest` 6/6、`com.example.dalyoko.harness.AgW4SeamGreenTest` 3/3、`com.example.dalyoko.harness.AgW4DeviceRedTest` 5/5，共 **14/14** 项全部通过。分支全量 JVM **458 项（0 失败、0 错误、2 跳过，96 套件）**、`lintDebug` 0 Error、隔离构建全部通过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C23 -->
