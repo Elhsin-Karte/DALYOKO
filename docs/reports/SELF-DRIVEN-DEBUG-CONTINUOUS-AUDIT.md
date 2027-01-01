@@ -280,3 +280,21 @@
 - **诚实披露**：正式 RED 与 GREEN 均一次通过、测试 SHA 与 4 个方法块 SHA 全程未变（`disclosures = []`）。另透明说明：正式 RED 前的纯本地 `precheck`（只读文件、0 构建 0 测试执行）发现脚本内 M2 方法名常量与测试文件方法名差一个单词（`StopIteration`），仅改脚本常量字符串对齐测试方法名（未改测试文件一字节）后通过预检并运行正式 RED。
 
 <!-- CONT-DEBUG-DOCS:C17 -->
+
+---
+
+## 18. 追加第十八轮 C18 更新（本节为最新分支代码提交与测试结果）
+
+- **C18 修复提交（分支代码 tip）**：`14a07ee8a5ae9e293c399d0a305ebe5e4812f364`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/14a07ee8a5ae9e293c399d0a305ebe5e4812f364 ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的可编辑上下文分段摘要丢工具调用与旧缓存误命中（C18：段摘要模型输入 transcript 缺工具调用、关键词索引搜不到参数文件名，补正文若不升策略版本还会沿用旧 DB 缓存）**：
+  - 影响面（与 C15 不同的独立子系统）：C15 修的是 `/compact` 整体转写 `ContextCompactor`；本轮是「可编辑上下文」分段摘要 `ContextSegments.buildSegments`——`ChatViewModel.runEditableCompact` 选中段后把 **`seg.transcript` 直接作为 `userPrompt`** 发给段落要点提炼模型（systemPrompt 明确要求「保留约束数值、结论与文件路径」），离线演示模式的 `summarizeSegmentLocally` 也从 `seg.transcript` 截取；`selectSegmentsForSummary` 的 focus 关键词检索用 `seg.keywords` 与 `seg.transcript`。
+  - 根因①（段 transcript 与关键词漏 `toolCallsJson`）：`roleLabel` 对带 `toolCallsJson` 的助手消息专门给了「【助手·工具调用】」标签，`contentVersionOf`（算 `segmentKey`/`nodeKeys`）也已哈希 `toolCallsJson`，但 `emitGroup` 拼正文只看 `m.content`（空则跳过）——纯工具调用助手消息在 `transcript` 中整块消失（`messageIds` 却包含它），带文字的消息只留文字丢工具名与参数；`keywords` 也只从 `it.content` 提取，检索参数文件名搜不到。实测 RED：M1 段正文只有「【用户】…【工具结果】」而没有中间工具调用；M2 段关键词只有 `[背景一]`。
+  - 根因②（只补正文不升缓存版本会让旧摘要继续命中）：由于 `contentVersionOf` 本来就包含 `toolCallsJson`，本次把工具调用加进 `transcript` **不会改变 `segmentKey`**。若只改正文不升 `CURRENT_SUMMARY_POLICY_VERSION`，`ChatViewModel` 用 `segmentSummaryCacheKey(..., CURRENT_SUMMARY_POLICY_VERSION)` 查 Room `segment_summary` 表时，修复前写入的「不含工具调用旧摘要」（键里是 `p2`）会继续被命中并跳过重新生成，用户在当前进程内修复形同未生效。
+  - 修复（只改 `ContextSegments.kt`）：新增局部 `bodyOf(m)`（`TOOL` 仍取 `content`；助手工具调用 `decodeToolCalls` 成功且非空时逐行渲染「[工具调用] 工具名 参数：argumentsJson」，`[]` 或空白视为无调用，非空但解码失败原样保留原始 JSON；与 `content` 非空部分合并），`emitGroup` 的正文循环与 `keywords` 均改用 `bodyOf`。**滑窗分支（`m.content.length > windowSize`）、分组边界、`messageIds`/`nodeKeys`/`segmentKey`/`sourceSpans` 全部不变**（无工具普通文本输出逐字不变，既有滑窗与分组测试零影响）。`CURRENT_SUMMARY_POLICY_VERSION` 从 `2` 升为 `3`，`segmentSummaryCacheKey` 内嵌 `p3` 段自然隔离旧 `p2` 数据库缓存行——Room schema 零变更、零迁移、不删旧行（仅旧键不再命中）。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、首轮正式 RED 即干净通过）**：
+  - 新 JVM 测试 `ContextSegmentsToolCallSummaryRedTest` 4 项：M1（纯工具调用消息所在段的 `transcript` 必须含 `files_write`、参数路径与「【助手·工具调用】」标签，且 `messageIds` 覆盖不变——实测旧代码 `transcript` 缺 `files_write` 整条工具调用，纯 `java.lang.AssertionError`）、M2（`keywords` 含工具参数文件名 token，且按 `focus = "ytterbium"` 选段命中该段且 `transcript` 真含参数值——实测旧代码 `keywords` 仅 `[背景一]`，纯 `AssertionError`）与 M3（策略版本必须 > 2、默认缓存键与显式 v2 键不同，并用真实 `SegmentSummarizer.summarizeWithCache` 模拟 Room 里预置 v2 旧摘要后验证 `cacheHits == 0`、`modelCallsMade == 1` 且新生成摘要含 `files_write`——实测旧代码版本仍为 2 纯 `AssertionError`）；M4 正对照（纯文本段 `transcript` 逐字格式、`messageIds`、`charCount`、`segmentKey` 稳定性、关键词非空，旧代码与修复后均成立）通过。共 4 项、失败 3 项、通过 1 项、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `b8fb9a68587363bbffb04dbae0bdb0a9cb00ce61a24ae95b905511343d0b1891`，4 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：新测试 4/4 与既有 `EditableContextEngineTest`、`V83ContextIntegrityJvmTest`（含 Bug 44 滑窗覆盖与关键词一致性）、`V84PureLogicJvmTest`、C15 锁定类 `ContextCompactorToolCallCoverageRedTest`（全部符号引用 `CURRENT_SUMMARY_POLICY_VERSION`）全部通过（测试 SHA 与方法块 SHA 不变）；分支全量 JVM **442 项（0 失败、0 错误、2 跳过，92 套件）**、`lintDebug` 0 Error、隔离构建全部通过。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`PermissionAndCompactInstrumentedTest` 4/4、`V86SourcePeekAndSummaryListUiInstrumentedTest` 2/2、`V84PrewarmCoverageInstrumentedTest` 3/3，共 **9/9** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C18 -->
