@@ -660,7 +660,30 @@
   - C37 M1 断言量词修正 v1→v2 披露（全程留痕、生产代码未迎合错误测试修改、未删除长度/切窗主断言）：正式 RED v1 本身是干净的（4 项运行、M1/M2/M3 三个目标方法纯 AssertionError 失败、M4 正对照通过、0 error、生产代码 0 改动，v1 testSha256=3962cd6c3bbbc41f37ab873407aeca0289a560ffa248eaca5ba468281acacd37）。首次进入 green-push 应用生产补丁后，5 个既有回归测试类（C18 ContextSegmentsToolCallSummaryRedTest、V83ContextIntegrityJvmTest、EditableContextEngineTest、ContextCompactorToolCallCoverageRedTest、V84PureLogicJvmTest）全部通过，新测试 M2/M3/M4 也通过，唯独 M1 在其最后一行 assertTrue("工具名必须出现在滑窗正文里", segs.all { it.transcript.contains("files_write") }) 失败（M1 的 segs.size>=4 切窗数断言、transcript<=2,100 长度上限断言、messageIds 断言、关键词包含断言均已在修复后通过）。根因是测试作者量词笔误："[工具调用] files_write 参数：" 与路径位于拼接文本 mBody 的最开头（偏移 0 附近），2,000 字宽的重叠滑窗只有首个窗口覆盖偏移 0，后续窗口自然落在中间 content 字符区而不含该前缀——这与既有 V83ContextIntegrityJvmTest 对 10,000 字长文滑窗的开头标记断言用 segs.any / 单处包含、而不用 segs.all 的语义一致，滑动窗口文本切片本来就不可能让每个窗口都含开头前缀。处理严格按 v1→v2 规程：完整备份 v1 测试文件（test-v1-all-windows-contain-prefix.kt，SHA 已核验等于记录值）、verified-red-v1.json、RED v1 Gradle 日志、首次失败定向 GREEN 日志/驱动日志与失败 XML 到 logs/cont-debug-c37/；用 git checkout HEAD 将 ContextSegments.kt 生产补丁完整撤回干净 HEAD（git diff --quiet 通过、porcelain 仅余未跟踪测试文件），仅在 M1 内把该行 1 行替换为 2 行：①assertTrue 首个滑窗必须保留工具名与路径前缀（segs.first() 同时含 files_write 与 src/big_module.kt——前缀与文件名非被截断丢失）②新增 assertTrue 末个滑窗必须覆盖工具参数末尾（segs.last() 含 bigContent.takeLast(30)——证明参数尾部未被截断，反而比 v1 多一条覆盖断言）。脚本 diff 核对全文件仅此 1 行变 2 行，M2/M3/M4 方法块 SHA-256 与 v1 完全相同、M1 方法块 SHA 因该处断言变更而不同；随后在未改动的干净生产基线上重跑 precheck（0 构建通过）与官方纯测试 RED v2（4 项运行、M1/M2/M3 精确 3 个纯 AssertionError 失败、M4 正对照通过、0 error，verifiedRed=true），正式锁定 v2 测试文件 SHA 后重新完整执行 green-push 全流程。
 
 <!-- CONT-DEBUG-DOCS:C37 -->
-## 38. 追加外部审计 N131–N147、Timeline 自动滚动与 Prompt 第十一节修复更新
+
+---
+
+## 38. 追加第三十八轮 C38 更新（本节为最新分支代码提交与测试结果）
+
+- **C38 修复提交（分支代码 tip）**：`d82b216ff7103738b569ab86ef49b0b64c07739c`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/d82b216ff7103738b569ab86ef49b0b64c07739c ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **执行与集成方式披露**：本轮按用户指令「派遣个子智能体继续干 C38」由独立子智能体在隔离 worktree（`D:\Android\DALYOKO-c38`，独立分支 `debug/c38-subagent`、独立 `GRADLE_USER_HOME`，纯 JVM 测试、不碰模拟器、不推远端）完成纯测试 RED→GREEN→全量 JVM/Lint 验证并在本地提交代码 commit；主线随后以纯快进（`--ff-only`）方式将该代码 commit 合入 `debug/continuous-audit`，在主线独立重跑验证与设备回归后，仅用 REST `force=false` 快进推送 `debug/continuous-audit`（`main` 与 `feature/skill-marketplace` 均未动）。
+- **修复的 Markdown 块级 CommonMark 解析两处真实语义错误（C38：`MarkdownParser` ATX 标题可选尾缀闭合 `#` 序列未剥离，以及有序列表标记误用 Unicode `Char.isDigit()` 且无 1–9 位上限）**：
+  - 根因①（ATX 标题尾缀闭合 `#` 未剥离）：CommonMark 4.2 规定行尾可选的闭合序列——即前置空白（空格/Tab）、后跟全为空白的连续 `#` 串——不属于标题内容。旧 `parseHeading` 只做 `line.substring(contentStart).trim()`，把 `## foo ##` 解析成文本为 `foo ##` 的标题，预览里多出字面 `##`。修复按 CommonMark 规则剥离尾缀闭合序列（仅当 `#` 串前有空格/Tab 且其后只有空白；`### ###` 这类纯闭合序列得到空标题；而 `# foo#` 的 `#` 紧贴文字、`### foo ### b` 闭合串后有非空白正文、行内代码或 `#5` 均不误剥，M3 正对照逐项锁定）。
+  - 根因②（有序列表序号字符集与位数不受约束）：旧 `parseListItem` 用 `line[numberEnd].isDigit()` 收数字且不限位数——Kotlin `isDigit()` 会把全角数字 `１２`、阿拉伯-印度数字 `١` 等 Unicode 非 ASCII 数字当成序号（CommonMark 仅允许 ASCII `0-9`），且 CommonMark 规定序号数字为 1–9 位（10 位及以上如 `1234567890. ten digits` 应为普通段落，旧代码也吞成有序列表，App `MarkdownList` 不保留起始序号字段导致大数字直接变成 1、2 列表）。修复将数字扫描限制为 `'0'..'9'` 且位数 `1..9`（位数超 9 或首字符非 ASCII 数字则不视为有序列表标记，继续走后续段落解析；9 位以内、`0.`、`42)` 正对照 M3 全部保持原行为）。
+  - 兼容性：`parseMarkdown` 公开签名、围栏状态机、数学块/表格/引用/分隔线优先级、行内解析均未改动；`MarkdownList` 数据类字段未变（Room/schema/Gradle 零改动）。
+- **正式 TDD（纯测试 JVM RED，RED 前生产代码 `git diff --quiet` 0 改动、2 目标失败 + 1 正对照不凑假红）**：
+  - 新 JVM 测试 `MarkdownBlockCommonMarkRedTest` 3 项：M1（7 组 ATX 尾缀闭合 `#` 正例：空格/Tab 后缀、`## 标题 ##`、尾串比头串长、`### ###` 空标题）与 M2（全角数字/阿拉伯-印度数字序号拒绝、10 位与 13 位序号拒绝）在旧代码上全部失败为纯断言异常；M3（普通标题、空标题、`### foo ### b` 与 `# foo#` 不剥、`#5` 段落、7 个 `#` 非标题、9 位序号与 `0.`/`42)` 合法列表、无序列表）正对照通过。正式 RED 共 **3 项运行、2 个目标方法失败（精确 M1/M2）、1 个正对照通过**、0 error，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `ac77731655ed40a2fa0c97f93d2f0a6e0dcbcda627767018c280606658b81657`，3 个测试方法块 SHA-256 在 RED 与 GREEN 间逐字节一致。
+- **GREEN 与回归实测**：子智能体在隔离环境定向 11 个相关 JVM 套件 55 项全过、隔离环境全量 JVM **510 项（0 失败、0 错误、2 跳过，110 套件）**、`lintDebug` 0 Error；主线快进合入并独立重跑全量/验证后确认结果一致（明细见本轮 `cont-debug-c38-summary.json` 与日志）。隔离包 `.validation` 设备回归（每类前 `pm clear` 断言 `Success`）：`LatexAlignmentTest` 3/3、`V87Wave2UiPolishInstrumentedTest` 11/11、`DocumentStudioInstrumentedTest` 2/2、`AgentClosedLoopInstrumentedTest` 5/5，共 **21/21** 项全过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C38 -->
+
+---
+
+> 后续追加：远端 `debug/continuous-audit` 推进到 `f5bb0218078a7c917f420f99776949c9e490006c`（C38 组：`d82b216` CommonMark ATX 闭合 `#` 与有序列表标记规则 + 报告追加 `f5bb021`）后，再次将其合并入本分支，保留远端 `## 38` 原文与 `CONT-DEBUG-DOCS:C38` 标记，本节顺延为 `## 39`。
+
+## 39. 追加外部审计 N131–N147、Timeline 自动滚动与 Prompt 第十一节修复更新
 
 - **分支与提交**：分支 `debug/continuous-audit`（基于 `d7489f7d1d7895e3cdad843d669fcc4d987e6de1`），代码与测试修复提交为 `f80a3e5c3acd02c63babe1ec132fab8ce6b5afa8`（本地提交，未 push、未合并 `main`、未 amend）；本报告在其后以独立纯文档提交追加，不改 `app/` 树与 C1–C10 原文。本地 `main` 保持 `7b196eaad4952e1b2e7c9f083c06c6c95c8b1669`、`origin/main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 不变。预存未提交修改 `app/src/main/res/xml/file_paths.xml` 全程未编辑、未暂存、未提交，SHA-256 保持 `168ef10db888e38f6827a984bf05dae45495c3882f708de9f9f991d82b9a43b8`。
 - **保护项核对**：相对 `origin/main`（及本轮基线 `d7489f7`），Room 实体、`AppDatabase.kt`、各 `Daos`、`app/schemas`、`app/build.gradle.kts` 零 diff，零新增 Gradle 依赖；`AndroidManifest.xml` 未新增任何权限；品牌 `DALЁKO`、包名、密钥键名、签名回退均未改。既有 JVM 与 androidTest 测试文件相对 HEAD 零 diff、零删除、零 `@Ignore`、零降低断言（含 `AgentEngineTest.failedResultPersistenceDoesNotReportToolFailureAndAskModelToRetry`、`TimelineScrollTest.kt`、`AgentToolBudgetAbortRedTest`、`DocumentStudioInstrumentedTest.kt` 及 `V8Boss`/`V81`/`V82`/`AgW3` 既有断言）；全部新测试仅放在新建文件中。未开启 `returnDefaultValues`，新增 JVM 测试与被测纯 Kotlin seam 不触碰 Android `Context`/`Toast`/`PdfRenderer`/`LruCache`/`TextFieldValue`/`org.json`/`PdfPageTool`。
@@ -711,4 +734,6 @@
 
 - **与远端 C11–C37 合并后的复验结果（合并树实测，非沿用单方结果）**：`FileSearchTools.kt` 冲突保留本方 N136–N138 字节预算/游标实现（块外收尾代码依赖 `bestEntry`/`minEntry`），同时完整合入远端 C26 的 `WorkspaceGlob` 反斜杠归一化、`FileGlobTool` 相对 `path` 基准目录匹配与 `globFilter` 反斜杠归一化；本方实现同时满足 C26 `nextOffset == offset + returned` 与超长路径首项截短 snippet 返回的要求，`FileSearchSemanticsRedTest` 4/4 通过。串行执行结果：`:app:testDebugUnitTest` 退出码 0（**116 套件、546 测试、0 失败、0 错误、0 跳过**，含远端 22 个新 JVM 测试类与本方 7 个锁定测试类，7 个锁定文件 SHA-256 经 `sha256sum -c` 复核不变）；`:app:lintDebug` 退出码 0（**0 Error、37 Warning、3 Hint**，与基线一致）；`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 均退出码 0（androidTest 仍为已编译未执行）。合并提交保留 `f80a3e5`/`0b31aba` 与远端 `c9fcb50` 双方历史，对远端 `debug/continuous-audit` 为纯 fast-forward。
 
-<!-- CONT-DEBUG-DOCS:C38 -->
+- **第二次合并（合入远端 `f5bb021` C38 组）后复验**：`MarkdownParser.kt` 自动合并同时保留远端 ATX 闭合/有序列表规则与本方 N140 单 `$` 修复，`MarkdownBlockCommonMarkRedTest` 与本方 `MarkdownSingleDollarAuditJvmTest` 均通过。四条命令串行实测：`:app:testDebugUnitTest` **117 套件、549 测试、0 失败、0 错误、0 跳过**（退出码 0）；`:app:lintDebug` **0 Error、37 Warning、3 Hint**（退出码 0）；`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 均退出码 0（androidTest 已编译未执行）；7 个锁定测试 SHA-256 复核不变。合并提交同时含 `0b31aba` 与 `f5bb021` 为父提交，对远端 `debug/continuous-audit` 为纯 fast-forward。
+
+<!-- CONT-DEBUG-DOCS:C39 -->

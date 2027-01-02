@@ -249,7 +249,20 @@ private fun parseHeading(line: String): Heading? {
     ) {
         contentStart++
     }
-    return Heading(level, line.substring(contentStart).trim())
+    var trimmedEnd = line.length
+    while (trimmedEnd > contentStart && (line[trimmedEnd - 1] == ' ' || line[trimmedEnd - 1] == '\t')) {
+        trimmedEnd--
+    }
+    var contentEnd = trimmedEnd
+    if (trimmedEnd > contentStart && line[trimmedEnd - 1] == '#') {
+        var hashStart = trimmedEnd
+        while (hashStart > contentStart && line[hashStart - 1] == '#') hashStart--
+        val prevChar = line[hashStart - 1]
+        if (prevChar == ' ' || prevChar == '\t') {
+            contentEnd = hashStart
+        }
+    }
+    return Heading(level, line.substring(contentStart, contentEnd).trim())
 }
 
 private fun parseQuote(line: String): String? {
@@ -297,10 +310,11 @@ private fun parseListItem(line: String): ListItem? {
         }
         return ListItem(false, rawContent)
     }
-    if (!marker.isDigit()) return null
+    if (marker !in '0'..'9') return null
 
     var numberEnd = start
-    while (numberEnd < line.length && line[numberEnd].isDigit()) numberEnd++
+    while (numberEnd < line.length && line[numberEnd] in '0'..'9') numberEnd++
+    if (numberEnd - start > 9) return null
     if (numberEnd >= line.length || line[numberEnd] != '.' && line[numberEnd] != ')') return null
     val contentStart = listContentStart(line, numberEnd + 1) ?: return null
     return ListItem(true, line.substring(contentStart))
