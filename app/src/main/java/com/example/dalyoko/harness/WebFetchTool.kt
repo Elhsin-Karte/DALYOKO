@@ -157,6 +157,9 @@ class WebFetchTool(
         if (url.scheme != "http" && url.scheme != "https") {
             throw IllegalArgumentException("Only HTTP and HTTPS URLs are allowed")
         }
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            throw IllegalArgumentException("URL 不能包含内嵌账号或密码（userinfo）")
+        }
         return url
     }
 
@@ -218,27 +221,29 @@ class WebFetchTool(
     private fun stripHtml(html: String): String {
         val withoutScripts = SCRIPT_STYLE_REGEX.replace(html, " ")
         val withoutTags = TAG_REGEX.replace(withoutScripts, " ")
-        return withoutTags
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace(NUMERIC_ENTITY_REGEX) { m ->
-                val body = m.groupValues[1]
-                val code = if (body.startsWith("x") || body.startsWith("X")) body.substring(1).toIntOrNull(16) else body.toIntOrNull()
-                if (code != null && code in 1..0x10FFFF && code !in 0xD800..0xDFFF) {
-                    runCatching { String(Character.toChars(code)) }.getOrDefault(m.value)
-                } else m.value
+        return HTML_ENTITY_REGEX.replace(withoutTags) { m ->
+            when (val token = m.value) {
+                "&nbsp;" -> " "
+                "&amp;" -> "&"
+                "&lt;" -> "<"
+                "&gt;" -> ">"
+                "&quot;" -> "\""
+                "&#39;" -> "'"
+                else -> {
+                    val body = token.substring(2, token.length - 1)
+                    val code = if (body.startsWith("x") || body.startsWith("X")) body.substring(1).toIntOrNull(16) else body.toIntOrNull()
+                    if (code != null && code in 1..0x10FFFF && code !in 0xD800..0xDFFF) {
+                        runCatching { String(Character.toChars(code)) }.getOrDefault(token)
+                    } else token
+                }
             }
-            .replace(WHITESPACE_REGEX, " ")
-            .trim()
+        }.replace(WHITESPACE_REGEX, " ").trim()
     }
 
     companion object {
         const val USER_AGENT = "DALYOKO/8.6.2"
         val NUMERIC_ENTITY_REGEX = Regex("&#(x[0-9a-fA-F]+|X[0-9a-fA-F]+|[0-9]+);")
+        private val HTML_ENTITY_REGEX = Regex("&(?:nbsp|amp|lt|gt|quot|#39|#[0-9]+|#x[0-9a-fA-F]+|#X[0-9a-fA-F]+);")
         const val MAX_BYTES = 512 * 1024
         const val MAX_TEXT_CHARS = 12_000
         const val MAX_REDIRECTS = 5
