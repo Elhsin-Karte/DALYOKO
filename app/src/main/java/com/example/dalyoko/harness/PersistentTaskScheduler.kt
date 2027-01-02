@@ -211,14 +211,31 @@ class PersistentTaskScheduler(
         for (t in rows) {
             if (t.state != ScheduleStates.RUNNING) continue
             if (activeJobs.containsKey(t.id)) continue
-            val run = t.lastRunId?.let { runId -> db.agentRunDao().get(runId) }
-            val result = if (run?.status == RunStatuses.COMPLETED && run.conversationId == t.conversationId) {
-                finalScheduledAnswer(db, t.conversationId, run.id)
+            val lastRun = t.lastRunId?.let { runId -> db.agentRunDao().get(runId) }
+            val directResult = if (lastRun?.status == RunStatuses.COMPLETED && lastRun.conversationId == t.conversationId) {
+                finalScheduledAnswer(db, t.conversationId, lastRun.id)
             } else null
-            if (result != null) {
+            val snapId = t.snapshotId
+            val snapshotRecoveredRun = if (directResult == null && t.lastRunId == null && snapId != null) {
+                val candidates = runCatching {
+                    db.agentRunDao().getStepsByKindForConversation(t.conversationId, "RUN_ENV")
+                        .filter { st ->
+                            st.createdAt >= t.updatedAt &&
+                                runCatching { org.json.JSONObject(st.detail).optString("sendSnapshotId", "") }.getOrDefault("") == snapId
+                        }
+                        .map { it.runId }.distinct()
+                        .mapNotNull { rid -> db.agentRunDao().get(rid) }
+                        .filter { r -> r.conversationId == t.conversationId && r.status == RunStatuses.COMPLETED && r.startedAt >= t.updatedAt }
+                        .distinctBy { it.id }
+                }.getOrDefault(emptyList())
+                candidates.singleOrNull()
+            } else null
+            val effectiveRun = lastRun ?: snapshotRecoveredRun
+            val result = directResult ?: snapshotRecoveredRun?.let { finalScheduledAnswer(db, t.conversationId, it.id) }
+            if (result != null && effectiveRun != null) {
                 db.scheduledTaskDao().updateState(
                     t.id, ScheduleStates.COMPLETED, "恢复检查发现该次运行已完成，直接关联结果，不重跑扣费",
-                    t.lastRunId, result, now,
+                    effectiveRun.id, result, now,
                 )
             } else {
                 db.scheduledTaskDao().updateState(
@@ -240,11 +257,9 @@ class PersistentTaskScheduler(
                 val task = mutex.withLock {
                     if (!isCurrentJob(taskId, self)) return@withLock null
                     val t = db.scheduledTaskDao().get(taskId) ?: return@withLock null
-                    if (t.state !in setOf(
-                            ScheduleStates.PENDING_CONFIRM, ScheduleStates.WAITING_BUDGET,
-                            ScheduleStates.INTERRUPTED, ScheduleStates.RESULT_REVIEW,
-                        )
-                    ) return@withLock null
+                    // State must still equal the state observed at confirmAndRun entry: a concurrent stopTask()
+                    // that landed in INTERRUPTED before job registration must not be treated as runnable here.
+                    if (t.state != currentState) return@withLock null
                     // Keep lastRunId null while RUNNING: crash recovery must never attach an older run's COMPLETED result.
                     db.scheduledTaskDao().updateState(taskId, ScheduleStates.RUNNING, "用户确认后正在执行", null, null, System.currentTimeMillis())
                     t
