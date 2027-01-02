@@ -309,6 +309,7 @@ class SettingsStore(private val context: Context) {
         val subagentEnabled: Boolean,
         val activeWorkspaceId: String,
         val approvalProfile: String = com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE,
+        val demoModeEnabled: Boolean = false,
     )
 
     private fun readPolicySnapshot(prefs: androidx.datastore.preferences.core.Preferences): PolicySnapshot {
@@ -320,6 +321,7 @@ class SettingsStore(private val context: Context) {
             disabledTools = resolveDisabledTools(prefs[disabledToolsKey], prefs[terminalEnabledKey] ?: false),
             subagentEnabled = prefs[subagentEnabledKey] ?: false,
             activeWorkspaceId = prefs[activeWorkspaceIdKey] ?: "default",
+            demoModeEnabled = prefs[demoModeKey] ?: false,
             approvalProfile = if (rawProfile in com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_KEYS) {
                 rawProfile
             } else com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE,
@@ -387,7 +389,12 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun setDemoMode(enabled: Boolean) {
-        context.dataStore.edit { it[demoModeKey] = enabled }
+        context.dataStore.edit { prefs ->
+            if ((prefs[demoModeKey] ?: false) != enabled) {
+                prefs[demoModeKey] = enabled
+                prefs[permissionModeRevisionKey] = (prefs[permissionModeRevisionKey] ?: 0L) + 1
+            }
+        }
     }
 
     suspend fun setDemoConversationIds(ids: Set<String>) {

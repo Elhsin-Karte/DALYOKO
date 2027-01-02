@@ -526,8 +526,8 @@ class RunAcceptanceManager(
             } else {
                 var failReason: String? = null
                 val isDocx = item.format.equals("DOCX", ignoreCase = true)
-                val bytes = runCatching { file.readBytes() }.getOrNull()
-                if (bytes == null || bytes.size > 4 * 1024 * 1024) {
+                val bytes = if (file.length() > 4L * 1024 * 1024) null else runCatching { file.readBytes() }.getOrNull()
+                if (bytes == null) {
                     failReason = "内容读取失败或超过内容核验上限"
                 } else {
                     val text = if (isDocx) {

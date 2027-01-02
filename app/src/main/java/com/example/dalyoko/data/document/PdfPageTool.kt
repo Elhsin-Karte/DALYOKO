@@ -102,6 +102,13 @@ object PdfPageTool {
         }
     }
 
+    fun computeExportScale(wPt: Int, hPt: Int): Float {
+        val maxPixels = 12_000_000.0
+        val w = wPt.coerceAtLeast(1).toDouble()
+        val h = hPt.coerceAtLeast(1).toDouble()
+        return min(2f, sqrt(maxPixels / (w * h)).toFloat()).coerceAtLeast(0.01f)
+    }
+
     fun exportPagesInOrder(pages: List<PdfPageRef>, sourceFiles: Map<String, File>, output: OutputStream) {
         if (pages.isEmpty()) throw IllegalArgumentException("PDF 页列表为空，至少保留一页才能导出")
         val pdf = PdfDocument()
@@ -141,8 +148,7 @@ object PdfPageTool {
                 try {
                     val wPt = srcPage.width
                     val hPt = srcPage.height
-                    val maxPixels = 12_000_000.0
-                    val scale = min(2f, sqrt(maxPixels / (wPt.toDouble() * hPt.toDouble())).toFloat()).coerceAtLeast(1f)
+                    val scale = computeExportScale(wPt, hPt)
                     val bmpW = (wPt * scale).roundToInt().coerceAtLeast(1)
                     val bmpH = (hPt * scale).roundToInt().coerceAtLeast(1)
                     val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)

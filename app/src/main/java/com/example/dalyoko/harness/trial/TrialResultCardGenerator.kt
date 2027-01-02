@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object TrialResultVerifier {
+    const val MAX_NON_PDF_CHECK_BYTES: Long = 4L * 1024L * 1024L
+
     fun computeStatusLabel(exists: Boolean, readable: Boolean, formatValid: Boolean): String =
         if (exists && readable && formatValid) "已生成" else "未生成"
 
@@ -43,6 +45,9 @@ object TrialResultVerifier {
                 runCatching { renderer?.close() }
                 runCatching { pfd.close() }
             }
+        }
+        if (file.length() > MAX_NON_PDF_CHECK_BYTES) {
+            return CheckOutcome(true, readable, false, "非 PDF 文件超过格式检查上限（4MB，实测 " + file.length() + " 字节），已拒绝全量读入内存检查")
         }
         val (ok, detail) = TrialFormatChecks.verifyNonPdf(format, file.readBytes())
         return CheckOutcome(true, readable, ok, detail)

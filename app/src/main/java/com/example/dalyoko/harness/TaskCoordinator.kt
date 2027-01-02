@@ -78,6 +78,7 @@ class TaskCoordinator(
     val deferredApprovalIds: StateFlow<Set<String>> = deferredApprovals.asStateFlow()
     private val jobs = ConcurrentHashMap<String, Job>()
     private val jobByRunId = ConcurrentHashMap<String, Job>()
+    private val askDenialFeedback = ConcurrentHashMap<String, String>()
     private val steerInboxes = ConcurrentHashMap<String, SteerInbox>()
     fun busy(id: String) = jobs.containsKey(id)
     private companion object {
@@ -469,12 +470,12 @@ class TaskCoordinator(
                         false
                     } else {
                         val allowed = approve(id, run, parent, call, spec, livePolicy, lastSettingsMode, askTool, approvedWriteHashes, customWs)
-                        if (!allowed && call.name == AskUserQuestionTool.TOOL_NAME) questionDeclined.set(true)
+                        if (!allowed && call.name == AskUserQuestionTool.TOOL_NAME && !askDenialFeedback.containsKey(call.id)) questionDeclined.set(true)
                         allowed
                     }
                 },
                 deniedToolResult = { call ->
-                    if (call.name == AskUserQuestionTool.TOOL_NAME) AskUserQuestionTool.DECLINED_TOOL_RESULT
+                    if (call.name == AskUserQuestionTool.TOOL_NAME) askDenialFeedback.remove(call.id) ?: AskUserQuestionTool.DECLINED_TOOL_RESULT
                     else "ERROR: Tool call denied by user."
                 },
                 hooks = agentHooks(),
@@ -526,7 +527,7 @@ class TaskCoordinator(
                                     subagentEnabled = snap.subagentEnabled,
                                     workspaceKey = workspaceKeyOf(snap),
                                     revision = snap.revision,
-                                    offlineDemo = old.offlineDemo,
+                                    offlineDemo = old.offlineDemo || snap.demoModeEnabled,
                                     permissionCeiling = old.permissionCeiling,
                                     approvalProfileStorageKey = snap.approvalProfile,
                                 ),
@@ -848,6 +849,7 @@ class TaskCoordinator(
                         workspaceKey = workspaceKeyOf(freshSnap),
                         revision = freshSnap.revision,
                         approvalProfileStorageKey = freshSnap.approvalProfile,
+                        offlineDemo = cur.offlineDemo || freshSnap.demoModeEnabled,
                     ),
                 )
             }
@@ -916,7 +918,7 @@ class TaskCoordinator(
             }.getOrDefault(false)
             else -> false
         }
-        val snapAtPrompt = container.settingsStore.policySnapshot()
+        val snapAtPrompt = freshSnap
         val wsKeyAtPrompt = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(snapAtPrompt)
         val prompt = TaskApproval(
             newId(), id, run, message, call, spec, site, overwrites,
@@ -940,7 +942,7 @@ class TaskCoordinator(
                 subagentEnabled = nowSnap.subagentEnabled,
                 workspaceKey = workspaceKeyOf(nowSnap),
                 revision = nowSnap.revision,
-                offlineDemo = livePolicy.get().offlineDemo,
+                offlineDemo = nowLive.offlineDemo || nowSnap.demoModeEnabled,
                                 permissionCeiling = livePolicy.get().permissionCeiling,
                 approvalProfileStorageKey = nowSnap.approvalProfile,
             )
@@ -985,8 +987,11 @@ class TaskCoordinator(
         askTool: AskUserQuestionTool,
         livePolicy: AtomicReference<ExecutionPolicy>,
     ): Boolean {
-        val parsed = runCatching { AskQuestionCodec.parse(call.argumentsJson) }.getOrNull()
-        if (parsed == null) {
+        val parsed = try {
+            AskQuestionCodec.parse(call.argumentsJson)
+        } catch (e: Exception) {
+            val msg = (e.message ?: e.javaClass.simpleName).take(140)
+            askDenialFeedback[call.id] = "ERROR: ask_user_question 参数未通过校验（" + msg + "）。本次未向用户弹窗，不属于用户拒绝；请修正参数格式后重试（不要发送与上次完全相同的参数）。"
             step(id, run, "APPROVAL", "提问参数格式无效，已跳过", spec.name)
             return false
         }
@@ -1015,6 +1020,9 @@ class TaskCoordinator(
                 askTool.deliver(answersJson!!)
                 true
             } else false
+            if (!delivered && choice == ApprovalDecision.ALLOW_ONCE) {
+                askDenialFeedback[call.id] = "ERROR: 权限或工作区策略在提问期间已变化，本次提问未生效（未视为用户拒绝；如需确认可重新发起提问）。"
+            }
             db.withTransaction {
                 db.approvalDao().insert(
                     ApprovalEntity(prompt.id, run, id, message, spec.name, call.argumentsJson,
