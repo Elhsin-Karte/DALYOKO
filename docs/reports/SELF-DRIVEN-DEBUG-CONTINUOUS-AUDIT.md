@@ -623,3 +623,21 @@
   - C35 环境恢复披露（非代码失败，未改测试未放宽断言）：首次 green-push 在定向 GREEN（53.2s 全过）与分支全量 JVM（503 项，0 失败 0 错误，2 跳过，108 套件）+ lintDebug + 隔离 APK 构建全部通过后，执行 adb install -r 隔离包 APK 时因宿主机 ADB/模拟器栈卡死（adb install 240 秒超时抛 TimeoutExpired，随后 adb shell 也挂起，重启 ADB server 后 emulator-5554 仍报 offline）而中止退出（备份 green-push-driver-attempt1-adb-timeout.log、green-full-jvm-lint-build-attempt1-pass.log 与 emulator-coldstart.log）。恢复过程只终止了卡死的测试 AVD qemu 进程（PID 6828，命令行确认为 -avd Pixel_7_API_36），按本机稳定参数（4 核、2048M、swiftshader_indirect、-no-snapshot-save -no-snapshot-load）冷启动该测试虚拟机，52.5 秒 boot_completed=1、loadavg 3.63、package service found，未触碰任何用户进程或正式包 com.example.dalyoko。随后在未回退已应用补丁的情况下完整重跑 green-push（补丁状态 already-applied，定向 JVM、全量 JVM/Lint/隔离构建、APK 安装与设备测试、提交与推送全部重新执行，锁定测试文件 SHA 与方法块 SHA 全程字节不变）。
 
 <!-- CONT-DEBUG-DOCS:C35 -->
+
+---
+
+## 36. 追加第三十六轮 C36 更新（本节为最新分支代码提交与测试结果）
+
+- **C36 修复提交（分支代码 tip）**：`056d9e7d28649b40d2e9c1394cb0766d6e1d41cf`（GitHub：https://github.com/Elhsin-Karte/DALYOKO/commit/056d9e7d28649b40d2e9c1394cb0766d6e1d41cf ），分支报告在其后有一个纯文档追加提交，不改 `app/` 树。评阅 `main` 保持 `2dca0b71cac7a7c66ff10387cf3d2cacce9cc2fd` 未变。
+- **修复的「保存当前版本副本」路径切分错误（C36：`saveCurrentVersionAsCopy` 对含父目录的全路径做 `lastIndexOf('.')`，把含点目录名或子目录点文件的副本写到错误位置/错误名字）**：
+  - 影响面：文件快照回滚/版本保护界面中「保存当前版本副本」调用的 `FileRollbackManager.saveCurrentVersionAsCopy(runId, relativePath)`，作用是在不覆盖原文件的前提下把当前文件备份到同目录。
+  - 根因①（父目录含点、文件名无扩展名）：旧代码直接 `val dot = canonical.lastIndexOf('.')`（`canonical` 为含全部父目录的工作区相对路径），未判断点号是否位于最后一个路径分隔符之后。对 `v1.2/README` 或 `src.v2/lib/pkg/notes`，点号落在目录名 `v1.2` 内（索引 2 > 0），`base` 被切成 `v1`、`ext` 变成 `.2/README`，副本候选路径变成 `v1.current-copy.2/README`；随后 `writeBytes` 内的 `ensureDirectory(...).mkdirs()` 会在工作区新建本不该存在的兄弟目录 `v1.current-copy.2/`，把副本写进错误的新目录（原目录里找不到副本，工作区多出垃圾目录）。RED M1 实测返回 `v1.current-copy.2/README` 而非期望的 `v1.2/README.current-copy`。
+  - 根因②（子目录点文件丢失原名）：点文件 `.env` 的首字符就是点；放在根目录时索引为 0 走 `dot > 0` false 得到 `.env.current-copy`，但放在子目录 `dir/.env` 时点号索引为 4 > 0 被误判为扩展名分隔，`base` 只剩 `dir/`、`ext` 为整个 `.env`，副本名变成 `dir/.current-copy.env`，原文件名 `.env` 完全丢失（RED M2 实测 `dir/.env` 与 `dir/.gitignore` 均生成 `.current-copy.<name>`）。
+  - 修复（只改 `saveCurrentVersionAsCopy` 中 `base`/`ext` 切分的 4 行为 6 行，不改其他函数与常量）：先算文件名起点 `val nameStart = canonical.lastIndexOf('/') + 1`，引入 `val hasExt = dot > nameStart`（点号确实在文件名内部且不是文件名第一个字符才视为扩展名分隔）。修复后 `v1.2/README` → `v1.2/README.current-copy`、`dir/.env` → `dir/.env.current-copy`；普通 `agent-new.txt` → `agent-new.current-copy.txt`、冲突 `-2` 递增、`archive.tar.gz` → `archive.tar.current-copy.gz` 的既有 `lastIndexOf` 扩展名行为逐字保留；`rollbackCopyCandidate` 及其 `a.tar.gz → a.rollback-copy.tar.gz` 既有锁定测试契约完全未触碰。
+- **正式 TDD（纯测试仪器 RED，RED 前生产代码 `git diff --quiet` 0 改动、按实证根因用 3 测试结构：2 目标失败 + 1 正对照，不凑第 3 个假红）**：
+  - 新仪器测试 `RollbackCurrentCopyNameRedInstrumentedTest` 3 项（内存 Room `AppDatabase` + 独立缓存工作区 + 真实 `SnapshottingTool` 日志写入，隔离包 `.validation` 内运行）：M1（`v1.2/README` 与多层 `src.v2/lib/pkg/notes` 副本应在原目录内且不产生 `v1.current-copy.2`/`src.current-copy.v2` 新目录）与 M2（`dir/.env`、`dir/.gitignore` 副本应保留完整点文件名）在旧代码上均以纯 `org.junit.ComparisonFailure` 失败；M3（根目录无点文件 `plain`、根目录点文件 `.env`、普通 `notes/a.txt` 与第二次冲突 `-2` 后缀、`archive.tar.gz` 多扩展名既有行为）正对照通过。共运行 **3 项、失败 2 项（精确 M1/M2）、通过 1 项正对照**、0 崩溃 0 超时，`assertionOnly = true`。
+  - 锁定测试文件 SHA-256 = `aeec5c1e9b300be3344508e9dfe4bfbadd853f0453b778e70666959b2618e48e`，3 个测试方法块 SHA-256 在 RED 与 GREEN 提交间逐字节一致。
+- **GREEN 与回归实测**：锁定新类 **3/3 × 3 个独立进程**（每次前 `pm clear` 断言 `Success`）全部通过，测试 SHA 不变。既有设备回归（含 `V83RollbackContextAuditInstrumentedTest` 的 `bug40` 当前版本副本用例、`FileRollbackInstrumentedTest`、`V84RollbackAndLeafInstrumentedTest`、`V87FileRollbackOrderRedTest`）：`com.example.dalyoko.harness.V83RollbackContextAuditInstrumentedTest` 14/14、`com.example.dalyoko.harness.FileRollbackInstrumentedTest` 2/2、`com.example.dalyoko.harness.V84RollbackAndLeafInstrumentedTest` 5/5、`com.example.dalyoko.harness.V87FileRollbackOrderRedTest` 2/2，共 **23/23** 项全部通过。分支全量 JVM **503 项（0 失败、0 错误、2 跳过，108 套件，全量前清空旧 XML）**、`lintDebug` 0 Error、隔离构建全部通过。Room v11 / Gradle / schemas 对冻结 `main` 零 diff，零新增依赖。
+- **诚实披露**：本轮 precheck、正式 RED 与 GREEN 全流程零披露事故（`disclosures = []`）。
+
+<!-- CONT-DEBUG-DOCS:C36 -->
