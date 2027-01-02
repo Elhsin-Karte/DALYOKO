@@ -175,7 +175,13 @@ class V861ThreeLayerAndPrivacyInstrumentedTest {
             val allSerialized = exported.toString()
             assertFalse(allSerialized.contains("sk-canary"))
             assertFalse(allSerialized.contains("provider_profiles"))
-            for (k in exported.keys) assertFalse(k.lowercase().contains("key") || k.lowercase().contains("token"))
+            for ((k, v) in exported) {
+                when (k) {
+                    "context_window_tokens", "max_output_tokens_budget" ->
+                        assertTrue(v.startsWith("int:") && v.removePrefix("int:").toIntOrNull() != null)
+                    else -> assertFalse(k.lowercase().contains("key") || k.lowercase().contains("token"))
+                }
+            }
 
             scenario = ActivityScenario.launch(MainActivity::class.java)
             Thread.sleep(600)

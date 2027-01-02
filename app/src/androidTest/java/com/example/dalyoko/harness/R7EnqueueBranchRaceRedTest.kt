@@ -125,9 +125,13 @@ class R7EnqueueBranchRaceRedTest {
             val leafAfterAComplete = db.conversationDao().get(cid)?.currentLeafId
             assertTrue("前置条件：A 完成后 currentLeafId 必须已从用户消息推进到结果节点", leafAfterAComplete != null && leafAfterAComplete != userLeaf)
 
+            // Observe the committed row before triggerDrain can advance it to ADMITTED.
+            val committed = kotlinx.coroutines.CompletableDeferred<Pair<String, String?>>()
+            c.sendSnapshotManager.afterCreateQueuedSnapshotCommitHookForTest = {
+                committed.complete(checkNotNull(readSnap(db, cid, "B问题")))
+            }
             releaseBHook.complete(Unit)
-            withTimeout(8_000) { while (readSnap(db, cid, "B问题") == null) delay(25) }
-            val bAtInsert = readSnap(db, cid, "B问题")!!
+            val bAtInsert = withTimeout(8_000) { committed.await() }
             assertEquals(
                 "运行中任务自身完成推进 currentLeafId 不得把排队项误判为“分支位置已变化”而暂停（否则阻塞整个队列链）",
                 SendSnapshotStatuses.QUEUED,
@@ -152,6 +156,7 @@ class R7EnqueueBranchRaceRedTest {
             Unit
         } finally {
             afterEnqueueCopyBeforeRecheckHookForTest = null
+            c.sendSnapshotManager.afterCreateQueuedSnapshotCommitHookForTest = null
             gateA.complete(Unit)
             releaseBHook.complete(Unit)
             runCatching { vm?.viewModelScope?.cancel() }

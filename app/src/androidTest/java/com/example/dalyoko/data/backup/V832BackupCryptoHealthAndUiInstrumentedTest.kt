@@ -3,6 +3,7 @@ package com.example.dalyoko.data.backup
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -165,7 +166,10 @@ class V832BackupCryptoHealthAndUiInstrumentedTest {
             composeRule.onNodeWithText("保存后将自动检查文件是否完整", substring = true).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("选择备份文件并先检查完整性", substring = true).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("查看详细信息").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("备份健康状态", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("备份健康状态").performScrollTo().assertIsDisplayed()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithText("上次成功备份：", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithText("上次成功备份：", substring = true).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("未纳入备份的工作区文件", substring = true).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("密码加密备份", substring = true).performScrollTo().assertIsDisplayed()

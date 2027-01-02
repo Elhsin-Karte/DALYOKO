@@ -1,9 +1,9 @@
 package com.example.dalyoko.ui.markdown
 
 import android.annotation.SuppressLint
+import android.view.View
 import android.content.Context
 import android.graphics.Color as AndroidColor
-import android.view.View
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -50,7 +50,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.roundToInt
 
 private const val KATEX_BASE_URL = "https://katex.local/"
-private const val RENDER_TIMEOUT_MS = 3_000L
+private const val RENDER_TIMEOUT_MS = 6_000L
 private const val FONT_POLL_INTERVAL_MS = 50L
 private const val MAX_FONT_POLLS = 60
 private val KATEX_FONT_PATH_REGEX = Regex("/fonts/[A-Za-z0-9._-]+\\.(woff2|woff|ttf)")
@@ -155,11 +155,10 @@ internal fun LatexFormula(
     onSize: (MathContentSize) -> Unit = {},
 ) {
     val density = LocalDensity.current
-    val maximumHeight = 360
     var rendered by remember(latex, displayMode, engine) { mutableStateOf(false) }
     var failed by remember(latex, displayMode, engine) { mutableStateOf(false) }
-    var contentHeight by remember(latex, displayMode, engine, maximumHeight) {
-        mutableIntStateOf(if (displayMode) maximumHeight else 28)
+    var contentHeight by remember(latex, displayMode, engine) {
+        mutableIntStateOf(if (displayMode) 40 else 28)
     }
     var contentWidth by remember(latex, displayMode, engine) { mutableIntStateOf(1) }
     val fontSizeDp = with(density) { fontSize.toDp().value }
@@ -183,7 +182,7 @@ internal fun LatexFormula(
 
     if (displayMode) {
         BoxWithConstraints(modifier = modifier) {
-            val viewportWidth = maxWidth
+            val viewportWidth = if (constraints.hasBoundedWidth) maxWidth else 0.dp
             Box(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 MathWebView(
                     engine = engine,
@@ -199,7 +198,7 @@ internal fun LatexFormula(
                     },
                     onFailure = { failed = true },
                     modifier = Modifier.width(contentWidth.dp.coerceAtLeast(viewportWidth))
-                        .height(contentHeight.dp.coerceIn(40.dp, 360.dp))
+                        .height(contentHeight.dp.coerceAtLeast(40.dp))
                         .then(accessibleModifier),
                 )
             }
@@ -327,12 +326,12 @@ private fun measureWhenFontsReady(
 @SuppressLint("SetJavaScriptEnabled")
 private fun createLocalMathWebView(context: Context): LocalMathWebView {
     val webView = LocalMathWebView(context)
-    webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
     webView.setBackgroundColor(AndroidColor.TRANSPARENT)
     webView.isVerticalScrollBarEnabled = false
     webView.isHorizontalScrollBarEnabled = false
     webView.overScrollMode = View.OVER_SCROLL_NEVER
     webView.settings.apply {
+        textZoom = 100
         javaScriptEnabled = true
         allowFileAccess = false
         allowContentAccess = false

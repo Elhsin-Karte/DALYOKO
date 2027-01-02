@@ -221,10 +221,16 @@ private fun startsBlock(lines: List<String>, index: Int): Boolean {
 }
 
 private fun isSingleLineMathBlock(line: String): Boolean {
-    if (line.length < 4 || !line.startsWith("$$") || !line.endsWith("$$")) return false
-    var candidate = line.indexOf("$$", 2)
+    if (line.length < 4) return false
+    val close = when {
+        line.startsWith("$$") -> "$$"
+        line.startsWith("\\[") -> "\\]"
+        else -> return false
+    }
+    if (!line.endsWith(close)) return false
+    var candidate = line.indexOf(close, 2)
     while (candidate >= 0 && isEscapedAt(line, candidate)) {
-        candidate = line.indexOf("$$", candidate + 1)
+        candidate = line.indexOf(close, candidate + 1)
     }
     return candidate == line.length - 2
 }
@@ -414,16 +420,29 @@ private fun splitTableRow(line: String): List<String> {
     }
 
     val cells = mutableListOf<String>()
-    var cellStart = start
+    val cell = StringBuilder()
+    val missing = mutableSetOf<String>()
     var index = start
     while (index < end) {
-        if (line[index] == '|' && !isEscapedAt(line, index)) {
-            cells += line.substring(cellStart, index).trim().replace("\\|", "|")
-            cellStart = index + 1
+        val next = MarkdownInlineParser.mathEnd(line, index, missing)
+        if (next > index && next <= end) {
+            // Preserve TeX escapes, including \|, inside the complete formula.
+            cell.append(line, index, next)
+            index = next
+            continue
+        }
+        if (line[index] != '|') {
+            cell.append(line[index])
+        } else if (isEscapedAt(line, index)) {
+            cell.setLength(cell.length - 1)
+            cell.append('|')
+        } else {
+            cells += cell.toString().trim()
+            cell.setLength(0)
         }
         index++
     }
-    cells += line.substring(cellStart, end).trim().replace("\\|", "|")
+    cells += cell.toString().trim()
     return cells
 }
 
@@ -503,23 +522,14 @@ private object MarkdownInlineParser {
             }
 
             val mathDelimiter = mathDelimiterAt(text, index)
-            if (mathDelimiter != null && mathDelimiter !in missingMathClosers) {
-                val contentStart = index + mathDelimiter.length
-                val closingDelimiter = when (mathDelimiter) {
-                    "\\(" -> "\\)"
-                    "\\[" -> "\\]"
-                    else -> mathDelimiter
-                }
-                val closing = if (mathDelimiter == "$") findSingleDollarClosing(text, contentStart) else findUnescaped(text, closingDelimiter, contentStart)
-                if (closing >= 0) {
+            if (mathDelimiter != null) {
+                val next = mathEnd(text, index, missingMathClosers)
+                if (next > index) {
                     flushPlain()
-                    tokens += MathToken(text.substring(contentStart, closing))
-                    index = closing + mathDelimiter.length
+                    tokens += MathToken(text.substring(index + mathDelimiter.length, next - mathDelimiter.length))
+                    index = next
                     continue
                 }
-                if (mathDelimiter != "$") missingMathClosers += mathDelimiter
-            }
-            if (mathDelimiter != null) {
                 plain.append(mathDelimiter)
                 index += mathDelimiter.length
                 continue
@@ -735,6 +745,20 @@ private object MarkdownInlineParser {
             index = end
         }
         return pairs
+    }
+
+    fun mathEnd(text: String, index: Int, missing: MutableSet<String>): Int {
+        val delimiter = mathDelimiterAt(text, index) ?: return -1
+        if (delimiter in missing || isEscapedAt(text, index)) return -1
+        val start = index + delimiter.length
+        val close = when (delimiter) {
+            "\\(" -> "\\)"
+            "\\[" -> "\\]"
+            else -> delimiter
+        }
+        val pos = if (delimiter == "$") findSingleDollarClosing(text, start) else findUnescaped(text, close, start)
+        if (pos < 0 && delimiter != "$") missing += delimiter
+        return if (pos < 0) -1 else pos + close.length
     }
 
     private fun mathDelimiterAt(text: String, index: Int): String? = when {

@@ -1312,10 +1312,12 @@ class ChatViewModel(
                 }
 
                 // Capture immutable environment ONCE, copy attachments to queue staging like normal enqueue, then re-verify env.
-                val capturedProfile = activeProfile.value
+                // A freshly restored ViewModel may still expose the initial StateFlow defaults.
+                val settings = container.settingsStore
+                val capturedProfile = settings.activeProfile.first()
                 val profileId = capturedProfile.id
                 val baseUrl0 = capturedProfile.baseUrl
-                val mode0 = permissionMode.value
+                val mode0 = settings.permissionMode.first()
                 val th0 = thinking.value
                 val cred0 = container.apiKeyStore.credentialVersion(profileId)
                 val policyRev0 = container.settingsStore.policySnapshot().revision
@@ -1326,10 +1328,10 @@ class ChatViewModel(
                 val copied = withContext(Dispatchers.IO) { copyForQueue(dirId, filesForRetry) }
                 afterRetryCopyHookForTest?.invoke()
                 fun normBase(u: String): String = runCatching { com.example.dalyoko.data.ProviderBaseUrlValidator.normalize(u) }.getOrElse { u }
-                val profileAfter = activeProfile.value
+                val profileAfter = settings.activeProfile.first()
                 val envChanged = profileAfter.id != profileId ||
                     normBase(profileAfter.baseUrl) != normBase(baseUrl0) ||
-                    permissionMode.value != mode0 ||
+                    settings.permissionMode.first() != mode0 ||
                     container.apiKeyStore.credentialVersion(profileId) != cred0 ||
                     container.settingsStore.policySnapshot().revision != policyRev0
                 if (envChanged) {

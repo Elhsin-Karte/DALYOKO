@@ -906,11 +906,19 @@ class V84SendSafetyAndBudgetInstrumentedTest {
             bigFile = bf
             vmA.draft.value = "排队消息捕获点击时服务商"
             vmA.staged.value = listOf(batt)
-            vmA.enqueueDraft()
-            // Immediately switch provider & default model after enqueue click.
+            // Force the provider switch before the environment recheck, even on fast devices.
             val profB = ProviderProfile(profileBId, ProviderType.OPENAI_COMPAT, "切换目标B", "https://b-a04.example.com/v1/", "model-from-B")
-            c.saveProfile(profB)
-            c.selectProfile(profileBId)
+            val switched = kotlinx.coroutines.CompletableDeferred<Unit>()
+            com.example.dalyoko.ui.chat.afterEnqueueCopyBeforeRecheckHookForTest = { switched.await() }
+            try {
+                vmA.enqueueDraft()
+                c.saveProfile(profB)
+                c.selectProfile(profileBId)
+                withTimeout(5_000) { vmA.activeProfile.first { it.id == profileBId } }
+            } finally {
+                switched.complete(Unit)
+                com.example.dalyoko.ui.chat.afterEnqueueCopyBeforeRecheckHookForTest = null
+            }
 
             val queuedSnapRow = withTimeout(10_000) {
                 db.sendSnapshotDao().observeQueuedSnapshots(cid).first { list -> list.isNotEmpty() }.first()

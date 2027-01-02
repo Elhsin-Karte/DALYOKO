@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -408,11 +407,13 @@ private fun MarkdownInlineText(
                 val measured = mathSizes[id]
                 val width = measured?.let { with(density) { it.widthDp.dp.toSp() } }
                     ?: (math.latex.length * fontSize.value * 0.58f).coerceIn(24f, 280f).sp
-                val height = measured?.let { with(density) { it.heightDp.dp.toSp() } }
-                    ?: (fontSize.value * 2.6f).sp
                 val verticalOffset = measured?.let { size ->
                     size.heightDp / 2f - size.baselineDp - textCenterDp
                 } ?: 0f
+                // Reserve the baseline shift in the line box, including space below fractions.
+                val extra = kotlin.math.abs(verticalOffset)
+                val height = measured?.let { with(density) { (it.heightDp + 2 * extra).dp.toSp() } }
+                    ?: (fontSize.value * 2.6f).sp
                 id to InlineTextContent(
                     Placeholder(
                         width = width,
@@ -424,7 +425,10 @@ private fun MarkdownInlineText(
                         LatexFormula(
                             latex = math.latex,
                             displayMode = false,
-                            modifier = Modifier.fillMaxSize().offset(y = verticalOffset.dp),
+                            modifier = Modifier.fillMaxSize().padding(
+                                top = (extra + verticalOffset).dp,
+                                bottom = (extra - verticalOffset).dp,
+                            ),
                             color = color,
                             fontSize = fontSize,
                             engine = mathEngines[id],

@@ -92,6 +92,29 @@ class LatexAlignmentTest {
         composeRule.onNodeWithText(formula).assertIsDisplayed()
     }
 
+    @Test
+    fun displayFractionMeasuresNaturalWidthAndTallMatrixIsNotClipped() {
+        val short = "\\frac{a}{b}"
+        val tall = "\\begin{matrix}" + List(20) { "x" }.joinToString("\\\\") + "\\end{matrix}"
+        val showTall = mutableStateOf(false)
+        val sizes = java.util.concurrent.ConcurrentHashMap<String, MathContentSize>()
+        composeRule.setContent {
+            val formula = if (showTall.value) tall else short
+            LatexFormula(formula, displayMode = true, onSize = { sizes[formula] = it })
+        }
+        composeRule.waitUntil(8_000) { sizes.containsKey(short) }
+        assertTrue(sizes.getValue(short).widthDp in 5..100)
+        composeRule.runOnUiThread { showTall.value = true }
+        composeRule.waitUntil(8_000) { sizes.containsKey(tall) }
+        composeRule.waitForIdle()
+        val expected = sizes.getValue(tall).heightDp
+        assertTrue(expected > 360)
+        val bounds = composeRule.onNodeWithContentDescription("数学公式：$tall", useUnmergedTree = true)
+            .fetchSemanticsNode().size
+        val density = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+        assertEquals(expected.toFloat(), bounds.height / density, 1f)
+    }
+
     private fun awaitDescription(description: String) {
         composeRule.waitUntil(8_000) {
             composeRule.onAllNodesWithContentDescription(description, useUnmergedTree = true)

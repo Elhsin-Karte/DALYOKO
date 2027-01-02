@@ -342,6 +342,12 @@ fun DocumentStudioScreen(
             try {
                 block()
                 dirtyState = completeStudioIo(dirtyState, kind, opRev, opGen, true)
+                if (kind == StudioIoKind.EXPORT_DOCUMENT && isPdfMode &&
+                    dirtyState.generation == opGen && dirtyState.revision == opRev
+                ) {
+                    pdfInitialPages = pdfPages
+                    nonPageDirty = false
+                }
             } catch (c: CancellationException) {
                 dirtyState = completeStudioIo(dirtyState, kind, opRev, opGen, false)
                 throw c

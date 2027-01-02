@@ -6,6 +6,21 @@ import org.junit.Test
 
 class MarkdownParserTest {
     @Test
+    fun mathInTablesKeepsPipesEscapesAndFollowingCells() {
+        val table = parseMarkdown("| A | B |\n|---|---|\n| \$P(A|B)\$ | tail |\n| \\(\\|x\\|\\) | ok |").single() as MarkdownTable
+        assertEquals(MarkdownInlineMath("P(A|B)"), table.rows[0][0].single())
+        assertEquals(MarkdownPlainText("tail"), table.rows[0][1].single())
+        assertEquals(MarkdownInlineMath("\\|x\\|"), table.rows[1][0].single())
+        assertEquals(MarkdownPlainText("ok"), table.rows[1][1].single())
+    }
+
+    @Test
+    fun bracketDisplayMathUsesBlockOnlyWhenItSpansTheWholeLine() {
+        assertEquals(MarkdownMathBlock("x^2"), parseMarkdown("\\[x^2\\]").single())
+        assertTrue(parseMarkdown("\\[a\\] and \\[b\\]").single() is MarkdownParagraph)
+    }
+
+    @Test
     fun parsesHeadingsParagraphsListsAndQuotes() {
         val source = "# 标题\n\n第一段\n第二行\n\n- 甲\n- 乙\n\n1. 一\n2) 二\n\n> 引用\n> 下一行"
 
