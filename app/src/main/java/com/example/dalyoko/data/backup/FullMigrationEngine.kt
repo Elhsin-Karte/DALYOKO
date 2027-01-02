@@ -1368,6 +1368,12 @@ object FullMigrationEngine {
                 return true
             }
         }
+        if (!bkExists && !hadEmptyWs) {
+            // Original non-empty workspace has no surviving backup directory: never delete files matching
+            // bundle hashes or remove defaultWs, because there is no backup source to restore from.
+            markerFile.delete()
+            return true
+        }
         val okRb = restoreOldDefaultWorkspaceAfterRollback(defaultWs, backupWs, hadEmptyWs, wsShas)
         if (okRb) markerFile.delete()
         return okRb

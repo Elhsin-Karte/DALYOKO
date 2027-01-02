@@ -177,9 +177,12 @@ object PriceCalculator {
     }
 
     fun cnyMicros(rule: PriceRule, usage: ParsedUsage): Long {
-        val original = BigDecimal.valueOf(originalMicros(rule, usage))
+        val sumOriginal = componentMicros(usage.cacheHitTokens, rule.cacheHitMicrosPerMillion) +
+            componentMicros(usage.cacheMissTokens, rule.cacheMissMicrosPerMillion) +
+            componentMicros(usage.cacheWriteTokens, rule.cacheWriteMicrosPerMillion) +
+            componentMicros(usage.outputTokens, rule.outputMicrosPerMillion)
         val rate = runCatching { BigDecimal(rule.fxRateToCny) }.getOrDefault(BigDecimal.ONE)
-        return original.multiply(rate).setScale(0, RoundingMode.HALF_UP).longValueExact()
+        return sumOriginal.multiply(rate).setScale(0, RoundingMode.HALF_UP).longValueExact()
     }
 
     fun outputCnyMicrosPerToken(rule: PriceRule): BigDecimal {

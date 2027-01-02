@@ -1912,6 +1912,12 @@ class TrialManager(
         // Capture snapshot dir once so write and verification touch the exact same directory.
         val snapDir = branchSnapshotDir(tid).canonicalFile
 
+        val curSnapHash = readSnapshotFileInDir(snapDir, entity.relativePath)?.let { sha256Hex(it) }
+        if (curSnapHash != preHash && (entity.postHash == null || curSnapHash != entity.postHash)) {
+            // Current branch snapshot diverged from both pre-image and adopted post-image (concurrent external edit).
+            return@runCatching false
+        }
+
         if (preHash == null) {
             // File absent on target before adopt: remove adopted snapshot first, verify absent, then clear change row.
             val snapFile = File(snapDir, entity.relativePath).canonicalFile
