@@ -425,7 +425,9 @@ private fun splitTableRow(line: String): List<String> {
     var index = start
     while (index < end) {
         val next = MarkdownInlineParser.mathEnd(line, index, missing)
-        if (next > index && next <= end) {
+        val currencyLike = line.getOrNull(index) == '$' && line.getOrNull(index + 1) != '$' &&
+            line.getOrNull(index + 1)?.isDigit() == true && line.getOrNull(next - 2)?.isDigit() == true
+        if (next > index && next <= end && !currencyLike) {
             // Preserve TeX escapes, including \|, inside the complete formula.
             cell.append(line, index, next)
             index = next

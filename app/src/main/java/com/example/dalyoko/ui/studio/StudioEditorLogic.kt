@@ -223,10 +223,18 @@ private fun decodeStrict(bytes: ByteArray, offset: Int, charset: Charset): Strin
 }
 
 private fun isPlainTextContent(text: String): Boolean {
-    for (c in text) {
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
         if (c == '\u0000') return false
         if (c.code < 32 && c != '\t' && c != '\n' && c != '\r') return false
-        if (Character.isSurrogate(c)) return false
+        if (Character.isHighSurrogate(c)) {
+            if (i + 1 >= text.length || !Character.isLowSurrogate(text[i + 1])) return false
+            i++
+        } else if (Character.isLowSurrogate(c)) {
+            return false
+        }
+        i++
     }
     return true
 }
@@ -272,7 +280,14 @@ fun classifyStudioImport(bytes: ByteArray, fileName: String): StudioFileClassifi
     val isWebp = bytes.size >= 12 && startsWith(bytes, 0x52, 0x49, 0x46, 0x46) &&
         bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() && bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
     val isBmp = bytes.size >= 26 && startsWith(bytes, 0x42, 0x4D)
-    if (isPng || isJpeg || isGif || isWebp || isBmp) {
+    val decoded: String? = when {
+        startsWith(bytes, 0xEF, 0xBB, 0xBF) -> decodeStrict(bytes, 3, Charsets.UTF_8)
+        startsWith(bytes, 0xFF, 0xFE) -> decodeStrict(bytes, 2, Charset.forName("UTF-16LE"))
+        startsWith(bytes, 0xFE, 0xFF) -> decodeStrict(bytes, 2, Charset.forName("UTF-16BE"))
+        else -> decodeStrict(bytes, 0, Charsets.UTF_8)
+    }
+    val isPlainText = decoded != null && isPlainTextContent(decoded)
+    if ((isPng || isJpeg || isGif || isWebp || isBmp) && !isPlainText) {
         return StudioFileClassification(StudioFileKind.IMAGE, message = "图片文件不能在 Markdown 文档编辑器中直接作为文本文档打开")
     }
 
@@ -283,13 +298,7 @@ fun classifyStudioImport(bytes: ByteArray, fileName: String): StudioFileClassifi
         )
     }
 
-    val decoded: String? = when {
-        startsWith(bytes, 0xEF, 0xBB, 0xBF) -> decodeStrict(bytes, 3, Charsets.UTF_8)
-        startsWith(bytes, 0xFF, 0xFE) -> decodeStrict(bytes, 2, Charset.forName("UTF-16LE"))
-        startsWith(bytes, 0xFE, 0xFF) -> decodeStrict(bytes, 2, Charset.forName("UTF-16BE"))
-        else -> decodeStrict(bytes, 0, Charsets.UTF_8)
-    }
-    if (decoded != null && isPlainTextContent(decoded)) {
+    if (decoded != null && isPlainText) {
         return StudioFileClassification(StudioFileKind.TEXT, text = decoded)
     }
     return StudioFileClassification(
