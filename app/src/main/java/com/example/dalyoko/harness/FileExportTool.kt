@@ -59,8 +59,8 @@ class FileExportTool(
         if (rawPath.endsWith(".doc", ignoreCase = true)) {
             throw IllegalArgumentException("不支持旧版 .doc 伪扩展名：请把 path 改为 .docx 并使用 format=docx 导出真实 Word 文档")
         }
-        val ext = ".$format"
-        val outRel = if (rawPath.endsWith(ext, ignoreCase = true)) rawPath else rawPath + ext
+        val outRel = normalizedOutputPath(format, rawPath)
+            ?: throw IllegalArgumentException("files_export 无法规范化输出路径")
 
         val ws = workspaceProvider()
         val markdownArg = args.string("markdown")
@@ -97,6 +97,16 @@ class FileExportTool(
 
     companion object {
         const val TOOL_NAME = "files_export"
+
+        fun normalizedOutputPath(format: String, rawPath: String): String? {
+            val f = format.trim().lowercase(Locale.US)
+            if (f != "pdf" && f != "docx") return null
+            val trimmed = rawPath.trim()
+            if (trimmed.isEmpty() || trimmed.endsWith(".doc", ignoreCase = true)) return null
+            val ext = ".$f"
+            return if (trimmed.endsWith(ext, ignoreCase = true)) trimmed else trimmed + ext
+        }
+
         private const val MAX_SOURCE_BYTES = 512L * 1024L
         private const val MAX_OUTPUT_BYTES = 16 * 1024 * 1024
     }

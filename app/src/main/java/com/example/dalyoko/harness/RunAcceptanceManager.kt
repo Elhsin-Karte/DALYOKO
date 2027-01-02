@@ -78,6 +78,7 @@ data class ExpectedArtifactSpec(
             path.endsWith(".md", true) || path.endsWith(".markdown", true) -> TrialResultFormats.MD
             path.endsWith(".csv", true) -> TrialResultFormats.CSV
             path.endsWith(".pdf", true) -> TrialResultFormats.PDF
+            path.endsWith(".docx", true) -> "DOCX"
             path.endsWith(".json", true) -> "JSON"
             else -> TrialResultFormats.TXT
         }
@@ -123,7 +124,7 @@ class RunAcceptanceManager(
 
     companion object {
         val RETRY_TOOL_WHITELIST: Set<String> = setOf(
-            "files_list", "files_read", "files_glob", "files_grep", "files_read_range", "files_write", "files_edit",
+            "files_list", "files_read", "files_glob", "files_grep", "files_read_range", "files_write", "files_edit", FileExportTool.TOOL_NAME,
         )
     }
 
@@ -524,15 +525,23 @@ class RunAcceptanceManager(
                 }
             } else {
                 var failReason: String? = null
+                val isDocx = item.format.equals("DOCX", ignoreCase = true)
                 val bytes = runCatching { file.readBytes() }.getOrNull()
                 if (bytes == null || bytes.size > 4 * 1024 * 1024) {
                     failReason = "内容读取失败或超过内容核验上限"
                 } else {
-                    val text = String(bytes, Charsets.UTF_8)
-                    val missing = cond.requiredSubstrings.filter { !text.contains(it) }
-                    when {
-                        missing.isNotEmpty() -> failReason = "内容条件未达标：缺少关键词 ${missing.joinToString("、") { it.take(40) }}"
-                        text.length < cond.minChars -> failReason = "内容条件未达标：正文长度 ${text.length} 少于要求的最少字符 ${cond.minChars}"
+                    val text = if (isDocx) {
+                        runCatching { com.example.dalyoko.data.document.DocxCodec.readToMarkdown(java.io.ByteArrayInputStream(bytes)) }.getOrElse {
+                            failReason = "DOCX 正文解析失败：${it.message?.take(60)}"
+                            null
+                        }
+                    } else String(bytes, Charsets.UTF_8)
+                    if (text != null) {
+                        val missing = cond.requiredSubstrings.filter { !text.contains(it) }
+                        when {
+                            missing.isNotEmpty() -> failReason = "内容条件未达标：缺少关键词 ${missing.joinToString("、") { it.take(40) }}"
+                            text.length < cond.minChars -> failReason = "内容条件未达标：正文长度 ${text.length} 少于要求的最少字符 ${cond.minChars}"
+                        }
                     }
                 }
                 if (failReason != null) {

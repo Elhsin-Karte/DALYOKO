@@ -309,7 +309,9 @@ object PdfExporter {
                         if (y + hNeed + minSlice > bodyBottom && current.isNotEmpty()) {
                             flushPage()
                         }
-                        placeBand(header, 0f, hContent, header.spaceBefore, header.spaceAfter)
+                        if (y + hNeed + minSlice <= bodyBottom) {
+                            placeBand(header, 0f, hContent, header.spaceBefore, header.spaceAfter)
+                        }
                         headerOnPage = true
                     }
                     val avail = bodyBottom - (y + sb)

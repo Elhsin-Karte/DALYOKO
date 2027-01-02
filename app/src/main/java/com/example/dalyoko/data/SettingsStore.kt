@@ -52,6 +52,7 @@ class SettingsStore(private val context: Context) {
     private val demoConversationIdsKey = stringSetPreferencesKey("demo_conversation_ids")
     private val permissionModeKey = stringPreferencesKey("permission_mode")
     private val permissionModeRevisionKey = longPreferencesKey("permission_mode_revision")
+    private val toolApprovalProfileKey = stringPreferencesKey("tool_approval_profile")
     private val providerProfilesKey = stringPreferencesKey("provider_profiles_json")
     private val activeProviderIdKey = stringPreferencesKey("active_provider_id")
     private val contextWindowTokensKey = intPreferencesKey("context_window_tokens")
@@ -307,20 +308,39 @@ class SettingsStore(private val context: Context) {
         val disabledTools: Set<String>,
         val subagentEnabled: Boolean,
         val activeWorkspaceId: String,
+        val approvalProfile: String = com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE,
     )
 
     private fun readPolicySnapshot(prefs: androidx.datastore.preferences.core.Preferences): PolicySnapshot {
         val migrated = prefs[policyMigratedKey] ?: false
+        val rawProfile = prefs[toolApprovalProfileKey] ?: com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE
         return PolicySnapshot(
             mode = if (migrated) AgentPermissionMode.fromStorage(prefs[permissionModeKey]) else AgentPermissionMode.CHAT,
             revision = prefs[permissionModeRevisionKey] ?: 0L,
             disabledTools = resolveDisabledTools(prefs[disabledToolsKey], prefs[terminalEnabledKey] ?: false),
             subagentEnabled = prefs[subagentEnabledKey] ?: false,
             activeWorkspaceId = prefs[activeWorkspaceIdKey] ?: "default",
+            approvalProfile = if (rawProfile in com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_KEYS) {
+                rawProfile
+            } else com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE,
         )
     }
 
+    suspend fun setToolApprovalProfile(profileKey: String) {
+        require(profileKey in com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_KEYS) {
+            "非法审核档位：$profileKey"
+        }
+        context.dataStore.edit { prefs ->
+            if ((prefs[toolApprovalProfileKey] ?: com.example.dalyoko.harness.ExecutionPolicy.APPROVAL_PROFILE_FOLLOW_MODE) != profileKey) {
+                prefs[toolApprovalProfileKey] = profileKey
+                prefs[permissionModeRevisionKey] = (prefs[permissionModeRevisionKey] ?: 0L) + 1
+            }
+        }
+    }
+
     val policyState: Flow<PolicySnapshot> = context.dataStore.data.map { readPolicySnapshot(it) }
+
+    val toolApprovalProfile: Flow<String> = policyState.map { it.approvalProfile }
 
     suspend fun policySnapshot(): PolicySnapshot = readPolicySnapshot(context.dataStore.data.first())
 

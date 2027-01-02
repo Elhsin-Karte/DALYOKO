@@ -14,6 +14,7 @@ data class ExecutionPolicy(
     val revision: Long = 0L,
     val offlineDemo: Boolean = false,
     val permissionCeiling: AgentPermissionMode? = null,
+    val approvalProfileStorageKey: String = APPROVAL_PROFILE_FOLLOW_MODE,
 ) {
     val effectiveMode: AgentPermissionMode = capMode(resolveEffectiveMode(requestedMode, taskMode), permissionCeiling)
 
@@ -37,10 +38,24 @@ data class ExecutionPolicy(
     fun visibleToolNames(candidates: List<ToolSpec>): Set<String> =
         candidates.filter { isToolExposed(it.name, it.risk) }.map { it.name }.toSet()
 
-    fun autoApproves(spec: ToolSpec): Boolean {
+    fun autoApproves(spec: ToolSpec): Boolean = autoApprovesWithProfile(spec, approvalProfileStorageKey)
+
+    fun autoApprovesWithProfile(spec: ToolSpec, profileKey: String): Boolean {
         if (!isToolExposed(spec.name, spec.risk)) return false
         if (spec.name == ExitPlanModeTool.TOOL_NAME || spec.name == AskUserQuestionTool.TOOL_NAME) return false
         if (spec.name == SubagentTaskTool.TOOL_NAME) return subagentAutoApproves()
+        return when (profileKey) {
+            APPROVAL_PROFILE_ASK_ALL -> spec.risk == ToolRisk.READ_ONLY
+            APPROVAL_PROFILE_SMART_AUTO ->
+                spec.risk == ToolRisk.READ_ONLY || spec.name in AUTO_EDIT_WRITE_TOOLS
+            APPROVAL_PROFILE_FULL_ACCESS ->
+                spec.risk == ToolRisk.READ_ONLY || spec.risk == ToolRisk.WRITE ||
+                    spec.risk == ToolRisk.NETWORK || spec.risk == ToolRisk.EXECUTE
+            else -> legacyAutoApproves(spec)
+        }
+    }
+
+    private fun legacyAutoApproves(spec: ToolSpec): Boolean {
         if (effectiveMode == AgentPermissionMode.PLAN) return spec.risk == ToolRisk.READ_ONLY
         if (spec.risk == ToolRisk.READ_ONLY) return true
         return effectiveMode == AgentPermissionMode.AUTO_EDIT && spec.name in AUTO_EDIT_WRITE_TOOLS
@@ -62,6 +77,13 @@ data class ExecutionPolicy(
         copy(requestedMode = mode, taskMode = taskModeFlag)
 
     companion object {
+        const val APPROVAL_PROFILE_FOLLOW_MODE = "follow_mode"
+        const val APPROVAL_PROFILE_ASK_ALL = "ask_all"
+        const val APPROVAL_PROFILE_SMART_AUTO = "smart_auto"
+        const val APPROVAL_PROFILE_FULL_ACCESS = "full_access"
+        val APPROVAL_PROFILE_KEYS: Set<String> = setOf(
+            APPROVAL_PROFILE_FOLLOW_MODE, APPROVAL_PROFILE_ASK_ALL, APPROVAL_PROFILE_SMART_AUTO, APPROVAL_PROFILE_FULL_ACCESS,
+        )
         val AUTO_EDIT_WRITE_TOOLS: Set<String> = setOf("files_write", FileEditTool.TOOL_NAME, FileExportTool.TOOL_NAME)
 
         fun resolveEffectiveMode(requested: AgentPermissionMode, taskMode: Boolean): AgentPermissionMode =

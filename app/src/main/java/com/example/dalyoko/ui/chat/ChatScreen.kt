@@ -788,7 +788,7 @@ fun ChatScreen(
             onConfirm = { vm.confirmPendingReview() },
             onDismiss = { vm.cancelPendingReview() },
             onDisableFutureReviews = {
-                scope.launch { container.settingsStore.setAutoApproveSendReview(true) }
+                scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoApproveSendReview(true) } }
                 vm.confirmPendingReview()
             },
         )
@@ -812,7 +812,7 @@ fun ChatScreen(
                 Column {
                     Text("$estimateText\n\n仅在确认后手动发起一次新的模型请求，不会自动追加调用。")
                     TextButton(onClick = {
-                        scope.launch { container.settingsStore.setAutoSkipContinueConfirm(true) }
+                        scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoSkipContinueConfirm(true) } }
                         showContinueConfirm = false
                         vm.continueTruncatedConfirmed()
                     }) { Text("直接继续，以后不再弹此确认") }

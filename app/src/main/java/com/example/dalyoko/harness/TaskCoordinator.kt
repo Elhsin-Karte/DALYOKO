@@ -194,10 +194,21 @@ class TaskCoordinator(
         return withTimeoutOrNull(timeoutMs) { job.join(); true } ?: false
     }
 
+    private fun outputRelativePathForCall(call: ToolCall): String? {
+        val args = ToolArguments.parseObject(call.argumentsJson)
+        val raw = args.string("path")?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        if (call.name == FileExportTool.TOOL_NAME) {
+            val format = (args.string("format") ?: "").trim()
+            return FileExportTool.normalizedOutputPath(format, raw)
+        }
+        return raw
+    }
+
     private fun isWritePathWithinAllowlist(call: ToolCall, ws: WorkspaceFiles, allow: Set<String>): Boolean =
         runCatching {
-            val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
-            val canonical = ws.canonicalRelativePath(raw)
+            val outPath = outputRelativePathForCall(call) ?: return@runCatching false
+            val canonical = ws.canonicalRelativePath(outPath)
             canonical in allow
         }.getOrDefault(false)
 
@@ -377,6 +388,7 @@ class TaskCoordinator(
                     revision = initialSnap.revision,
                     offlineDemo = initialDemo,
                     permissionCeiling = normalized.permissionCeiling,
+                    approvalProfileStorageKey = initialSnap.approvalProfile,
                 ),
             )
             val lastSettingsMode = AtomicReference(initialSnap.mode)
@@ -516,6 +528,7 @@ class TaskCoordinator(
                                     revision = snap.revision,
                                     offlineDemo = old.offlineDemo,
                                     permissionCeiling = old.permissionCeiling,
+                                    approvalProfileStorageKey = snap.approvalProfile,
                                 ),
                             )
                         }
@@ -814,7 +827,29 @@ class TaskCoordinator(
         approvedHashes: ApprovedWriteHashRegistry? = null,
         customWorkspace: WorkspaceFiles? = null,
     ): Boolean {
-        val policy = livePolicy.get()
+        val freshSnap = container.settingsStore.policySnapshot()
+        val policy: ExecutionPolicy
+        synchronized(livePolicy) {
+            val cur = livePolicy.get()
+            if (cur.revision != freshSnap.revision) {
+                val prevSettingsMode = lastSettingsMode.getAndSet(freshSnap.mode)
+                val nextMode = if (freshSnap.mode != prevSettingsMode) {
+                    ExecutionPolicy.resolveEffectiveMode(freshSnap.mode, freshSnap.mode != AgentPermissionMode.CHAT)
+                } else cur.effectiveMode
+                livePolicy.set(
+                    cur.copy(
+                        requestedMode = nextMode,
+                        taskMode = nextMode != AgentPermissionMode.CHAT,
+                        disabledTools = freshSnap.disabledTools,
+                        subagentEnabled = freshSnap.subagentEnabled,
+                        workspaceKey = workspaceKeyOf(freshSnap),
+                        revision = freshSnap.revision,
+                        approvalProfileStorageKey = freshSnap.approvalProfile,
+                    ),
+                )
+            }
+            policy = livePolicy.get()
+        }
         if (!policy.isToolExposed(spec.name, spec.risk)) {
             step(id, run, "APPROVAL", "当前权限策略不允许该工具", spec.name)
             return false
@@ -842,7 +877,7 @@ class TaskCoordinator(
             return true
         }
         val writeWs = customWorkspace ?: if (policy.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
-        val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME || spec.name == FileExportTool.TOOL_NAME) {
+        val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME) {
             runCatching {
                 val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
                 val canonical = writeWs.canonicalRelativePath(raw)
@@ -851,20 +886,33 @@ class TaskCoordinator(
             }.getOrNull()
         } else null
 
-        if (policy.autoApproves(spec) && permissionMode == AgentPermissionMode.AUTO_EDIT) {
+        if (policy.autoApproves(spec)) {
             db.approvalDao().insert(
                 ApprovalEntity(newId(), run, id, message, spec.name, call.argumentsJson, "AUTO_ALLOW", "AUTO_EDIT", now()),
             )
             writePathInfo?.let { (canonical, hash) -> approvedHashes?.record(writeWs, canonical, hash) }
-            step(id, run, "APPROVAL", "自动放行文件写入", spec.name)
+            val allowStepLabel = when {
+                spec.name == FileExportTool.TOOL_NAME -> "自动放行文档导出"
+                spec.risk == ToolRisk.EXECUTE -> "自动放行终端执行"
+                spec.risk == ToolRisk.NETWORK -> "自动放行联网访问"
+                else -> "自动放行文件写入"
+            }
+            step(id, run, "APPROVAL", allowStepLabel, spec.name)
             return true
         }
         val site = if (spec.risk == ToolRisk.NETWORK) siteOf(call.argumentsJson) else null
         if (site != null && repo.observeApprovals(id).first().any {
                 it.toolName == spec.name && it.decision == ApprovalDecision.ALLOW_CONVERSATION.name && it.scope == "SITE:$site"
             }) return true
-        val overwrites = spec.name == "files_write" && writePathInfo != null &&
-            runCatching { File(writeWs.root, writePathInfo.first).exists() }.getOrDefault(false)
+        val overwrites = when {
+            spec.name == "files_write" && writePathInfo != null ->
+                runCatching { File(writeWs.root, writePathInfo.first).exists() }.getOrDefault(false)
+            spec.name == FileExportTool.TOOL_NAME -> runCatching {
+                val outRel = outputRelativePathForCall(call) ?: return@runCatching false
+                File(writeWs.root, writeWs.canonicalRelativePath(outRel)).exists()
+            }.getOrDefault(false)
+            else -> false
+        }
         val snapAtPrompt = container.settingsStore.policySnapshot()
         val wsKeyAtPrompt = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(snapAtPrompt)
         val prompt = TaskApproval(
@@ -891,6 +939,7 @@ class TaskCoordinator(
                 revision = nowSnap.revision,
                 offlineDemo = livePolicy.get().offlineDemo,
                                 permissionCeiling = livePolicy.get().permissionCeiling,
+                approvalProfileStorageKey = nowSnap.approvalProfile,
             )
             val wsKeyNow = if (customWorkspace != null) "custom@${customWorkspace.root.canonicalPath}" else workspaceKeyOf(nowSnap)
             val stale = nowSnap.revision != prompt.policyRevisionAtPrompt ||
@@ -1032,6 +1081,7 @@ class TaskCoordinator(
                                 revision = afterSnap.revision,
                                 offlineDemo = livePolicy.get().offlineDemo,
                                 permissionCeiling = livePolicy.get().permissionCeiling,
+                                approvalProfileStorageKey = afterSnap.approvalProfile,
                             ),
                         )
                     }
@@ -1148,12 +1198,12 @@ class TaskCoordinator(
 
     private fun target(call: ToolCall, demo: Boolean = false, customWs: WorkspaceFiles? = null): File {
         val ws = customWs ?: if (demo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
-        return File(ws.root, ws.canonicalRelativePath(requireNotNull(ToolArguments.parseObject(call.argumentsJson).string("path"))))
+        return File(ws.root, ws.canonicalRelativePath(requireNotNull(outputRelativePathForCall(call))))
     }
 
     private suspend fun recordFile(run: String, call: ToolCall, demo: Boolean = false, customWs: WorkspaceFiles? = null) {
         if (customWs != null) {
-            val rel = customWs.canonicalRelativePath(requireNotNull(ToolArguments.parseObject(call.argumentsJson).string("path")))
+            val rel = customWs.canonicalRelativePath(requireNotNull(outputRelativePathForCall(call)))
             val bytes = customWs.readBytesIfExists(rel) ?: return
             val outDir = java.io.File(container.context.filesDir, "trial-results/run-outputs/$run").canonicalFile.apply { mkdirs() }
             val dest = java.io.File(outDir, rel).canonicalFile

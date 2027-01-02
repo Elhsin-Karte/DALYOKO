@@ -48,7 +48,7 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
                     onDeny = { container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY) },
                     dismiss = dismiss,
                     onDisableFutureQuestions = {
-                        askScope.launch { container.settingsStore.setAutoSkipAskUserQuestion(true) }
+                        askScope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoSkipAskUserQuestion(true) } }
                         container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY)
                     },
                 )
@@ -71,8 +71,14 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
         dismiss()
     }
     val isFileTool = request.spec.name == "files_edit" || request.spec.name == "files_write"
+    val isExportTool = request.spec.name == FileExportTool.TOOL_NAME
     val action = when (request.spec.risk) {
-        ToolRisk.WRITE -> if (isFileTool) "修改工作区文件" else if (request.overwrites) "覆盖已有文件" else "写入工作区"
+        ToolRisk.WRITE -> when {
+            isExportTool -> if (request.overwrites) "导出并覆盖同名文件" else "导出 PDF/Word 文件"
+            isFileTool -> "修改工作区文件"
+            request.overwrites -> "覆盖已有文件"
+            else -> "写入工作区"
+        }
         ToolRisk.EXECUTE -> "执行终端命令"
         ToolRisk.NETWORK -> "访问网站"
         ToolRisk.DEVICE -> "操作手机"
@@ -105,7 +111,8 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
             Text(request.spec.name, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
             request.site?.let { Text("目标：$it") }
             if (request.spec.risk == ToolRisk.EXECUTE) Text("命令拥有应用自身的权限，可能访问工作区外的应用数据。", color = MaterialTheme.colorScheme.error)
-            if (request.overwrites) Text("原文件内容会被替换；下方红绿 Diff 为本次真实改动预览。", color = MaterialTheme.colorScheme.error)
+            if (request.overwrites && isFileTool) Text("原文件内容会被替换；下方红绿 Diff 为本次真实改动预览。", color = MaterialTheme.colorScheme.error)
+            if (isExportTool) Text("将把 Markdown 渲染为真实二进制 PDF/Word 文件原子写入工作区（非文本行级修改）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (request.spec.risk == ToolRisk.DEVICE) {
                 val summary = remember(request.id) { DeviceActionPlanner.summaryFor(request.spec.name, request.call.argumentsJson) }
                 if (summary != null) {

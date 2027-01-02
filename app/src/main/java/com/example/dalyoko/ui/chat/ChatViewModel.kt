@@ -1753,7 +1753,9 @@ class ChatViewModel(
                 restoreToken = clearRev
                 afterInterruptSnapshotBeforeStartHookForTest?.invoke()
                 val started = admitAndStart(sid, execPlan, fromQueue = false)
-                if (!started) {
+                if (started) {
+                    localError.value = null
+                } else {
                     val reason = localError.value ?: "打断发送未通过准入校验，草稿与附件已保留"
                     restoreOrSaveFailedComposer(text, files, restoreToken, reason)
                 }

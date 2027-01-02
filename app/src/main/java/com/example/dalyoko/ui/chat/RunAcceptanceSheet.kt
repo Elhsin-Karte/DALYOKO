@@ -58,6 +58,7 @@ internal object V8BatchParser {
         "TXT", "TEXT" -> "TXT"
         "CSV" -> "CSV"
         "PDF" -> "PDF"
+        "DOCX", "WORD" -> "DOCX"
         "JSON" -> "JSON"
         else -> null
     }

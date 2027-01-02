@@ -1,6 +1,7 @@
 package com.example.dalyoko.ui.settings
 
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,7 +43,9 @@ import com.example.dalyoko.harness.ToolCatalog
 import com.example.dalyoko.harness.ToolRisk
 import com.example.dalyoko.ui.ApiSettingsSection
 import com.example.dalyoko.versionDisplayLines
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -97,6 +101,35 @@ fun SettingsScreen(
                 }
             }
 
+            Text("工具审核档位（Qoder 式三档 + 跟随模式）", style = MaterialTheme.typography.titleMedium)
+            Text("默认「跟随权限模式」完全保持原有权限模式行为；三档模式下按操作风险决定是否询问，切换档位会递增策略版本使未决旧审批失效（需处于任务模式以暴露写入/终端工具）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val approvalProfile by container.settingsStore.toolApprovalProfile.collectAsStateWithLifecycle(initialValue = "follow_mode")
+            val profileOptions = listOf(
+                Triple("follow_mode", "跟随权限模式（默认）", "按当前权限模式执行：询问模式逐次确认写入，自动编辑模式自动放行工作区文件写入。"),
+                Triple("ask_all", "询问审批", "执行命令、修改文件或访问网络前始终询问（只读操作除外）。"),
+                Triple("smart_auto", "自动审批", "仅在检测到潜在风险时询问：工作区文件写入/编辑/导出自动执行；终端命令、联网、跨应用设备操作仍需确认。"),
+                Triple("full_access", "完全访问", "不再询问文件、终端与网络访问；跨应用对外设备操作与离线演示/禁用工具限制仍保留。"),
+            )
+            profileOptions.forEach { (pKey, pLabel, pDesc) ->
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setToolApprovalProfile(pKey) } }
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = approvalProfile == pKey,
+                        onClick = {
+                            scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setToolApprovalProfile(pKey) } }
+                        },
+                    )
+                    Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                        Text(pLabel, style = MaterialTheme.typography.bodyLarge, color = if (pKey == "full_access") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                        Text(pDesc, style = MaterialTheme.typography.bodySmall, color = if (pKey == "full_access") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+
             Text("免打断自动执行（非危险审核可取消）", style = MaterialTheme.typography.titleMedium)
             Text("仿照 Codex / Qoder 习惯：常规确认自动执行；危险工具权限审批（终端执行、联网、跨应用对外操作、文件执行写入策略等）与预算硬上限始终保留。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -105,7 +138,7 @@ fun SettingsScreen(
                     Text("自动通过「发送前复核」弹窗", style = MaterialTheme.typography.bodyLarge)
                     Text("开启后发送、历史重试与打断发送不再弹发送前复核，直接完成快照准入与环境一致性校验后执行（预算硬上限与危险工具审批保留）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(checked = autoSendReview, onCheckedChange = { container.settingsStore.setAutoApproveSendReview(it) })
+                Switch(checked = autoSendReview, onCheckedChange = { scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoApproveSendReview(it) } } })
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 val autoContinue by container.settingsStore.autoSkipContinueConfirm.collectAsStateWithLifecycle(initialValue = false)
@@ -113,7 +146,7 @@ fun SettingsScreen(
                     Text("「继续生成」免二次确认", style = MaterialTheme.typography.bodyLarge)
                     Text("开启后点击截断提示旁的「继续生成」立即发起一次续写，不再弹确认窗（仍由你手动点击触发一次，不会自动连续扣费）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(checked = autoContinue, onCheckedChange = { container.settingsStore.setAutoSkipContinueConfirm(it) })
+                Switch(checked = autoContinue, onCheckedChange = { scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoSkipContinueConfirm(it) } } })
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 val autoSkipAsk by container.settingsStore.autoSkipAskUserQuestion.collectAsStateWithLifecycle(initialValue = false)
@@ -121,7 +154,7 @@ fun SettingsScreen(
                     Text("自动跳过「模型向你提问」弹窗", style = MaterialTheme.typography.bodyLarge)
                     Text("开启后模型发起追问时自动按「拒绝并跳过」返回，模型依据已有信息自行判断继续干活；本轮后续追问也不再弹窗（危险操作审批不受影响）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(checked = autoSkipAsk, onCheckedChange = { container.settingsStore.setAutoSkipAskUserQuestion(it) })
+                Switch(checked = autoSkipAsk, onCheckedChange = { scope.launch { withContext(Dispatchers.IO) { container.settingsStore.setAutoSkipAskUserQuestion(it) } } })
             }
 
             HorizontalDivider()

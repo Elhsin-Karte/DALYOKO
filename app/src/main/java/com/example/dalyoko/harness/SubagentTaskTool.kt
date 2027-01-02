@@ -94,13 +94,13 @@ class SubagentTaskTool(
                 }
             }
         }
-        val allowedNames = allowedChildToolNames()
-        val safeTools = childTools
-            .filter { it.spec.name in CHILD_TOOL_NAMES && it.spec.name in allowedNames && it.spec.risk == ToolRisk.READ_ONLY }
+        val candidateTools = childTools
+            .filter { it.spec.name in CHILD_TOOL_NAMES && it.spec.risk == ToolRisk.READ_ONLY }
             .distinctBy { it.spec.name }
-        val safeToolNames = safeTools.map { it.spec.name }.toSet()
+        val candidateNames = candidateTools.map { it.spec.name }.toSet()
+        val liveAllowedNames: () -> Set<String> = { allowedChildToolNames() }
         val childApproval = ApprovalHandler { _, spec ->
-            spec.name in safeToolNames && spec.risk == ToolRisk.READ_ONLY
+            spec.name in liveAllowedNames() && spec.name in candidateNames && spec.risk == ToolRisk.READ_ONLY
         }
         val systemPrompt = "$SUBAGENT_SYSTEM_MARKER\n你是只读探查子代理。只能使用 files_list 与 files_read 查看工作区文件，" +
             "不要尝试写文件、运行命令或访问网络。完成后用简洁中文给出结论摘要。"
@@ -110,7 +110,7 @@ class SubagentTaskTool(
         }
         val engine = AgentEngine(
             gatedProvider,
-            ToolRegistry(safeTools),
+            ToolRegistry(candidateTools),
             childApproval,
             maxSteps = MAX_CHILD_STEPS,
         )
@@ -121,7 +121,10 @@ class SubagentTaskTool(
             ),
             onMessage = {},
             onDelta = {},
-            visibleToolNames = { safeToolNames },
+            visibleToolNames = {
+                val live = liveAllowedNames()
+                candidateTools.filter { it.spec.name in live }.map { it.spec.name }.toSet()
+            },
         )
         return buildJsonObject {
             put("summary", (result.finalAnswer ?: "子代理未返回文字结论").take(MAX_SUMMARY_CHARS))

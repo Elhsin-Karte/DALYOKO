@@ -1,5 +1,6 @@
 package com.example.dalyoko.harness.trial
 
+import com.example.dalyoko.data.document.DocxCodec
 import com.example.dalyoko.data.local.DiffLine
 import com.example.dalyoko.data.local.diffTextLines
 import java.nio.ByteBuffer
@@ -629,6 +630,15 @@ object TrialFormatChecks {
 
     fun verifyNonPdf(formatOrExt: String, bytes: ByteArray): Pair<Boolean, String> {
         val f = formatOrExt.lowercase()
+        if (f == "docx" || f.endsWith(".docx")) {
+            if (bytes.size < 4 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+                return false to "DOCX 不是有效的 ZIP(OOXML) 文件"
+            }
+            return runCatching {
+                val md = DocxCodec.readToMarkdown(java.io.ByteArrayInputStream(bytes))
+                if (md.isBlank()) false to "DOCX 正文为空" else true to "Word DOCX 格式检查通过"
+            }.getOrElse { false to "DOCX 结构或正文 XML 无效：${it.message?.take(60)}" }
+        }
         val isCsv = f == "csv" || f.endsWith(".csv")
         val isMd = f == "md" || f.endsWith(".md") || f.endsWith(".markdown")
         val isJson = f == "json" || f.endsWith(".json")

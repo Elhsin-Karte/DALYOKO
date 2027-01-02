@@ -196,6 +196,8 @@ class FileGrepTool(
         val ws = workspaceProvider()
         val resolved = ws.resolve(basePath)
         if (!resolved.exists()) throw IOException("路径不存在：$basePath")
+        val baseRel = ws.canonicalRelativePath(basePath)
+        val basePrefix = if (baseRel == ".") "" else "$baseRel/"
         val targetRels: List<String> = if (resolved.isFile) {
             listOf(ws.relativePath(resolved))
         } else {
@@ -203,8 +205,10 @@ class FileGrepTool(
                 .map { it.relativePath }
                 .filter { rel ->
                     if (globRegex == null) true
-                    else if (globHasSlash) globRegex.matches(rel)
-                    else (globRegex.matches(rel) || globRegex.matches(rel.substringAfterLast('/')))
+                    else if (globHasSlash) {
+                        val relToBase = if (basePrefix.isEmpty()) rel else rel.removePrefix(basePrefix)
+                        globRegex.matches(relToBase)
+                    } else (globRegex.matches(rel) || globRegex.matches(rel.substringAfterLast('/')))
                 }
         }
 
