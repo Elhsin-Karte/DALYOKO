@@ -40,6 +40,12 @@ object DocxCodec {
     private const val W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     private const val R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     private const val MAX_ZIP_BYTES = 40L * 1024 * 1024
+    private val ORDERED_NUM_FORMATS = setOf(
+        "decimal", "lowerNumber", "decimalZero", "decimalFullWidth", "decimalHalfWidth",
+        "lowerLetter", "upperLetter", "lowerRoman", "upperRoman", "ordinal",
+        "cardinalText", "ordinalText", "hex", "chicago", "ideographDigital",
+        "japaneseCounting", "aiueo", "iroha", "koreanDigital",
+    )
 
     fun readToMarkdown(input: InputStream): String {
         val bytes = readLimited(input, MAX_ZIP_BYTES)
@@ -83,22 +89,21 @@ object DocxCodec {
             }
         }
 
-        val numFormats = mutableMapOf<String, String>()
+        val numFormats = mutableMapOf<String, Map<Int, String>>()
         entries["word/numbering.xml"]?.let { numBytes ->
             val numDoc = parseXml(numBytes)
-            val abstractFormats = mutableMapOf<String, String>()
+            val abstractFormats = mutableMapOf<String, MutableMap<Int, String>>()
             val all = numDoc.getElementsByTagName("*")
             for (i in 0 until all.length) {
                 val el = all.item(i) as? Element ?: continue
                 if (localName(el) == "abstractNum") {
                     val aid = attrW(el, "abstractNumId")
-                    val levels = el.getElementsByTagName("*")
-                    for (j in 0 until levels.length) {
-                        val lv = levels.item(j) as? Element ?: continue
-                        if (localName(lv) == "lvl" && attrW(lv, "ilvl") == "0") {
+                    val levelMap = abstractFormats.getOrPut(aid) { mutableMapOf() }
+                    forEachChildElement(el) { lv ->
+                        if (localName(lv) == "lvl") {
+                            val ilvl = attrW(lv, "ilvl").toIntOrNull() ?: 0
                             val fmt = firstChildByLocal(lv, "numFmt")?.let { attrW(it, "val") } ?: "bullet"
-                            abstractFormats[aid] = fmt
-                            break
+                            levelMap[ilvl] = fmt
                         }
                     }
                 }
@@ -108,7 +113,7 @@ object DocxCodec {
                 if (localName(el) == "num") {
                     val nid = attrW(el, "numId")
                     val ref = firstChildByLocal(el, "abstractNumId")?.let { attrW(it, "val") }.orEmpty()
-                    numFormats[nid] = abstractFormats[ref] ?: "bullet"
+                    numFormats[nid] = abstractFormats[ref].orEmpty()
                 }
             }
         }
@@ -117,16 +122,31 @@ object DocxCodec {
         val body = findFirstByLocal(doc.documentElement, "body")
             ?: throw IllegalArgumentException("Word 文档缺少正文 body")
         val out = mutableListOf<String>()
+        val tableFlags = mutableListOf<Boolean>()
         forEachChildElement(body) { child ->
             when (localName(child)) {
-                "p" -> out += paragraphToMarkdown(child, rels, numFormats)
-                "tbl" -> out += tableToMarkdownLines(child, rels)
+                "p" -> {
+                    out += paragraphToMarkdown(child, rels, numFormats)
+                    tableFlags += false
+                }
+                "tbl" -> {
+                    val t = tableToMarkdownLines(child, rels)
+                    if (t.isNotEmpty()) {
+                        out += t
+                        tableFlags += true
+                    }
+                }
             }
         }
-        return out.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+        val joined = StringBuilder()
+        for (i in out.indices) {
+            if (i > 0) joined.append(if (tableFlags[i - 1] || tableFlags[i]) "\n\n" else "\n")
+            joined.append(out[i])
+        }
+        return joined.toString().replace(Regex("\n{3,}"), "\n\n").trim()
     }
 
-    private fun paragraphToMarkdown(p: Element, rels: Map<String, String>, numFormats: Map<String, String>): String {
+    private fun paragraphToMarkdown(p: Element, rels: Map<String, String>, numFormats: Map<String, Map<Int, String>>): String {
         val pPr = firstChildByLocal(p, "pPr")
         val style = pPr?.let { firstChildByLocal(it, "pStyle") }?.let { attrW(it, "val") }.orEmpty()
         val level = when (style.lowercase(Locale.US)) {
@@ -145,9 +165,18 @@ object DocxCodec {
             numPr != null -> {
                 val ilvl = firstChildByLocal(numPr, "ilvl")?.let { attrW(it, "val") }?.toIntOrNull() ?: 0
                 val numId = firstChildByLocal(numPr, "numId")?.let { attrW(it, "val") }.orEmpty()
-                val fmt = numFormats[numId] ?: "bullet"
-                val indent = "  ".repeat(ilvl.coerceIn(0, 5))
-                indent + (if (fmt == "decimal" || fmt == "lowerNumber") "1. " else "- ") + inline.trim()
+                val levelMap = numFormats[numId]
+                val fmt = levelMap?.get(ilvl) ?: levelMap?.get(0) ?: "bullet"
+                val marker = when {
+                    numId == "0" || fmt == "none" -> ""
+                    fmt in ORDERED_NUM_FORMATS -> "1. "
+                    else -> "- "
+                }
+                if (marker.isEmpty()) inline.trimEnd()
+                else {
+                    val indent = if (ilvl > 0) "  " else ""
+                    indent + marker + inline.trim()
+                }
             }
             else -> if (inline.trimStart().startsWith("• ")) "- " + inline.trimStart().removePrefix("• ") else inline.trimEnd()
         }
@@ -223,7 +252,7 @@ object DocxCodec {
         if (hasImage && raw.isEmpty()) raw.append("［图片］")
         val text = raw.toString()
         if (text.isEmpty()) return ""
-        if (isCode && text.isNotBlank()) return "`" + text.replace("`", "'") + "`"
+        if (isCode && text.isNotBlank()) return wrapCodeSpan(text)
         var res = wrapMarker(text, "**", "**", bold)
         res = wrapMarker(res, "*", "*", italic)
         res = wrapMarker(res, "~~", "~~", strike)
@@ -238,8 +267,59 @@ object DocxCodec {
         return "$leading$open$core$close$trailing"
     }
 
-    private fun cleanInline(s: String): String =
-        s.replace("****", "").replace("** **", " ").replace(Regex("[ \\t]{3,}"), "  ")
+    private fun cleanInline(s: String): String {
+        fun cleanPlainSegment(seg: String): String =
+            seg.replace("****", "").replace("** **", " ").replace(Regex("[ \\t]{3,}"), "  ")
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val tick = s.indexOf('`', i)
+            if (tick < 0) {
+                out.append(cleanPlainSegment(s.substring(i)))
+                break
+            }
+            if (tick > i) out.append(cleanPlainSegment(s.substring(i, tick)))
+            val end = codeSpanEnd(s, tick)
+            if (end < 0) {
+                out.append(cleanPlainSegment(s.substring(tick)))
+                break
+            }
+            out.append(s, tick, end)
+            i = end
+        }
+        return out.toString()
+    }
+
+    private fun codeSpanEnd(s: String, openStart: Int): Int {
+        var openEnd = openStart
+        while (openEnd < s.length && s[openEnd] == '`') openEnd++
+        val runLen = openEnd - openStart
+        var search = openEnd
+        while (search < s.length) {
+            val idx = s.indexOf('`', search)
+            if (idx < 0) return -1
+            var end = idx
+            while (end < s.length && s[end] == '`') end++
+            if (end - idx == runLen) return end
+            search = end
+        }
+        return -1
+    }
+
+    private fun wrapCodeSpan(text: String): String {
+        var maxRun = 0
+        var cur = 0
+        for (ch in text) {
+            if (ch == '`') {
+                cur++
+                if (cur > maxRun) maxRun = cur
+            } else {
+                cur = 0
+            }
+        }
+        val delim = "`".repeat(maxRun + 1)
+        return delim + text + delim
+    }
 
     fun markdownToDocx(markdown: String, output: OutputStream, templateDocx: InputStream? = null) {
         val blocks = parseMarkdown(markdown)
@@ -271,8 +351,7 @@ object DocxCodec {
             if (!map.containsKey("word/document.xml")) {
                 throw IllegalArgumentException("原文件不是有效的 Word（.docx）模板")
             }
-            val tplDoc = String(map.getValue("word/document.xml"), Charsets.UTF_8)
-            extractSectPr(tplDoc)?.let { sectPr = it }
+            extractSectPr(map.getValue("word/document.xml"))?.let { sectPr = it }
             map
         }
 
@@ -468,9 +547,39 @@ object DocxCodec {
         return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>DALЁKO 文档</dc:title><dc:creator>DALЁKO</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">$nowIso</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">$nowIso</dcterms:modified></cp:coreProperties>"""
     }
 
-    private fun extractSectPr(xml: String): String? {
-        val paired = Regex("<w:sectPr\\b[^>]*>[\\s\\S]*?</w:sectPr>").find(xml)?.value
-        return paired ?: Regex("<w:sectPr\\b[^>]*/>").find(xml)?.value
+    private fun extractSectPr(xmlBytes: ByteArray): String? {
+        val doc = parseXml(xmlBytes)
+        val body = findFirstByLocal(doc.documentElement, "body")
+        val directBodySectPrs = mutableListOf<Element>()
+        if (body != null) {
+            forEachChildElement(body) { el ->
+                if (localName(el) == "sectPr") directBodySectPrs.add(el)
+            }
+        }
+        val chosen: Element = directBodySectPrs.lastOrNull() ?: run {
+            val all = doc.getElementsByTagName("*")
+            var last: Element? = null
+            for (i in 0 until all.length) {
+                val el = all.item(i) as? Element ?: continue
+                if (localName(el) == "sectPr") last = el
+            }
+            last
+        } ?: return null
+        val tf = javax.xml.transform.TransformerFactory.newInstance()
+        runCatching { tf.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+        val transformer = try {
+            tf.newTransformer()
+        } catch (e: Exception) {
+            throw IllegalArgumentException("无法初始化 XML 转换器以提取模板 sectPr", e)
+        }
+        transformer.setOutputProperty(javax.xml.transform.OutputKeys.OMIT_XML_DECLARATION, "yes")
+        val sw = java.io.StringWriter()
+        try {
+            transformer.transform(javax.xml.transform.dom.DOMSource(chosen), javax.xml.transform.stream.StreamResult(sw))
+        } catch (e: Exception) {
+            throw IllegalArgumentException("无法序列化模板 sectPr：${e.message?.take(60) ?: "格式错误"}", e)
+        }
+        return sw.toString()
     }
 
     private const val MAX_ZIP_ENTRIES = 10_000

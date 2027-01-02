@@ -129,8 +129,10 @@ class ToolDoomLoopDetector(
 /** Canonical JSON string with recursively sorted object keys (array order preserved) for stable loop signatures. */
 internal fun canonicalToolArgumentsSignature(raw: String): String {
     val text = raw.trim().ifBlank { "{}" }
-    val parsed = runCatching { Json.parseToJsonElement(text) }.getOrNull() ?: return text
-    return renderCanonicalJson(parsed)
+    return runCatching {
+        com.example.dalyoko.data.JsonDepthGuard.ensureWithin(text)
+        renderCanonicalJson(Json.parseToJsonElement(text))
+    }.getOrDefault(text)
 }
 
 private fun renderCanonicalJson(el: JsonElement): String = when (el) {
@@ -138,5 +140,13 @@ private fun renderCanonicalJson(el: JsonElement): String = when (el) {
         JsonPrimitive(k).toString() + ":" + renderCanonicalJson(v)
     }
     is JsonArray -> el.joinToString(prefix = "[", postfix = "]", separator = ",") { renderCanonicalJson(it) }
+    is JsonPrimitive -> if (el.isString) el.toString() else canonicalNumberOrLiteral(el)
     else -> el.toString()
+}
+
+private fun canonicalNumberOrLiteral(p: JsonPrimitive): String {
+    val rawNum = p.content
+    if (rawNum == "true" || rawNum == "false" || rawNum == "null") return p.toString()
+    val bd = runCatching { java.math.BigDecimal(rawNum) }.getOrNull() ?: return p.toString()
+    return bd.stripTrailingZeros().toPlainString()
 }

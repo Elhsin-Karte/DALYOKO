@@ -132,6 +132,7 @@ open class DeviceBridge(
         }
         val cleanPath = path?.trim()?.takeIf { it.isNotEmpty() }
 
+        var unhandledPathNote = ""
         if (cleanPath != null && (cleanPath.startsWith("https://", ignoreCase = true) || cleanPath.startsWith("http://", ignoreCase = true))) {
             val targeted = Intent(Intent.ACTION_VIEW, cleanPath.toUri()).setPackage(resolved.packageName)
             if (canResolve(targeted)) {
@@ -143,6 +144,7 @@ open class DeviceBridge(
                 launchOnMain(fallback)
                 return "已打开链接 $cleanPath（由系统选择可用应用）"
             }
+            unhandledPathNote = "（注意：未能打开链接 $cleanPath——目标应用与系统均无应用可处理该链接，已尝试打开 ${resolved.label} 首页）"
         }
 
         val wantsMessages = resolved.packageName == "com.twitter.android" && cleanPath != null &&
@@ -160,11 +162,14 @@ open class DeviceBridge(
             }
         }
 
+        if (unhandledPathNote.isEmpty() && cleanPath != null && !wantsMessages) {
+            unhandledPathNote = "（注意：path 参数「$cleanPath」不是可直接打开的 http(s) 链接且未匹配支持的页面参数，未使用该 path 参数，已打开 ${resolved.label} 首页）"
+        }
         val launch = resolved.launchIntent
-            ?: throw IllegalArgumentException("应用「${resolved.label}」（${resolved.packageName}）未安装或没有桌面启动入口。")
+            ?: throw IllegalArgumentException("应用「${resolved.label}」（${resolved.packageName}）未安装或没有桌面启动入口。$unhandledPathNote")
         val xHint = if (wantsMessages) "（X 私信深链未直接可用，已打开 X 首页，请点底部信封图标查看最近聊天）" else ""
         launchOnMain(launch)
-        return "已打开 ${resolved.label}${xHint}"
+        return "已打开 ${resolved.label}$xHint$unhandledPathNote"
     }
 
     open suspend fun setReminder(request: ReminderRequest): String {
@@ -182,20 +187,30 @@ open class DeviceBridge(
             launchOnMain(intent)
             return "已打开日历新建日程：$label「${request.message}」。请在日历页面确认保存后生效。"
         }
+        val zone = java.time.ZoneId.systemDefault()
+        val alarmTriggerMillis = DeviceActionPlanner.computeTargetTimeMillis(
+            System.currentTimeMillis(), request.hour, request.minute, null, zone,
+        )
+        val alarmLabel = DeviceActionPlanner.formatTargetTime(alarmTriggerMillis, zone)
+        val requestedDate = java.time.Instant.ofEpochMilli(targetMillis).atZone(zone).toLocalDate()
+        val actualAlarmDate = java.time.Instant.ofEpochMilli(alarmTriggerMillis).atZone(zone).toLocalDate()
+        val dateMismatchNote = if (requestedDate != actualAlarmDate) {
+            "（注意：系统闹钟接口只支持按下一次时刻定时、不支持指定日期；本次闹钟实际触发日期时间标注为 $alarmLabel，与请求 dayOffset=${request.dayOffset} 对应的 $label 不一致，请在时钟 App 核对。）"
+        } else ""
         val alarm = Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, request.hour)
             .putExtra(AlarmClock.EXTRA_MINUTES, request.minute)
             .putExtra(AlarmClock.EXTRA_MESSAGE, request.message)
             .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
         if (tryLaunch(alarm)) {
-            return "已调用系统时钟设置闹钟：$label「${request.message}」（若时钟弹出确认页，请点确认保存；无需保持 DALYOKO 后台运行）"
+            return "已调用系统时钟设置闹钟：$alarmLabel「${request.message}」（若时钟弹出确认页，请点确认保存；无需保持 DALYOKO 后台运行）$dateMismatchNote"
         }
         val confirmIntent = Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, request.hour)
             .putExtra(AlarmClock.EXTRA_MINUTES, request.minute)
             .putExtra(AlarmClock.EXTRA_MESSAGE, request.message)
         launchOnMain(confirmIntent)
-        return "已打开系统时钟闹钟确认页：$label「${request.message}」，请在时钟页面确认保存。"
+        return "已打开系统时钟闹钟确认页：$alarmLabel「${request.message}」，请在时钟页面确认保存。$dateMismatchNote"
     }
 
     private fun safeFileSegment(raw: String): String =

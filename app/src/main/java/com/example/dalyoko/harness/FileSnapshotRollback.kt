@@ -703,9 +703,11 @@ class FileRollbackManager(
         val canonical = ws.canonicalRelativePath(relativePath)
         WorkspacePathLocks.mutexFor(ws.root.canonicalPath, canonical).withLock {
             val bytes = ws.readBytesIfExists(canonical) ?: throw IOException("当前文件不存在，无法保存当前版本副本：$canonical")
+            val nameStart = canonical.lastIndexOf('/') + 1
             val dot = canonical.lastIndexOf('.')
-            val base = if (dot > 0) canonical.substring(0, dot) else canonical
-            val ext = if (dot > 0) canonical.substring(dot) else ""
+            val hasExt = dot > nameStart
+            val base = if (hasExt) canonical.substring(0, dot) else canonical
+            val ext = if (hasExt) canonical.substring(dot) else ""
             for (attempt in 1..1000) {
                 val suffix = if (attempt == 1) ".current-copy" else ".current-copy-$attempt"
                 val candidate = ws.canonicalRelativePath("$base$suffix$ext")

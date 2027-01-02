@@ -359,13 +359,156 @@ object TrialFormatChecks {
     fun isUtf8Text(bytes: ByteArray): Boolean = !bytes.contains(0.toByte()) && strictUtf8(bytes) != null
 
     fun markdownToPlainText(md: String): String = buildString {
-        for (line in md.split('\n')) {
-            val l = line.replace(mdHeadingPrefixRegex, "").removePrefix("> ")
+        val lines = md.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        var fenceMarker: Char? = null
+        var fenceLength = 0
+        for (rawLine in lines) {
+            val content = stripBlockquotePrefix(rawLine)
+            if (fenceMarker != null) {
+                val indent = leadingSpacesUpTo3(content)
+                if (indent >= 0) {
+                    var end = indent
+                    while (end < content.length && content[end] == fenceMarker) end++
+                    if (end - indent >= fenceLength && content.substring(end).isBlank()) {
+                        fenceMarker = null
+                        fenceLength = 0
+                        continue
+                    }
+                }
+                appendLine(content)
+                continue
+            }
+            val open = matchFenceOpen(content)
+            if (open != null) {
+                fenceMarker = open.first
+                fenceLength = open.second
+                continue
+            }
+            if (isThematicBreak(content)) continue
+            val l = stripAtxHeadingPrefix(content)
             if (l.trim().matches(mdTableDelimRegex) && l.contains("-")) continue
-            val cleaned = l.replace("**", "").replace("__", "").replace("`", "").replace("|", "  ")
-            appendLine(cleaned.trimEnd())
+            appendLine(stripInlineMarkdownPreservingCode(l).trimEnd())
         }
     }.trimEnd() + "\n"
+
+    private fun leadingSpacesUpTo3(line: String): Int {
+        var i = 0
+        while (i < line.length && line[i] == ' ') i++
+        return if (i <= 3) i else -1
+    }
+
+    private fun stripBlockquotePrefix(line: String): String {
+        var pos = 0
+        while (true) {
+            var start = pos
+            var spaces = 0
+            while (start < line.length && line[start] == ' ' && spaces < 4) {
+                start++
+                spaces++
+            }
+            if (spaces > 3 || start >= line.length || line[start] != '>') {
+                return if (pos == 0) line else line.substring(pos)
+            }
+            pos = start + 1
+            if (pos < line.length && (line[pos] == ' ' || line[pos] == '\t')) pos++
+        }
+    }
+
+    private fun matchFenceOpen(line: String): Pair<Char, Int>? {
+        val start = leadingSpacesUpTo3(line)
+        if (start < 0 || start >= line.length) return null
+        val marker = line[start]
+        if (marker != '`' && marker != '~') return null
+        var end = start
+        while (end < line.length && line[end] == marker) end++
+        if (end - start < 3) return null
+        val info = line.substring(end)
+        if (marker == '`' && info.contains('`')) return null
+        return marker to (end - start)
+    }
+
+    private fun isThematicBreak(line: String): Boolean {
+        val start = leadingSpacesUpTo3(line)
+        if (start < 0) return false
+        var marker: Char? = null
+        var count = 0
+        for (index in start until line.length) {
+            val c = line[index]
+            if (c == ' ' || c == '\t') continue
+            if (c != '-' && c != '*' && c != '_') return false
+            if (marker == null) marker = c else if (marker != c) return false
+            count++
+        }
+        return count >= 3
+    }
+
+    private fun stripAtxHeadingPrefix(line: String): String {
+        val start = leadingSpacesUpTo3(line)
+        if (start < 0 || start >= line.length || line[start] != '#') return line
+        var end = start
+        while (end < line.length && end - start < 6 && line[end] == '#') end++
+        if (end - start == 0 || (end < line.length && line[end] == '#')) return line
+        if (end < line.length && line[end] != ' ' && line[end] != '\t') return line
+        var contentStart = end
+        while (contentStart < line.length && (line[contentStart] == ' ' || line[contentStart] == '\t')) contentStart++
+        return line.substring(contentStart)
+    }
+
+    private fun stripInlineMarkdownPreservingCode(line: String): String {
+        val out = StringBuilder(line.length)
+        var i = 0
+        while (i < line.length) {
+            val c = line[i]
+            if (c == '`') {
+                var runEnd = i
+                while (runEnd < line.length && line[runEnd] == '`') runEnd++
+                val runLen = runEnd - i
+                var search = runEnd
+                var closeEnd = -1
+                while (search < line.length) {
+                    val idx = line.indexOf('`', search)
+                    if (idx < 0) break
+                    var end = idx
+                    while (end < line.length && line[end] == '`') end++
+                    if (end - idx == runLen) {
+                        closeEnd = end
+                        break
+                    }
+                    search = end
+                }
+                if (closeEnd >= 0) {
+                    out.append(line.substring(runEnd, closeEnd - runLen))
+                    i = closeEnd
+                } else {
+                    out.append(line, i, runEnd)
+                    i = runEnd
+                }
+                continue
+            }
+            if (c == '*' && i + 1 < line.length && line[i + 1] == '*') {
+                i += 2
+                continue
+            }
+            if (c == '_' && i + 1 < line.length && line[i + 1] == '_') {
+                val prevCh = if (out.isEmpty()) null else out[out.length - 1]
+                val nextCh = if (i + 2 < line.length) line[i + 2] else null
+                val prevWord = prevCh != null && prevCh.isLetterOrDigit()
+                val nextWord = nextCh != null && nextCh.isLetterOrDigit()
+                if (!(prevWord && nextWord)) {
+                    i += 2
+                    continue
+                }
+            }
+            if (c == '|') {
+                out.append("  ")
+                i++
+                continue
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
 
     fun markdownToCsv(md: String): String {
         val blocks = com.example.dalyoko.ui.markdown.parseMarkdown(md)
@@ -394,35 +537,91 @@ object TrialFormatChecks {
         return com.example.dalyoko.data.CsvFormulaSafety.escapeField(clean)
     }
 
+    private fun hasUnclosedMarkdownFence(text: String): Boolean {
+        var openMarker: Char? = null
+        var openLength = 0
+        for (rawLine in text.replace("\r\n", "\n").replace('\r', '\n').split('\n')) {
+            var start = 0
+            while (start < rawLine.length && start < 4 && rawLine[start] == ' ') start++
+            if (start > 3 || start >= rawLine.length) continue
+            val line = rawLine
+            if (openMarker == null) {
+                val marker = line[start]
+                if (marker != '`' && marker != '~') continue
+                var end = start
+                while (end < line.length && line[end] == marker) end++
+                if (end - start < 3) continue
+                val info = line.substring(end)
+                if (marker == '`' && info.contains('`')) continue
+                openMarker = marker
+                openLength = end - start
+            } else {
+                if (line[start] != openMarker) continue
+                var end = start
+                while (end < line.length && line[end] == openMarker) end++
+                if (end - start >= openLength && line.substring(end).isBlank()) {
+                    openMarker = null
+                    openLength = 0
+                }
+            }
+        }
+        return openMarker != null
+    }
+
     fun parseCsvRecords(text: String): List<List<String>>? {
         val rows = mutableListOf<List<String>>()
         val curRow = mutableListOf<String>()
         val cell = StringBuilder()
         var inQuotes = false
+        var afterClosingQuote = false
         var i = 0
+        fun endField() {
+            curRow.add(cell.toString())
+            cell.setLength(0)
+            afterClosingQuote = false
+        }
+        fun endRow() {
+            endField()
+            rows.add(curRow.toList())
+            curRow.clear()
+        }
         while (i < text.length) {
             val ch = text[i]
             if (inQuotes) {
                 if (ch == '"') {
-                    if (i + 1 < text.length && text[i + 1] == '"') { cell.append('"'); i++ }
-                    else inQuotes = false
-                } else cell.append(ch)
+                    if (i + 1 < text.length && text[i + 1] == '"') {
+                        cell.append('"')
+                        i++
+                    } else {
+                        inQuotes = false
+                        afterClosingQuote = true
+                    }
+                } else {
+                    cell.append(ch)
+                }
             } else {
                 when (ch) {
-                    '"' -> if (cell.isEmpty()) inQuotes = true else return null
-                    ',' -> { curRow.add(cell.toString()); cell.setLength(0) }
-                    '\n' -> {
-                        curRow.add(cell.toString().removeSuffix("\r")); cell.setLength(0)
-                        rows.add(curRow.toList()); curRow.clear()
+                    '"' -> {
+                        if (cell.isNotEmpty() || afterClosingQuote) return null
+                        inQuotes = true
                     }
-                    else -> cell.append(ch)
+                    ',' -> endField()
+                    '\n' -> endRow()
+                    '\r' -> {
+                        endRow()
+                        if (i + 1 < text.length && text[i + 1] == '\n') i++
+                    }
+                    else -> {
+                        if (afterClosingQuote) return null
+                        cell.append(ch)
+                    }
                 }
             }
             i++
         }
         if (inQuotes) return null
-        if (cell.isNotEmpty() || curRow.isNotEmpty()) {
-            curRow.add(cell.toString().removeSuffix("\r"))
+        if (cell.isNotEmpty() || curRow.isNotEmpty() || afterClosingQuote) {
+            endField()
             rows.add(curRow.toList())
         }
         return rows
@@ -446,8 +645,7 @@ object TrialFormatChecks {
             return true to "CSV 格式检查通过（共 ${records.size} 行 × $cols 列）"
         }
         if (isMd) {
-            val fences = text.lines().count { it.trimStart().startsWith("```") }
-            if (fences % 2 != 0) return false to "Markdown 代码块围栏 ``` 未闭合"
+            if (hasUnclosedMarkdownFence(text)) return false to "Markdown 代码块围栏 ``` 未闭合"
             return true to "Markdown 格式检查通过"
         }
         if (isJson) {

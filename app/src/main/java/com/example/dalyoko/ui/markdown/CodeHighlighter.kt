@@ -54,15 +54,19 @@ object CodeHighlighter {
                 continue
             }
             if (kind.blockComment && code.startsWith("/*", index)) {
-                val close = code.indexOf("*/", index + 2)
-                val end = if (close < 0) code.length else close + 2
+                val end = if (kind == LanguageKind.KOTLIN) {
+                    nestedBlockCommentEnd(code, index)
+                } else {
+                    val close = code.indexOf("*/", index + 2)
+                    if (close < 0) code.length else close + 2
+                }
                 spans += CodeHighlightSpan(index, end, CodeTokenType.COMMENT)
                 index = end
                 continue
             }
 
             if (kind.tripleQuotes && code.startsWith("\"\"\"", index)) {
-                val end = tripleQuoteEnd(code, index, "\"\"\"", kind == LanguageKind.PYTHON)
+                val end = tripleQuoteEnd(code, index, "\"\"\"", kind != LanguageKind.KOTLIN)
                 spans += CodeHighlightSpan(index, end, CodeTokenType.STRING)
                 index = end
                 continue
@@ -77,7 +81,7 @@ object CodeHighlighter {
             }
             val char = code[index]
             if (char == '"' || char == '\'' && kind.singleQuotes) {
-                val end = quotedStringEnd(code, index, char)
+                val end = quotedStringEnd(code, index, char, !(kind == LanguageKind.BASH && char == '\''))
                 spans += CodeHighlightSpan(index, end, CodeTokenType.STRING)
                 index = end
                 continue
@@ -186,11 +190,11 @@ object CodeHighlighter {
         return code.length
     }
 
-    private fun quotedStringEnd(code: String, start: Int, quote: Char): Int {
+    private fun quotedStringEnd(code: String, start: Int, quote: Char, escapeAware: Boolean = true): Int {
         var index = start + 1
         while (index < code.length) {
             val c = code[index]
-            if (c == '\\' && index + 1 < code.length) {
+            if (escapeAware && c == '\\' && index + 1 < code.length) {
                 index += 2
                 continue
             }
@@ -199,6 +203,25 @@ object CodeHighlighter {
             index++
         }
         return code.length
+    }
+
+    private fun nestedBlockCommentEnd(code: String, start: Int): Int {
+        var depth = 1
+        var cursor = start + 2
+        while (cursor < code.length && depth > 0) {
+            when {
+                code.startsWith("/*", cursor) -> {
+                    depth++
+                    cursor += 2
+                }
+                code.startsWith("*/", cursor) -> {
+                    depth--
+                    cursor += 2
+                }
+                else -> cursor++
+            }
+        }
+        return cursor
     }
 
     private fun isIdentifierStart(c: Char): Boolean = c.isLetter() || c == '_'
