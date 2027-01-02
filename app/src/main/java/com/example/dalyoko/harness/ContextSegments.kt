@@ -5,7 +5,7 @@ import com.example.dalyoko.data.local.MessageRoles
 import com.example.dalyoko.data.local.decodeToolCalls
 import java.security.MessageDigest
 
-const val CURRENT_SUMMARY_POLICY_VERSION = 3
+const val CURRENT_SUMMARY_POLICY_VERSION = 4
 
 internal fun segmentSummaryCacheKey(
     segmentKey: String,
@@ -100,15 +100,19 @@ fun buildSegments(
     val pendingGroup = ArrayList<MessageEntity>()
     var pendingChars = 0
 
+    fun toolTextOf(m: MessageEntity): String {
+        if (m.role != MessageRoles.ASSISTANT) return ""
+        val rawTc = m.toolCallsJson
+        if (rawTc.isNullOrBlank() || rawTc.trim() == "[]") return ""
+        val calls = decodeToolCalls(rawTc)
+        return if (calls.isNotEmpty()) {
+            calls.joinToString("\n") { c -> "[工具调用] ${c.name} 参数：${c.argumentsJson}" }
+        } else rawTc.trim()
+    }
+
     fun bodyOf(m: MessageEntity): String {
         if (m.role == MessageRoles.TOOL) return m.content
-        val rawTc = m.toolCallsJson
-        val toolText = if (m.role == MessageRoles.ASSISTANT && !rawTc.isNullOrBlank() && rawTc.trim() != "[]") {
-            val calls = decodeToolCalls(rawTc)
-            if (calls.isNotEmpty()) {
-                calls.joinToString("\n") { c -> "[工具调用] ${c.name} 参数：${c.argumentsJson}" }
-            } else rawTc.trim()
-        } else ""
+        val toolText = toolTextOf(m)
         val text = m.content.takeIf { it.isNotBlank() }
         return when {
             text != null && toolText.isNotEmpty() -> "$text\n$toolText"
@@ -153,15 +157,17 @@ fun buildSegments(
     }
 
     for (m in meaningful) {
-        if (m.content.length <= windowSize) {
-            val len = m.content.length
+        val mBody = bodyOf(m)
+        if (mBody.length <= windowSize) {
+            val len = mBody.length
             if (pendingGroup.isNotEmpty() && (m.role == MessageRoles.USER || pendingChars + len > maxSegmentChars)) {
                 flushPending()
             }
             pendingGroup.add(m)
             pendingChars += len
-        } else {
+        } else if (m.content.length > windowSize) {
             flushPending()
+            val toolText = toolTextOf(m)
             val wins = slidingWindows(m.content.length, windowSize, overlap)
             wins.forEachIndexed { wIdx, (ws, we) ->
                 val winText = m.content.substring(ws, we)
@@ -170,7 +176,7 @@ fun buildSegments(
                 val key = sha256HexLocal(listOf(keyNode).joinToString("|")).take(32)
                 val baseTitle = rawTitleForText(winText, idx).take(20)
                 val title = "$baseTitle…[$ws–$we 字]"
-                val body = winText
+                val body = if (toolText.isNotEmpty()) "$winText\n$toolText" else winText
                 val transcript = "${roleLabel(m)}\n$body"
                 out += ConversationSegment(
                     index = idx,
@@ -179,10 +185,33 @@ fun buildSegments(
                     segmentKey = key,
                     title = title,
                     // Keywords strictly from window text (never from truncated-away tail!), so selected segment always has them.
-                    keywords = extractKeywords(winText),
+                    keywords = extractKeywords(body),
                     transcript = transcript,
                     charCount = transcript.length,
                     sourceSpans = listOf(SegmentSourceSpan(m.id, ws, we)),
+                )
+            }
+        } else {
+            flushPending()
+            val wins = slidingWindows(mBody.length, windowSize, overlap)
+            wins.forEachIndexed { wIdx, (ws, we) ->
+                val winText = mBody.substring(ws, we)
+                val idx = out.size
+                val keyNode = "${m.id}:${contentVersionOf(m)}@body:$ws-$we#w$wIdx"
+                val key = sha256HexLocal(listOf(keyNode).joinToString("|")).take(32)
+                val baseTitle = rawTitleForText(winText, idx).take(20)
+                val title = "$baseTitle…[$ws–$we 字]"
+                val transcript = "${roleLabel(m)}\n$winText"
+                out += ConversationSegment(
+                    index = idx,
+                    messageIds = listOf(m.id),
+                    nodeKeys = listOf(keyNode),
+                    segmentKey = key,
+                    title = title,
+                    keywords = extractKeywords(winText),
+                    transcript = transcript,
+                    charCount = transcript.length,
+                    sourceSpans = listOf(SegmentSourceSpan(m.id, 0, m.content.length)),
                 )
             }
         }
