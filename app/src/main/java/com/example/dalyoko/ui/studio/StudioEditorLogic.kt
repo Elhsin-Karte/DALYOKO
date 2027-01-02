@@ -300,7 +300,7 @@ fun classifyStudioImport(bytes: ByteArray, fileName: String): StudioFileClassifi
 }
 
 fun <T> resetPdfPagesState(currentPages: List<T>, initialPages: List<T>, modifiedBefore: Boolean): Pair<List<T>, Boolean> {
-    return initialPages to (modifiedBefore || currentPages != initialPages)
+    return initialPages to modifiedBefore
 }
 
 fun uniqueShareTarget(rootDir: File, baseName: String, ext: String, uniqueId: String = UUID.randomUUID().toString()): File {
