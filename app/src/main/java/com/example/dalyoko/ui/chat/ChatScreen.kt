@@ -123,6 +123,7 @@ fun ChatScreen(
     }
     var sheet by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     var showContinueConfirm by remember { mutableStateOf(false) }
+    val autoSkipContinueConfirm by container.settingsStore.autoSkipContinueConfirm.collectAsStateWithLifecycle(initialValue = false)
     var editId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     val edit = editId?.let { eid -> all.firstOrNull { m -> m.id == eid } }
     var value by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
@@ -303,7 +304,9 @@ fun ChatScreen(
                             "回答已截断：达到单次输出上限，已输出内容已保留，不会自动追加扣费调用。",
                             Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                         )
-                        TextButton(onClick = { showContinueConfirm = true }) { Text("继续生成") }
+                        TextButton(onClick = {
+                            if (autoSkipContinueConfirm) vm.continueTruncatedConfirmed() else showContinueConfirm = true
+                        }) { Text("继续生成") }
                     }
                 }
             }
@@ -780,7 +783,15 @@ fun ChatScreen(
     }
     val pendingReviewState by vm.pendingReview.collectAsStateWithLifecycle()
     pendingReviewState?.let { review ->
-        SendReviewDialog(review = review, onConfirm = { vm.confirmPendingReview() }, onDismiss = { vm.cancelPendingReview() })
+        SendReviewDialog(
+            review = review,
+            onConfirm = { vm.confirmPendingReview() },
+            onDismiss = { vm.cancelPendingReview() },
+            onDisableFutureReviews = {
+                scope.launch { container.settingsStore.setAutoApproveSendReview(true) }
+                vm.confirmPendingReview()
+            },
+        )
     }
     val manualDiffState by vm.manualSnapshotDiffReview.collectAsStateWithLifecycle()
     manualDiffState?.let { diffReview ->
@@ -797,7 +808,16 @@ fun ChatScreen(
         AlertDialog(
             onDismissRequest = { showContinueConfirm = false },
             title = { Text("继续生成被截断的回答？") },
-            text = { Text("$estimateText\n\n仅在确认后手动发起一次新的模型请求，不会自动追加调用。") },
+            text = {
+                Column {
+                    Text("$estimateText\n\n仅在确认后手动发起一次新的模型请求，不会自动追加调用。")
+                    TextButton(onClick = {
+                        scope.launch { container.settingsStore.setAutoSkipContinueConfirm(true) }
+                        showContinueConfirm = false
+                        vm.continueTruncatedConfirmed()
+                    }) { Text("直接继续，以后不再弹此确认") }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showContinueConfirm = false

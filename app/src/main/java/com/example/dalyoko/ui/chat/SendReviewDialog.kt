@@ -25,6 +25,7 @@ fun SendReviewDialog(
     review: PendingSendReview,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    onDisableFutureReviews: (() -> Unit)? = null,
 ) {
     val plan = review.plan
     AlertDialog(
@@ -62,6 +63,9 @@ fun SendReviewDialog(
                 )
                 Text("本次提问：${plan.user.content.take(200)}", style = MaterialTheme.typography.bodySmall)
                 Text("确认后仍会执行快照准入与环境一致性校验；点「返回编辑」不会发出任何请求，草稿与附件保留。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (onDisableFutureReviews != null) {
+                    TextButton(onClick = onDisableFutureReviews) { Text("以后免确认，本次直接发送（危险操作审批仍保留）") }
+                }
             }
         },
         confirmButton = {

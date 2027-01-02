@@ -398,6 +398,7 @@ class TaskCoordinator(
                     "files_read_range" -> FileReadRangeTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     "files_write" -> FileWriteTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     FileEditTool.TOOL_NAME -> FileEditTool { customWs ?: WorkspaceFiles.demoWorkspace() }
+                    FileExportTool.TOOL_NAME -> FileExportTool { customWs ?: WorkspaceFiles.demoWorkspace() }
                     SkillReadTool.TOOL_NAME -> SkillReadTool(workspaceSkills)
                     else -> tool
                 }
@@ -445,7 +446,7 @@ class TaskCoordinator(
                 ToolRegistry(scopedCandidates),
                 ApprovalHandler { call, spec ->
                     if (plan.toolWhitelist != null && call.name !in plan.toolWhitelist) false
-                    else if (plan.writePathAllowlist != null && (call.name == "files_write" || call.name == FileEditTool.TOOL_NAME) &&
+                    else if (plan.writePathAllowlist != null && (call.name == "files_write" || call.name == FileEditTool.TOOL_NAME || call.name == FileExportTool.TOOL_NAME) &&
                         !isWritePathWithinAllowlist(call, customWs ?: if (initialDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace(), plan.writePathAllowlist)
                     ) {
                         step(id, run, "APPROVAL", "补缺仅限写入未交付项，已拦截对其它文件的修改", call.name)
@@ -583,7 +584,7 @@ class TaskCoordinator(
                         else -> "未完成"
                     }
                     step(id, run, "TOOL_RESULT", "${call?.name ?: "工具"} · $label", if (ok) "" else msg.content)
-                    if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME)) {
+                    if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME || call?.name == FileExportTool.TOOL_NAME)) {
                         committedFileOpsCount++
                         recordFile(run, call, initialDemo, customWs)
                     }
@@ -841,7 +842,7 @@ class TaskCoordinator(
             return true
         }
         val writeWs = customWorkspace ?: if (policy.offlineDemo) WorkspaceFiles.demoWorkspace() else WorkspaceFiles.appWorkspace()
-        val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME) {
+        val writePathInfo = if (spec.name == "files_write" || spec.name == FileEditTool.TOOL_NAME || spec.name == FileExportTool.TOOL_NAME) {
             runCatching {
                 val raw = ToolArguments.parseObject(call.argumentsJson).string("path").orEmpty()
                 val canonical = writeWs.canonicalRelativePath(raw)

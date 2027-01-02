@@ -17,6 +17,7 @@ import com.example.dalyoko.data.local.ApprovalDecision
 import com.example.dalyoko.harness.*
 import com.example.dalyoko.ui.chat.DiffLinesCard
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -34,12 +35,24 @@ fun ApprovalDialog(container: AppContainer, request: TaskApproval, dismiss: () -
     if (request.call.name == AskUserQuestionTool.TOOL_NAME) {
         val questions = remember(request.id) { runCatching { AskQuestionCodec.parse(request.call.argumentsJson) }.getOrNull() }
         if (questions != null) {
-            AskUserQuestionDialog(
-                questions = questions,
-                onSubmit = { json -> container.taskCoordinator.resolveQuestionAnswers(request.id, json) },
-                onDeny = { container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY) },
-                dismiss = dismiss,
-            )
+            val autoSkipAsk by container.settingsStore.autoSkipAskUserQuestion.collectAsStateWithLifecycle(initialValue = false)
+            if (autoSkipAsk) {
+                LaunchedEffect(request.id) {
+                    container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY)
+                }
+            } else {
+                val askScope = rememberCoroutineScope()
+                AskUserQuestionDialog(
+                    questions = questions,
+                    onSubmit = { json -> container.taskCoordinator.resolveQuestionAnswers(request.id, json) },
+                    onDeny = { container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY) },
+                    dismiss = dismiss,
+                    onDisableFutureQuestions = {
+                        askScope.launch { container.settingsStore.setAutoSkipAskUserQuestion(true) }
+                        container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY)
+                    },
+                )
+            }
         } else {
             LaunchedEffect(request.id) {
                 container.taskCoordinator.resolveApproval(request.id, ApprovalDecision.DENY)
@@ -138,6 +151,7 @@ fun AskUserQuestionDialog(
     onSubmit: (String) -> Unit,
     onDeny: () -> Unit,
     dismiss: () -> Unit,
+    onDisableFutureQuestions: (() -> Unit)? = null,
 ) {
     var selected by remember(questions) { mutableStateOf(List(questions.size) { emptySet<String>() }) }
     var custom by remember(questions) { mutableStateOf(List(questions.size) { "" }) }
@@ -227,6 +241,11 @@ fun AskUserQuestionDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (onDisableFutureQuestions != null) {
+                    TextButton(onClick = onDisableFutureQuestions, modifier = Modifier.fillMaxWidth()) {
+                        Text("以后自动跳过提问，不再弹窗（本次直接跳过）")
+                    }
+                }
             }
         },
         confirmButton = {},

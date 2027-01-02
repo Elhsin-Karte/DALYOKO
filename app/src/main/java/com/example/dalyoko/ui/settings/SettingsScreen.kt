@@ -97,6 +97,33 @@ fun SettingsScreen(
                 }
             }
 
+            Text("免打断自动执行（非危险审核可取消）", style = MaterialTheme.typography.titleMedium)
+            Text("仿照 Codex / Qoder 习惯：常规确认自动执行；危险工具权限审批（终端执行、联网、跨应用对外操作、文件执行写入策略等）与预算硬上限始终保留。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val autoSendReview by container.settingsStore.autoApproveSendReview.collectAsStateWithLifecycle(initialValue = false)
+                Column(Modifier.weight(1f)) {
+                    Text("自动通过「发送前复核」弹窗", style = MaterialTheme.typography.bodyLarge)
+                    Text("开启后发送、历史重试与打断发送不再弹发送前复核，直接完成快照准入与环境一致性校验后执行（预算硬上限与危险工具审批保留）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = autoSendReview, onCheckedChange = { container.settingsStore.setAutoApproveSendReview(it) })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val autoContinue by container.settingsStore.autoSkipContinueConfirm.collectAsStateWithLifecycle(initialValue = false)
+                Column(Modifier.weight(1f)) {
+                    Text("「继续生成」免二次确认", style = MaterialTheme.typography.bodyLarge)
+                    Text("开启后点击截断提示旁的「继续生成」立即发起一次续写，不再弹确认窗（仍由你手动点击触发一次，不会自动连续扣费）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = autoContinue, onCheckedChange = { container.settingsStore.setAutoSkipContinueConfirm(it) })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val autoSkipAsk by container.settingsStore.autoSkipAskUserQuestion.collectAsStateWithLifecycle(initialValue = false)
+                Column(Modifier.weight(1f)) {
+                    Text("自动跳过「模型向你提问」弹窗", style = MaterialTheme.typography.bodyLarge)
+                    Text("开启后模型发起追问时自动按「拒绝并跳过」返回，模型依据已有信息自行判断继续干活；本轮后续追问也不再弹窗（危险操作审批不受影响）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = autoSkipAsk, onCheckedChange = { container.settingsStore.setAutoSkipAskUserQuestion(it) })
+            }
+
             HorizontalDivider()
             ApiSettingsSection(container = container, model = defaultModel, onModelChange = viewModel::setDefaultModel)
 

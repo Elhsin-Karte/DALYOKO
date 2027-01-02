@@ -62,7 +62,7 @@ data class ExecutionPolicy(
         copy(requestedMode = mode, taskMode = taskModeFlag)
 
     companion object {
-        val AUTO_EDIT_WRITE_TOOLS: Set<String> = setOf("files_write", FileEditTool.TOOL_NAME)
+        val AUTO_EDIT_WRITE_TOOLS: Set<String> = setOf("files_write", FileEditTool.TOOL_NAME, FileExportTool.TOOL_NAME)
 
         fun resolveEffectiveMode(requested: AgentPermissionMode, taskMode: Boolean): AgentPermissionMode =
             if (!taskMode || requested == AgentPermissionMode.CHAT) AgentPermissionMode.CHAT else requested

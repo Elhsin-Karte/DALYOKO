@@ -672,7 +672,7 @@ class ChatViewModel(
             localError.value = "内容超出本机单次请求预算，请缩短历史范围或取消附件。"
             return@operate
         }
-        if (!reviewConfirmed) {
+        if (!reviewConfirmed && !container.settingsStore.autoApproveSendReview.first()) {
             val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(snap.id) }
             val reasons = computeHighRiskReviewReasons(finalPlan, retry != null, snapRow?.estimatedCostMicros, recoveredSource)
             if (reasons.isNotEmpty()) {
@@ -1661,7 +1661,7 @@ class ChatViewModel(
                 val sid = frozenSnapshotId ?: withContext(Dispatchers.IO) { snapshotManager.createFromPlan(plan).id }
                 val boundPlan = plan.copy(sendSnapshotId = sid, budgetPoolKey = plan.budgetPoolKey ?: "task:user:${plan.user.id}")
 
-                if (!reviewConfirmed) {
+                if (!reviewConfirmed && !container.settingsStore.autoApproveSendReview.first()) {
                     val snapRow = withContext(Dispatchers.IO) { container.database.sendSnapshotDao().get(sid) }
                     val reasons = if (demo) emptyList() else computeHighRiskReviewReasons(plan, false, snapRow?.estimatedCostMicros, null)
                     if (reasons.isNotEmpty()) {

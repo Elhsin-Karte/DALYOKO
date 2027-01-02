@@ -80,6 +80,24 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[privacySecureScreenKey] = enabled }
     }
 
+    private val autoApproveSendReviewKey = booleanPreferencesKey("auto_approve_send_review")
+    val autoApproveSendReview: Flow<Boolean> = context.dataStore.data.map { it[autoApproveSendReviewKey] ?: false }
+    fun setAutoApproveSendReview(enabled: Boolean?) {
+        kotlinx.coroutines.runBlocking { context.dataStore.edit { it[autoApproveSendReviewKey] = (enabled == true) } }
+    }
+
+    private val autoSkipContinueConfirmKey = booleanPreferencesKey("auto_skip_continue_confirm")
+    val autoSkipContinueConfirm: Flow<Boolean> = context.dataStore.data.map { it[autoSkipContinueConfirmKey] ?: false }
+    fun setAutoSkipContinueConfirm(enabled: Boolean?) {
+        kotlinx.coroutines.runBlocking { context.dataStore.edit { it[autoSkipContinueConfirmKey] = (enabled == true) } }
+    }
+
+    private val autoSkipAskUserQuestionKey = booleanPreferencesKey("auto_skip_ask_user_question")
+    val autoSkipAskUserQuestion: Flow<Boolean> = context.dataStore.data.map { it[autoSkipAskUserQuestionKey] ?: false }
+    fun setAutoSkipAskUserQuestion(enabled: Boolean?) {
+        kotlinx.coroutines.runBlocking { context.dataStore.edit { it[autoSkipAskUserQuestionKey] = (enabled == true) } }
+    }
+
     private val disabledContextPinsKey = stringSetPreferencesKey("disabled_context_pin_ids")
     val disabledContextPinIds: Flow<Set<String>> = context.dataStore.data.map { it[disabledContextPinsKey] ?: emptySet() }
     suspend fun setContextPinDisabled(pinId: String, disabled: Boolean) {

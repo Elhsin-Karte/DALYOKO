@@ -13,6 +13,7 @@ object ToolCatalog {
             FileReadRangeTool(),
             FileWriteTool(),
             FileEditTool(),
+            FileExportTool(),
             ExitPlanModeTool(),
             TerminalRunTool(),
             DeviceOpenUrlTool(),

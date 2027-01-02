@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 data class ContextToolGroup(val key: String, val label: String, val toolNames: Set<String>)
 
 object ContextToolGroups {
-    val WORKSPACE_FILES = ContextToolGroup("workspace_files", "工作区文件", setOf("files_list", "files_read", "files_write", "files_edit", "files_glob", "files_grep", "files_read_range"))
+    val WORKSPACE_FILES = ContextToolGroup("workspace_files", "工作区文件", setOf("files_list", "files_read", "files_write", "files_edit", "files_export", "files_glob", "files_grep", "files_read_range"))
     val PLANNING = ContextToolGroup("planning", "计划与待办", setOf("todo_write"))
     val NETWORK = ContextToolGroup("network", "联网检索", setOf("web_fetch"))
     val ALL = listOf(WORKSPACE_FILES, PLANNING, NETWORK)
