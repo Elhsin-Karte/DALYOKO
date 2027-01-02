@@ -196,7 +196,7 @@ class AnthropicApi(
                         var eventBytesTotal = 0L
                         while (true) {
                             val line = HttpBodyLimits.readUtf8LineLimited(source) ?: break
-                            if (line.isBlank()) {
+                            if (line.isEmpty()) {
                                 eventBytesTotal = 0L
                                 if (dispatchEvent()) break
                             } else {

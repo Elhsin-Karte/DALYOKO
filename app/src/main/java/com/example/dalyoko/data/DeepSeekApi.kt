@@ -195,18 +195,19 @@ class DeepSeekApi(
                             var completed = false
                             var sawFinishReason: String? = null
 
-                            while (true) {
-                                val line = HttpBodyLimits.readUtf8LineLimited(source) ?: break
-                                val trimmed = line.trim()
-                                if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
-                                if (!trimmed.startsWith("data:")) continue
-                                val data = trimmed.removePrefix("data:").trim()
+                            val eventDataLines = mutableListOf<String>()
+                            var eventDataBytes = 0L
+                            var stopLoop = false
+
+                            suspend fun dispatchDataEvent(): Boolean {
+                                if (eventDataLines.isEmpty()) return false
+                                val data = eventDataLines.joinToString("\n")
+                                eventDataLines.clear()
+                                eventDataBytes = 0L
                                 if (data == "[DONE]") {
                                     completed = true
-                                    break
+                                    return true
                                 }
-                                if (data.isEmpty()) continue
-
                                 val chunk = runCatching {
                                     json.decodeFromString<StreamChunk>(data)
                                 }.getOrNull()
@@ -232,7 +233,7 @@ class DeepSeekApi(
                                         "流式响应未正常完成：$failureReason",
                                     )
                                 }
-                                val delta = choice?.delta ?: continue
+                                val delta = choice?.delta ?: return false
 
                                 val contentDelta = delta.content.orEmpty()
                                 val reasoningDelta = delta.reasoningContent.orEmpty()
@@ -271,7 +272,6 @@ class DeepSeekApi(
                                         else -> {
                                             val unfinishedCount = toolBuilders.values.count { !it.isCompleteJsonObjectFast() }
                                             if (unfinishedCount > 1) {
-                                                // N81: multiple unfinished calls + anonymous continuation (no id, no index) -> attribution unknown.
                                                 null
                                             } else {
                                                 val lastKey = lastTouchedSlotKey
@@ -301,7 +301,26 @@ class DeepSeekApi(
                                         lastTouchedSlotKey = slotKey
                                     }
                                 }
+                                return false
                             }
+
+                            while (!stopLoop) {
+                                val line = HttpBodyLimits.readUtf8LineLimited(source) ?: break
+                                if (line.isEmpty()) {
+                                    if (dispatchDataEvent()) stopLoop = true
+                                    continue
+                                }
+                                val trimmedStart = line.trimStart()
+                                if (trimmedStart.startsWith(":")) continue
+                                if (!trimmedStart.startsWith("data:")) continue
+                                eventDataBytes += line.toByteArray(Charsets.UTF_8).size.toLong() + 1L
+                                if (eventDataBytes > HttpBodyLimits.MAX_SSE_EVENT_BYTES) {
+                                    throw IOException("SSE 单事件累计超过安全上限，已中止流读取以防内存溢出")
+                                }
+                                val payload = trimmedStart.removePrefix("data:").trim()
+                                if (payload.isNotEmpty()) eventDataLines.add(payload)
+                            }
+                            if (!stopLoop && eventDataLines.isNotEmpty()) dispatchDataEvent()
 
                             val eofTolerated = dialect == WireDialect.OPENAI_COMPAT &&
                                 sawFinishReason != null && failedFinishReason(sawFinishReason) == null
@@ -469,7 +488,7 @@ class DeepSeekApi(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val STREAM_OPTIONS_ERROR_REGEX =
-            Regex("(?i)stream_options|include_usage|unknown parameter|unrecognized")
+            Regex("(?i)stream_options|include_usage")
 
         /**
          * Default client for chat and model calls. SSE streams can legitimately run longer than any
