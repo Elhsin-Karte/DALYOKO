@@ -47,6 +47,7 @@ class AgentEngine(
         }
 
         var lastFailedToolPersistId: String? = null
+        var lastFailedToolPersistClientId: String? = null
 
         suspend fun emit(msg: AgentMessage) {
             val withId = if (msg.clientMessageId != null) msg else msg.copy(clientMessageId = newId())
@@ -55,7 +56,10 @@ class AgentEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                if (msg.role == AgentRole.TOOL) lastFailedToolPersistId = msg.toolCallId
+                if (msg.role == AgentRole.TOOL) {
+                    lastFailedToolPersistId = msg.toolCallId
+                    lastFailedToolPersistClientId = withId.clientMessageId
+                }
                 throw e
             }
             if (withId.role == AgentRole.TOOL) withId.toolCallId?.let { unanswered.remove(it) }
@@ -140,7 +144,7 @@ class AgentEngine(
             }
         }
 
-        suspend fun recoverUnanswered(cause: Throwable, ids: List<String>) {
+        suspend fun recoverUnanswered(cause: Throwable, ids: List<String>, clientIds: Map<String, String> = emptyMap()) {
             withContext(NonCancellable) {
                 for (id in ids) {
                     val pending = AgentMessage(
@@ -148,7 +152,7 @@ class AgentEngine(
                         content = CANCELLED_TOOL_RESULT,
                         toolCallId = id,
                         toolIsError = true,
-                        clientMessageId = newId(),
+                        clientMessageId = clientIds[id] ?: newId(),
                     )
                     var persistedOk = false
                     var lastFailure: Exception? = null
@@ -381,9 +385,13 @@ class AgentEngine(
             // Persistence failure after tool side effects aborts the batch; pair remaining dangling sibling tool calls
             // without re-executing tools or swallowing the original persistence error.
             val failedId = lastFailedToolPersistId
+            val failedClientId = lastFailedToolPersistClientId
             val pendingIds = unanswered.toList()
             val targets = if (failedId != null && pendingIds.isNotEmpty() && pendingIds.all { it == failedId }) emptyList() else pendingIds
-            recoverUnanswered(error, targets)
+            val clientIds = if (failedId != null && failedClientId != null && failedId in targets) {
+                mapOf(failedId to failedClientId)
+            } else emptyMap()
+            recoverUnanswered(error, targets, clientIds)
             throw error
         } finally {
             steerInbox?.close()

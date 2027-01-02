@@ -599,7 +599,10 @@ class TaskCoordinator(
                     step(id, run, "TOOL_RESULT", "${call?.name ?: "工具"} · $label", if (ok) "" else msg.content)
                     if (ok && (call?.name == "files_write" || call?.name == FileEditTool.TOOL_NAME || call?.name == FileExportTool.TOOL_NAME)) {
                         committedFileOpsCount++
-                        recordFile(run, call, initialDemo, customWs)
+                        runCatching { recordFile(run, call, initialDemo, customWs) }
+                            .onFailure { e ->
+                                step(id, run, "ARTIFACT_INDEX_SKIP", "产物副本索引跳过（不影响已落库工具结果）", e.message?.take(200).orEmpty())
+                            }
                     }
                 } else {
                     calls = msg.toolCalls.associateBy { it.id }
@@ -1204,19 +1207,26 @@ class TaskCoordinator(
     private suspend fun recordFile(run: String, call: ToolCall, demo: Boolean = false, customWs: WorkspaceFiles? = null) {
         if (customWs != null) {
             val rel = customWs.canonicalRelativePath(requireNotNull(outputRelativePathForCall(call)))
-            val bytes = customWs.readBytesIfExists(rel) ?: return
+            val src = customWs.resolve(rel)
+            if (!src.isFile || !src.canRead()) return
             val outDir = java.io.File(container.context.filesDir, "trial-results/run-outputs/$run").canonicalFile.apply { mkdirs() }
             val dest = java.io.File(outDir, rel).canonicalFile
             if (dest.path != outDir.path && !dest.path.startsWith(outDir.path + java.io.File.separator)) {
                 throw IllegalArgumentException("产物相对路径越界，已拒绝写入索引")
             }
             dest.parentFile?.mkdirs()
-            dest.writeBytes(bytes)
+            val tmp = java.io.File(dest.parentFile, ".idx-" + newId() + ".tmp")
+            try {
+                src.inputStream().use { input -> tmp.outputStream().use { output -> input.copyTo(output, 64 * 1024) } }
+                java.nio.file.Files.move(tmp.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                runCatching { tmp.delete() }
+            }
             db.outputFileDao().upsert(OutputFileEntity(
                 newId(), run,
                 workspaceId = "run-outputs/$run",
                 relativePath = rel,
-                sizeBytes = bytes.size.toLong(),
+                sizeBytes = dest.length(),
                 createdAt = now(),
             ))
             return
